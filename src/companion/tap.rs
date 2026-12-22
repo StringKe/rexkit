@@ -1,0 +1,748 @@
+use crate::companion::overlay::OverlayAccent;
+use crate::config::{Config, EditorKind, FolderAction, MarkdownAction};
+use crate::opener::{HitTarget, ResolvedTarget, TargetKind};
+
+/// Format the concise hover badge text and accent style for a detected target.
+pub fn format_tooltip(hit: &HitTarget, alt: bool, cfg: &Config) -> Option<(String, OverlayAccent)> {
+    match hit {
+        HitTarget::PassthroughUrl(_) => None,
+        HitTarget::Mermaid { title, .. } => {
+            let label = match title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(t) => format!("◈ {t}  [渲染 Mermaid]"),
+                None => "◈ Mermaid 图表  [渲染 Mermaid]".to_string(),
+            };
+            Some((label, OverlayAccent::Mermaid))
+        }
+        HitTarget::Path(target) => {
+            let action_badge = action_label_for_target(target, alt, cfg);
+            let accent = match target.kind {
+                TargetKind::Directory => OverlayAccent::Directory,
+                TargetKind::Markdown => OverlayAccent::Markdown,
+                TargetKind::Code => OverlayAccent::Code,
+                TargetKind::Image | TargetKind::Pdf | TargetKind::File => OverlayAccent::File,
+            };
+            let display = shorten_home(&target.display);
+            Some((format!("→ {display}  [{action_badge}]"), accent))
+        }
+    }
+}
+
+fn action_label_for_target(target: &ResolvedTarget, alt: bool, cfg: &Config) -> &'static str {
+    match target.kind {
+        TargetKind::Directory => {
+            let action = if alt {
+                cfg.opener.folder_alt_action
+            } else {
+                cfg.opener.folder_action
+            };
+            match action {
+                FolderAction::Finder => "Finder",
+                FolderAction::Cursor => "Cursor",
+                FolderAction::Code => "VS Code",
+                FolderAction::RexTab => "Rex Tab",
+                FolderAction::Open => "打开",
+            }
+        }
+        TargetKind::Markdown => match cfg.opener.markdown_action {
+            MarkdownAction::Preview => "Markdown 预览",
+            MarkdownAction::Editor => editor_label(cfg.opener.editor),
+            MarkdownAction::Open => "打开",
+        },
+        TargetKind::Code | TargetKind::File => editor_label(cfg.opener.editor),
+        TargetKind::Image | TargetKind::Pdf => "预览",
+    }
+}
+
+fn editor_label(editor: EditorKind) -> &'static str {
+    match editor {
+        EditorKind::Cursor => "Cursor",
+        EditorKind::Code => "VS Code",
+        EditorKind::Zed => "Zed",
+        EditorKind::Open => "打开",
+    }
+}
+
+fn shorten_home(display: &str) -> String {
+    if let Some(home) = dirs::home_dir() {
+        let home_str = home.to_string_lossy();
+        if !home_str.is_empty() && display.starts_with(home_str.as_ref()) {
+            let rest = &display[home_str.len()..];
+            if rest.is_empty() || rest.starts_with('/') {
+                return format!("~{rest}");
+            }
+        }
+    }
+    display.to_string()
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::format_tooltip;
+    use crate::companion::RexContextCache;
+    use crate::companion::ax::{self, AxTerminalHit};
+    use crate::companion::overlay::{
+        self, OverlayModel, ScreenRect, current_generation, dispatch_overlay_hide,
+        dispatch_overlay_show, init_main_overlay, screen_rect_from_cg,
+    };
+    use crate::config::Config;
+    use crate::opener::{HitTarget, ResolveContext};
+    use anyhow::{Result, anyhow};
+    use core_foundation::base::{CFIndex, CFRelease};
+    use core_foundation::runloop::{
+        CFRunLoopAddSource, CFRunLoopGetMain, CFRunLoopRef, CFRunLoopSourceRef,
+        kCFRunLoopCommonModes,
+    };
+    use core_graphics::geometry::CGPoint;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::MainThreadMarker;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    type CGEventTapLocation = u32;
+    type CGEventTapPlacement = u32;
+    type CGEventTapOptions = u32;
+    type CGEventMask = u64;
+    type CGEventType = u32;
+    type CGEventFlags = u64;
+    type CGEventTapProxy = *mut c_void;
+    type CGEventRef = *mut c_void;
+    type CFMachPortRef = *mut c_void;
+
+    const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
+    const K_CG_SESSION_EVENT_TAP: CGEventTapLocation = 1;
+    const K_CG_HEAD_INSERT_EVENT_TAP: CGEventTapPlacement = 0;
+    const K_CG_EVENT_TAP_OPTION_DEFAULT: CGEventTapOptions = 0;
+
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: CGEventType = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: CGEventType = 2;
+    const K_CG_EVENT_MOUSE_MOVED: CGEventType = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: CGEventType = 6;
+    const K_CG_EVENT_FLAGS_CHANGED: CGEventType = 12;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: CGEventType = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: CGEventType = 0xFFFF_FFFF;
+
+    const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: CGEventFlags = 0x0010_0000;
+    const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
+
+    type CGEventTapCallBack = extern "C" fn(
+        proxy: CGEventTapProxy,
+        event_type: CGEventType,
+        event: CGEventRef,
+        user_info: *mut c_void,
+    ) -> CGEventRef;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventTapCreate(
+            tap: CGEventTapLocation,
+            place: CGEventTapPlacement,
+            options: CGEventTapOptions,
+            events_of_interest: CGEventMask,
+            callback: CGEventTapCallBack,
+            user_info: *mut c_void,
+        ) -> CFMachPortRef;
+        fn CGEventTapEnable(tap: CFMachPortRef, enable: u8);
+        fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
+        fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: CFMachPortRef,
+            order: CFIndex,
+        ) -> CFRunLoopSourceRef;
+    }
+
+    #[derive(Debug, Clone)]
+    struct HoverRequest {
+        point: CGPoint,
+        alt_down: bool,
+        generation: u64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ActiveHit {
+        target: HitTarget,
+        rect: ScreenRect,
+        query_point: CGPoint,
+        session_id: Option<String>,
+        updated_at: Instant,
+    }
+
+    #[derive(Debug)]
+    struct DispatchJob {
+        target: HitTarget,
+        alt: bool,
+        session_id: Option<String>,
+    }
+
+    struct TapShared {
+        cfg: Config,
+        cache: Arc<RexContextCache>,
+        cmd_down: AtomicBool,
+        alt_down: AtomicBool,
+        suppress_next_mouse_up: AtomicBool,
+        overlay_active: AtomicBool,
+        hover_slot: Mutex<Option<HoverRequest>>,
+        hover_cv: Condvar,
+        active_hit: Mutex<Option<ActiveHit>>,
+        dispatch_tx: mpsc::Sender<DispatchJob>,
+        tap_port: Mutex<usize>, // stores CFMachPortRef as usize for Send+Sync
+    }
+
+    impl TapShared {
+        fn set_tap_port(&self, port: CFMachPortRef) {
+            if let Ok(mut guard) = self.tap_port.lock() {
+                *guard = port as usize;
+            }
+        }
+
+        fn reenable_tap(&self) {
+            if let Ok(guard) = self.tap_port.lock() {
+                let port = *guard as CFMachPortRef;
+                if !port.is_null() {
+                    unsafe {
+                        CGEventTapEnable(port, 1);
+                    }
+                }
+            }
+        }
+
+        fn clear_hit_and_hide(&self) {
+            if let Ok(mut hit) = self.active_hit.lock() {
+                *hit = None;
+            }
+            if self.overlay_active.swap(false, Ordering::SeqCst) {
+                dispatch_overlay_hide();
+            } else {
+                overlay::bump_generation();
+            }
+        }
+
+        fn schedule_hover(&self, point: CGPoint, alt_down: bool) {
+            let generation = current_generation();
+            if let Ok(mut slot) = self.hover_slot.lock() {
+                *slot = Some(HoverRequest {
+                    point,
+                    alt_down,
+                    generation,
+                });
+                self.hover_cv.notify_one();
+            }
+        }
+    }
+
+    fn compute_hit_at_point(
+        point: CGPoint,
+        cfg: &Config,
+        cache: &Arc<RexContextCache>,
+        nonblocking_cache: bool,
+    ) -> Option<(HitTarget, ScreenRect, Option<String>)> {
+        let context_lines = if cfg.companion.intercept_mermaid {
+            24
+        } else {
+            2
+        };
+        let ax_hit: AxTerminalHit = ax::hit_test_rex(point, context_lines)?;
+
+        let cached_ctx = if nonblocking_cache {
+            cache.get_cached_nonblocking(
+                ax_hit.window_title.as_deref(),
+                ax_hit.block_label.as_deref(),
+            )
+        } else {
+            cache.get_context_for_hit(
+                ax_hit.window_title.as_deref(),
+                ax_hit.block_label.as_deref(),
+            )
+        };
+
+        let session_id = cached_ctx.as_ref().map(|c| c.context.session_id.clone());
+        let columns = cached_ctx.as_ref().and_then(|c| c.columns);
+        let resolve_ctx = cached_ctx
+            .map(|c| ResolveContext::from(c.context))
+            .unwrap_or_else(|| ResolveContext {
+                home: dirs::home_dir(),
+                ..ResolveContext::default()
+            });
+
+        let target = crate::opener::detect_at_utf16(
+            &ax_hit.text_window,
+            ax_hit.cursor_utf16,
+            columns,
+            &resolve_ctx,
+            cfg.companion.intercept_mermaid,
+        )?;
+
+        let span = match &target {
+            HitTarget::Path(resolved) => resolved.span_utf16,
+            HitTarget::Mermaid { span_utf16, .. } => Some(*span_utf16),
+            HitTarget::PassthroughUrl(_) => return Some((target, ScreenRect::new(point.x, point.y, 1.0, 1.0), session_id)),
+        };
+
+        let cg_rect = span
+            .and_then(|s| ax_hit.bounds_for_relative_span(s))
+            .unwrap_or_else(|| {
+                core_graphics::geometry::CGRect::new(
+                    &CGPoint::new(point.x - 24.0, point.y - 9.0),
+                    &core_graphics::geometry::CGSize::new(48.0, 18.0),
+                )
+            });
+
+        Some((target, screen_rect_from_cg(cg_rect), session_id))
+    }
+
+    fn spawn_hover_worker(shared: Arc<TapShared>) {
+        std::thread::Builder::new()
+            .name("rexkit-companion-hover".into())
+            .spawn(move || {
+                let throttle = Duration::from_millis(shared.cfg.companion.hover_throttle_ms.max(8));
+                let mut last_run = Instant::now() - throttle;
+
+                loop {
+                    let req = {
+                        let mut guard = match shared.hover_slot.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        while guard.is_none() {
+                            guard = match shared.hover_cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        guard.take()
+                    };
+
+                    let Some(mut req) = req else {
+                        continue;
+                    };
+
+                    let elapsed = last_run.elapsed();
+                    if elapsed < throttle {
+                        std::thread::sleep(throttle - elapsed);
+                        // Coalesce any newer cursor point that arrived during the throttle sleep.
+                        if let Ok(mut guard) = shared.hover_slot.lock() {
+                            if let Some(newer) = guard.take() {
+                                req = newer;
+                            }
+                        }
+                    }
+                    last_run = Instant::now();
+
+                    if !shared.cmd_down.load(Ordering::SeqCst)
+                        || req.generation != current_generation()
+                    {
+                        continue;
+                    }
+
+                    let outcome =
+                        compute_hit_at_point(req.point, &shared.cfg, &shared.cache, false);
+
+                    if !shared.cmd_down.load(Ordering::SeqCst)
+                        || req.generation != current_generation()
+                    {
+                        continue;
+                    }
+
+                    match outcome {
+                        Some((target, rect, session_id)) => {
+                            let actionable = matches!(
+                                &target,
+                                HitTarget::Path(_) | HitTarget::Mermaid { .. }
+                            );
+                            if !actionable {
+                                shared.clear_hit_and_hide();
+                                continue;
+                            }
+
+                            if let Ok(mut active) = shared.active_hit.lock() {
+                                *active = Some(ActiveHit {
+                                    target: target.clone(),
+                                    rect,
+                                    query_point: req.point,
+                                    session_id,
+                                    updated_at: Instant::now(),
+                                });
+                            }
+
+                            if shared.cfg.companion.hover_highlight {
+                                if let Some((label, accent)) =
+                                    format_tooltip(&target, req.alt_down, &shared.cfg)
+                                {
+                                    shared.overlay_active.store(true, Ordering::SeqCst);
+                                    dispatch_overlay_show(OverlayModel {
+                                        rect,
+                                        label,
+                                        accent,
+                                        generation: req.generation,
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            shared.clear_hit_and_hide();
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn companion hover worker");
+    }
+
+    fn spawn_dispatch_worker(cfg: Config, rx: mpsc::Receiver<DispatchJob>) {
+        std::thread::Builder::new()
+            .name("rexkit-companion-dispatch".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job.target {
+                        HitTarget::Path(resolved) => {
+                            if let Err(err) = crate::opener::dispatch_target(
+                                &resolved,
+                                job.alt,
+                                &cfg,
+                                job.session_id.as_deref(),
+                                false,
+                            ) {
+                                tracing::warn!(
+                                    path = %resolved.path.display(),
+                                    error = %err,
+                                    "companion failed to dispatch path target"
+                                );
+                            }
+                        }
+                        HitTarget::Mermaid { code, title, .. } => {
+                            if let Err(err) =
+                                crate::preview::open_mermaid(&code, title.as_deref(), &cfg)
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    "companion failed to open mermaid preview"
+                                );
+                            }
+                        }
+                        HitTarget::PassthroughUrl(_) => {}
+                    }
+                }
+            })
+            .expect("failed to spawn companion dispatch worker");
+    }
+
+    fn hit_matches_point(hit: &ActiveHit, pt: CGPoint) -> bool {
+        if hit.updated_at.elapsed() > Duration::from_millis(1500) {
+            return false;
+        }
+        if hit.rect.contains_padded(pt.x, pt.y, 6.0) {
+            return true;
+        }
+        let dx = hit.query_point.x - pt.x;
+        let dy = hit.query_point.y - pt.y;
+        (dx * dx + dy * dy).sqrt() <= 6.0
+    }
+
+    extern "C" fn event_tap_callback(
+        _proxy: CGEventTapProxy,
+        event_type: CGEventType,
+        event: CGEventRef,
+        user_info: *mut c_void,
+    ) -> CGEventRef {
+        if user_info.is_null() {
+            return event;
+        }
+        let shared = unsafe { &*(user_info as *const TapShared) };
+
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            tracing::warn!(
+                event_type,
+                "CGEventTap disabled by macOS; re-enabling automatically"
+            );
+            shared.reenable_tap();
+            return event;
+        }
+
+        if event.is_null() {
+            return event;
+        }
+
+        let flags = unsafe { CGEventGetFlags(event) };
+        let cmd_down = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+            && (flags & K_CG_EVENT_FLAG_MASK_CONTROL) == 0;
+        let alt_down = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
+
+        match event_type {
+            K_CG_EVENT_FLAGS_CHANGED => {
+                let prev_cmd = shared.cmd_down.swap(cmd_down, Ordering::SeqCst);
+                let prev_alt = shared.alt_down.swap(alt_down, Ordering::SeqCst);
+                if !cmd_down {
+                    if prev_cmd || shared.overlay_active.load(Ordering::SeqCst) {
+                        shared.clear_hit_and_hide();
+                    }
+                } else if (!prev_cmd || prev_alt != alt_down) && ax::is_rex_frontmost().is_some() {
+                    let pt = unsafe { CGEventGetLocation(event) };
+                    shared.schedule_hover(pt, alt_down);
+                }
+                event
+            }
+            K_CG_EVENT_MOUSE_MOVED => {
+                shared.cmd_down.store(cmd_down, Ordering::SeqCst);
+                shared.alt_down.store(alt_down, Ordering::SeqCst);
+
+                if !cmd_down {
+                    if shared.overlay_active.load(Ordering::SeqCst) {
+                        shared.clear_hit_and_hide();
+                    }
+                    return event;
+                }
+
+                if ax::is_rex_frontmost().is_none() {
+                    if shared.overlay_active.load(Ordering::SeqCst) {
+                        shared.clear_hit_and_hide();
+                    }
+                    return event;
+                }
+
+                let pt = unsafe { CGEventGetLocation(event) };
+                // Immediately hide stale highlight once the cursor leaves the active hit bounds.
+                let still_inside = shared
+                    .active_hit
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|h| hit_matches_point(h, pt)))
+                    .unwrap_or(false);
+                if !still_inside && shared.overlay_active.load(Ordering::SeqCst) {
+                    shared.clear_hit_and_hide();
+                }
+
+                shared.schedule_hover(pt, alt_down);
+                event
+            }
+            K_CG_EVENT_LEFT_MOUSE_DRAGGED => {
+                if shared.overlay_active.load(Ordering::SeqCst) {
+                    shared.clear_hit_and_hide();
+                }
+                event
+            }
+            K_CG_EVENT_LEFT_MOUSE_DOWN => {
+                shared.cmd_down.store(cmd_down, Ordering::SeqCst);
+                shared.alt_down.store(alt_down, Ordering::SeqCst);
+
+                if !cmd_down || ax::is_rex_frontmost().is_none() {
+                    return event;
+                }
+
+                let pt = unsafe { CGEventGetLocation(event) };
+
+                // 1. Check fresh cached hover hit first (zero IPC!).
+                let mut matched = shared.active_hit.lock().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|h| hit_matches_point(h, pt))
+                        .map(|h| (h.target.clone(), h.session_id.clone()))
+                });
+
+                // 2. Fast timeout-bounded fallback if user pressed Cmd+Click before hover settled.
+                if matched.is_none() {
+                    if let Some((target, _rect, session_id)) =
+                        compute_hit_at_point(pt, &shared.cfg, &shared.cache, true)
+                    {
+                        matched = Some((target, session_id));
+                    }
+                }
+
+                match matched {
+                    Some((target @ HitTarget::Path(_), session_id))
+                    | Some((target @ HitTarget::Mermaid { .. }, session_id)) => {
+                        shared.suppress_next_mouse_up.store(true, Ordering::SeqCst);
+                        shared.clear_hit_and_hide();
+                        let _ = shared.dispatch_tx.send(DispatchJob {
+                            target,
+                            alt: alt_down,
+                            session_id,
+                        });
+                        std::ptr::null_mut()
+                    }
+                    _ => {
+                        // PassthroughUrl or no hit: let Rex handle natively.
+                        event
+                    }
+                }
+            }
+            K_CG_EVENT_LEFT_MOUSE_UP => {
+                if shared.suppress_next_mouse_up.swap(false, Ordering::SeqCst) {
+                    return std::ptr::null_mut();
+                }
+                event
+            }
+            _ => event,
+        }
+    }
+
+    pub fn run_event_loop(cfg: Config, cache: Arc<RexContextCache>) -> Result<()> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| {
+            anyhow!("rexkit companion must run on the main thread for macOS AppKit overlay")
+        })?;
+
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        init_main_overlay(mtm);
+
+        let (dispatch_tx, dispatch_rx) = mpsc::channel();
+        spawn_dispatch_worker(cfg.clone(), dispatch_rx);
+
+        let shared = Arc::new(TapShared {
+            cfg,
+            cache,
+            cmd_down: AtomicBool::new(false),
+            alt_down: AtomicBool::new(false),
+            suppress_next_mouse_up: AtomicBool::new(false),
+            overlay_active: AtomicBool::new(false),
+            hover_slot: Mutex::new(None),
+            hover_cv: Condvar::new(),
+            active_hit: Mutex::new(None),
+            dispatch_tx,
+            tap_port: Mutex::new(0),
+        });
+
+        spawn_hover_worker(Arc::clone(&shared));
+
+        let mask: CGEventMask = (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
+            | (1u64 << K_CG_EVENT_LEFT_MOUSE_UP)
+            | (1u64 << K_CG_EVENT_MOUSE_MOVED)
+            | (1u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
+            | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
+
+        let user_info = Arc::into_raw(Arc::clone(&shared)) as *mut c_void;
+
+        // Prefer kCGSessionEventTap; fall back to kCGHIDEventTap if session tap is unavailable.
+        let mut tap_port = unsafe {
+            CGEventTapCreate(
+                K_CG_SESSION_EVENT_TAP,
+                K_CG_HEAD_INSERT_EVENT_TAP,
+                K_CG_EVENT_TAP_OPTION_DEFAULT,
+                mask,
+                event_tap_callback,
+                user_info,
+            )
+        };
+        if tap_port.is_null() {
+            tap_port = unsafe {
+                CGEventTapCreate(
+                    K_CG_HID_EVENT_TAP,
+                    K_CG_HEAD_INSERT_EVENT_TAP,
+                    K_CG_EVENT_TAP_OPTION_DEFAULT,
+                    mask,
+                    event_tap_callback,
+                    user_info,
+                )
+            };
+        }
+
+        if tap_port.is_null() {
+            unsafe {
+                let _ = Arc::from_raw(user_info as *const TapShared);
+            }
+            return Err(anyhow!(
+                "failed to create macOS CGEventTap; grant Accessibility / Input Monitoring permission in System Settings"
+            ));
+        }
+
+        shared.set_tap_port(tap_port);
+
+        let run_loop_source =
+            unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), tap_port, 0) };
+        if run_loop_source.is_null() {
+            unsafe {
+                CFRelease(tap_port.cast());
+                let _ = Arc::from_raw(user_info as *const TapShared);
+            }
+            return Err(anyhow!("failed to create CFRunLoopSource for CGEventTap"));
+        }
+
+        unsafe {
+            let main_rl: CFRunLoopRef = CFRunLoopGetMain();
+            CFRunLoopAddSource(main_rl, run_loop_source, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap_port, 1);
+        }
+
+        tracing::info!("rexkit companion event tap active; listening for Cmd+Hover / Cmd+Click in Rex");
+
+        app.run();
+
+        // Cleanup if the NSApplication loop ever exits.
+        unsafe {
+            CFRelease(run_loop_source.cast());
+            CFRelease(tap_port.cast());
+            let _ = Arc::from_raw(user_info as *const TapShared);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos::run_event_loop;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tooltip_formats_directory_primary_and_alt_actions() {
+        let cfg = Config::default();
+        let target = ResolvedTarget {
+            raw: "./docs".into(),
+            path: PathBuf::from("/tmp/docs"),
+            kind: TargetKind::Directory,
+            line: None,
+            column: None,
+            anchor: None,
+            display: "/tmp/docs".into(),
+            span_utf16: Some((0, 6)),
+        };
+        let (label, accent) = format_tooltip(&HitTarget::Path(target.clone()), false, &cfg).unwrap();
+        assert_eq!(accent, OverlayAccent::Directory);
+        assert!(label.contains("[Finder]"));
+
+        let (alt_label, _) = format_tooltip(&HitTarget::Path(target), true, &cfg).unwrap();
+        assert!(alt_label.contains("[Rex Tab]"));
+    }
+
+    #[test]
+    fn tooltip_formats_markdown_and_mermaid_and_ignores_passthrough() {
+        let cfg = Config::default();
+        let md = ResolvedTarget {
+            raw: "README.md#intro".into(),
+            path: PathBuf::from("/tmp/README.md"),
+            kind: TargetKind::Markdown,
+            line: None,
+            column: None,
+            anchor: Some("intro".into()),
+            display: "/tmp/README.md#intro".into(),
+            span_utf16: Some((0, 15)),
+        };
+        let (md_label, md_accent) = format_tooltip(&HitTarget::Path(md), false, &cfg).unwrap();
+        assert_eq!(md_accent, OverlayAccent::Markdown);
+        assert!(md_label.contains("[Markdown 预览]"));
+
+        let (mmd_label, mmd_accent) = format_tooltip(
+            &HitTarget::Mermaid {
+                code: "graph TD; A-->B;".into(),
+                title: Some("Flow".into()),
+                span_utf16: (0, 20),
+            },
+            false,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(mmd_accent, OverlayAccent::Mermaid);
+        assert!(mmd_label.contains("Flow"));
+        assert!(mmd_label.contains("[渲染 Mermaid]"));
+
+        assert!(format_tooltip(&HitTarget::PassthroughUrl("https://example.com".into()), false, &cfg).is_none());
+    }
+}

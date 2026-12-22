@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RexKit Preview</title>
+  <link rel="stylesheet" href="/assets/app.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="tabbar" id="tabbar" role="tablist" aria-label="打开的标签页">
+      <div class="tab-list" id="tab-list"></div>
+    </header>
+
+    <div class="toolbar" id="toolbar">
+      <div class="toolbar-group toolbar-left" id="toolbar-left"></div>
+      <div class="toolbar-group toolbar-center" id="toolbar-center"></div>
+      <div class="toolbar-group toolbar-right" id="toolbar-right"></div>
+    </div>
+
+    <main class="workspace" id="workspace">
+      <div class="empty-state" id="empty-state">
+        <div class="empty-icon">◇</div>
+        <div class="empty-title">RexKit 原生预览</div>
+        <div class="empty-sub">在 Rex 中按 Cmd+Click 打开 Markdown / Mermaid，或使用快捷键打开实时态势看板</div>
+      </div>
+    </main>
+
+    <div class="toast-host" id="toast-host" aria-live="polite"></div>
+  </div>
+
+  <script src="/assets/vendor/markdown-it.min.js"></script>
+  <script src="/assets/vendor/highlight.min.js"></script>
+  <script src="/assets/vendor/katex.min.js"></script>
+  <script src="/assets/vendor/mermaid.min.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

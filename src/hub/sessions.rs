@@ -1,0 +1,1757 @@
+use crate::hub::discovery::{
+    ConversationState, ConversationSummary, Engine, detect_screen_error, is_screen_confirming,
+    tail_non_empty_lines, truncate_chars,
+};
+use anyhow::Result;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::str::FromStr;
+use std::sync::OnceLock;
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectDepth {
+    Summary,
+    RecentTurns,
+    Errors,
+    RawScreen,
+}
+
+impl Default for InspectDepth {
+    fn default() -> Self {
+        Self::Summary
+    }
+}
+
+impl FromStr for InspectDepth {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "summary" => Ok(InspectDepth::Summary),
+            "recent_turns" | "turns" | "recent" => Ok(InspectDepth::RecentTurns),
+            "errors" | "error" => Ok(InspectDepth::Errors),
+            "raw_screen" | "screen" | "raw" => Ok(InspectDepth::RawScreen),
+            other => Err(anyhow::anyhow!("unknown inspect depth: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserIntervention {
+    pub id: String,
+    pub engine: Engine,
+    pub session_id: Option<String>,
+    pub block_id: Option<String>,
+    pub label: String,
+    pub session_file: String,
+    pub timestamp: String,
+    pub text: String,
+    #[serde(default)]
+    pub is_queued: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationTurn {
+    pub role: String,
+    pub timestamp: Option<String>,
+    pub text: String,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedSession {
+    pub engine: Engine,
+    pub session_id: Option<String>,
+    pub session_file: PathBuf,
+    pub cwd: Option<String>,
+    pub agent_name: Option<String>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub last_activity_at: Option<String>,
+    pub current_goal: Option<String>,
+    pub user_messages: Vec<UserIntervention>,
+    pub turns: Vec<ConversationTurn>,
+    pub errors: Vec<String>,
+    pub detected_commits: Vec<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// True if an AGY transcript contains at least one top-level `USER_EXPLICIT` entry.
+    #[serde(default)]
+    pub has_user_explicit: bool,
+    /// Earliest timestamp of a `USER_INPUT` / user message (used for AGY main-session disambiguation).
+    pub earliest_user_timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InspectResponse {
+    pub conversation: ConversationSummary,
+    pub depth: InspectDepth,
+    pub session_file: Option<String>,
+    pub current_goal: Option<String>,
+    pub recent_user_messages: Vec<UserIntervention>,
+    pub recent_assistant_conclusions: Vec<ConversationTurn>,
+    pub turns: Option<Vec<ConversationTurn>>,
+    pub detected_commits: Vec<String>,
+    pub errors: Vec<String>,
+    pub blockers: Vec<String>,
+    pub raw_screen: Option<String>,
+    pub token_usage: Option<TokenUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+/// Configurable root paths for the three engine log stores (overridable in tests).
+#[derive(Debug, Clone)]
+pub struct EngineLogRoots {
+    pub claude_projects_dir: PathBuf,
+    pub agy_root_dir: PathBuf,
+    pub codex_sessions_dir: PathBuf,
+}
+
+impl Default for EngineLogRoots {
+    fn default() -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            claude_projects_dir: home.join(".claude").join("projects"),
+            agy_root_dir: home.join(".gemini").join("antigravity-cli"),
+            codex_sessions_dir: home.join(".codex").join("sessions"),
+        }
+    }
+}
+
+/// Single batched `lsof -n -P -Fn -p <csv>` query to discover open files for all given PIDs.
+pub fn collect_open_files_for_pids(pids: &[u32]) -> HashMap<u32, Vec<PathBuf>> {
+    let mut map: HashMap<u32, Vec<PathBuf>> = HashMap::new();
+    let unique: Vec<u32> = {
+        let mut set = HashSet::new();
+        pids.iter()
+            .copied()
+            .filter(|&p| p > 0 && set.insert(p))
+            .collect()
+    };
+    if unique.is_empty() {
+        return map;
+    }
+
+    // Also include direct children of these PIDs (e.g. agy CLI -> language_server_macos)
+    let mut expanded = unique.clone();
+    let mut seen: HashSet<u32> = unique.iter().copied().collect();
+    for &pid in &unique {
+        if let Ok(out) = Command::new("pgrep")
+            .args(["-P", &pid.to_string()])
+            .stdin(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Ok(child_pid) = line.trim().parse::<u32>()
+                    && seen.insert(child_pid)
+                {
+                    expanded.push(child_pid);
+                }
+            }
+        }
+    }
+
+    let pid_csv = expanded
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let Ok(out) = Command::new("lsof")
+        .args(["-n", "-P", "-Fn", "-p", &pid_csv])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return map;
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut current_pid: Option<u32> = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            current_pid = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix('n')
+            && let Some(pid) = current_pid
+            && rest.starts_with('/')
+        {
+            map.entry(pid).or_default().push(PathBuf::from(rest));
+        }
+    }
+
+    // Propagate child PIDs' open files back to parent PIDs for easy lookup
+    for &parent in &unique {
+        if let Ok(out) = Command::new("pgrep")
+            .args(["-P", &parent.to_string()])
+            .stdin(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let mut extra = Vec::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Ok(child_pid) = line.trim().parse::<u32>()
+                    && let Some(files) = map.get(&child_pid)
+                {
+                    extra.extend(files.iter().cloned());
+                }
+            }
+            if !extra.is_empty() {
+                map.entry(parent).or_default().extend(extra);
+            }
+        }
+    }
+
+    map
+}
+
+/// Resolve and parse the 1:1 session log file for a discovered conversation.
+pub fn resolve_and_parse_session(
+    conv: &ConversationSummary,
+    roots: &EngineLogRoots,
+    open_files_by_pid: &HashMap<u32, Vec<PathBuf>>,
+    exclude_prefixes: &[String],
+) -> Option<ParsedSession> {
+    let open_files = gather_open_files_for_conv(conv, open_files_by_pid);
+    match conv.engine {
+        Engine::Claude => {
+            let path = resolve_claude_session_file(
+                conv.cwd.as_deref(),
+                conv.resume_session_id.as_deref(),
+                Some(&conv.label),
+                &open_files,
+                &roots.claude_projects_dir,
+            )?;
+            parse_claude_jsonl(
+                &path,
+                &conv.label,
+                Some(&conv.block_id),
+                exclude_prefixes,
+            )
+            .ok()
+        }
+        Engine::Agy => {
+            let title_hint = conv
+                .osc_status
+                .as_ref()
+                .and_then(|o| o.title.as_deref())
+                .or(conv.terminal_title.as_deref());
+            let path = resolve_agy_session_file(
+                &open_files,
+                &roots.agy_root_dir,
+                title_hint,
+                conv.cwd.as_deref(),
+            )?;
+            parse_agy_transcript(
+                &path,
+                &conv.label,
+                Some(&conv.block_id),
+                exclude_prefixes,
+            )
+            .ok()
+        }
+        Engine::Codex => {
+            let path = resolve_codex_session_file(
+                &open_files,
+                conv.cwd.as_deref(),
+                &roots.codex_sessions_dir,
+            )?;
+            parse_codex_rollout(
+                &path,
+                &conv.label,
+                Some(&conv.block_id),
+                exclude_prefixes,
+            )
+            .ok()
+        }
+        _ => None,
+    }
+}
+
+fn gather_open_files_for_conv(
+    conv: &ConversationSummary,
+    open_files_by_pid: &HashMap<u32, Vec<PathBuf>>,
+) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pids = Vec::new();
+    if let Some(p) = conv.pid {
+        pids.push(p);
+    }
+    for &p in &conv.candidate_pids {
+        if !pids.contains(&p) {
+            pids.push(p);
+        }
+    }
+    for pid in pids {
+        if let Some(list) = open_files_by_pid.get(&pid) {
+            for f in list {
+                if seen.insert(f.clone()) {
+                    files.push(f.clone());
+                }
+            }
+        }
+    }
+    files
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code 1:1 binding & parser
+// ---------------------------------------------------------------------------
+
+pub fn encode_claude_project_dir(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| match c {
+            '/' | '.' | ' ' => '-',
+            other => other,
+        })
+        .collect()
+}
+
+pub fn resolve_claude_session_file(
+    cwd: Option<&str>,
+    resume_id: Option<&str>,
+    label: Option<&str>,
+    open_files: &[PathBuf],
+    claude_projects_dir: &Path,
+) -> Option<PathBuf> {
+    // 1. Direct `--resume <uuid>` match in encoded cwd dir
+    if let Some(uuid) = resume_id {
+        if let Some(c) = cwd {
+            for encoded in [
+                encode_claude_project_dir(c),
+                c.replace('/', "-"),
+            ] {
+                let direct = claude_projects_dir
+                    .join(&encoded)
+                    .join(format!("{uuid}.jsonl"));
+                if direct.is_file() {
+                    return Some(direct);
+                }
+            }
+        }
+        // Fallback: search all project dirs for `<uuid>.jsonl`
+        if let Ok(entries) = fs::read_dir(claude_projects_dir) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join(format!("{uuid}.jsonl"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    // 2. Open `.jsonl` from lsof
+    for f in open_files {
+        let s = f.to_string_lossy();
+        if s.contains(".claude/projects/") && s.ends_with(".jsonl") && f.is_file() {
+            return Some(f.clone());
+        }
+    }
+
+    // 3. Fallback: encoded cwd directory -> match agentName == label or most recent mtime
+    if let Some(c) = cwd {
+        for encoded in [encode_claude_project_dir(c), c.replace('/', "-")] {
+            let dir = claude_projects_dir.join(&encoded);
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut candidates: Vec<(SystemTime, PathBuf)> = fs::read_dir(&dir)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+                .filter_map(|p| {
+                    let mtime = fs::metadata(&p).ok()?.modified().ok()?;
+                    Some((mtime, p))
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+            if let Some(lbl) = label
+                && !lbl.is_empty()
+            {
+                for (_, path) in candidates.iter().take(15) {
+                    if claude_jsonl_has_agent_name(path, lbl) {
+                        return Some(path.clone());
+                    }
+                }
+            }
+            if let Some((_, newest)) = candidates.into_iter().next() {
+                return Some(newest);
+            }
+        }
+    }
+
+    None
+}
+
+fn claude_jsonl_has_agent_name(path: &Path, target: &str) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let needle = format!("\"agentName\":\"{target}\"");
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(200).flatten() {
+        if line.contains(&needle) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn parse_claude_jsonl(
+    path: &Path,
+    default_label: &str,
+    block_id: Option<&str>,
+    exclude_prefixes: &[String],
+) -> Result<ParsedSession> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+
+    let mut session_id: Option<String> = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string);
+    let mut cwd: Option<String> = None;
+    let mut agent_name: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut last_activity_at: Option<String> = None;
+    let mut user_messages: Vec<UserIntervention> = Vec::new();
+    let mut turns: Vec<ConversationTurn> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut commits: Vec<String> = Vec::new();
+    let mut input_tokens: Option<u64> = None;
+    let mut output_tokens: Option<u64> = None;
+    let mut seen_user_keys: HashSet<String> = HashSet::new();
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        if let Some(sid) = v.get("sessionId").and_then(Value::as_str)
+            && !sid.is_empty()
+        {
+            session_id = Some(sid.to_string());
+        }
+        if let Some(c) = v.get("cwd").and_then(Value::as_str)
+            && !c.is_empty()
+        {
+            cwd = Some(c.to_string());
+        }
+        if let Some(an) = v.get("agentName").and_then(Value::as_str)
+            && !an.is_empty()
+        {
+            agent_name = Some(an.to_string());
+        }
+        let ts = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(ref t) = ts {
+            last_activity_at = Some(t.clone());
+        }
+
+        let rec_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match rec_type {
+            "user" => {
+                if v.get("isMeta").and_then(Value::as_bool).unwrap_or(false) {
+                    continue;
+                }
+                if let Some(content) = v.pointer("/message/content") {
+                    if let Some(text) = extract_claude_user_text(content) {
+                        let cleaned = normalize_whitespace(&text);
+                        if !cleaned.is_empty()
+                            && !is_noise_user_message(&cleaned, exclude_prefixes)
+                        {
+                            let ts_val = ts.clone().unwrap_or_default();
+                            let dedup_key = format!("{ts_val}|{cleaned}");
+                            if seen_user_keys.insert(dedup_key) {
+                                let label = agent_name
+                                    .clone()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| default_label.to_string());
+                                let id = format!(
+                                    "claude:{}:{line_idx}",
+                                    session_id.as_deref().unwrap_or("unknown")
+                                );
+                                user_messages.push(UserIntervention {
+                                    id,
+                                    engine: Engine::Claude,
+                                    session_id: session_id.clone(),
+                                    block_id: block_id.map(ToString::to_string),
+                                    label,
+                                    session_file: path.to_string_lossy().into_owned(),
+                                    timestamp: ts_val,
+                                    text: truncate_chars(&cleaned, 500),
+                                    is_queued: false,
+                                });
+                            }
+                            turns.push(ConversationTurn {
+                                role: "user".to_string(),
+                                timestamp: ts.clone(),
+                                text: truncate_chars(&cleaned, 1200),
+                                model: None,
+                                is_error: false,
+                            });
+                        }
+                    } else if let Some(err) = extract_claude_tool_error(content) {
+                        push_unique_limited(&mut errors, err, 20);
+                    }
+                }
+            }
+            "queue-operation" => {
+                if v.get("operation").and_then(Value::as_str) == Some("enqueue") {
+                    let text = v
+                        .get("content")
+                        .and_then(|c| {
+                            c.as_str()
+                                .map(ToString::to_string)
+                                .or_else(|| extract_claude_user_text(c))
+                        })
+                        .unwrap_or_default();
+                    let cleaned = normalize_whitespace(&text);
+                    if !cleaned.is_empty() && !is_noise_user_message(&cleaned, exclude_prefixes) {
+                        let ts_val = ts.clone().unwrap_or_default();
+                        let dedup_key = format!("{ts_val}|{cleaned}");
+                        if seen_user_keys.insert(dedup_key) {
+                            let label = agent_name
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| default_label.to_string());
+                            let id = format!(
+                                "claude-q:{}:{line_idx}",
+                                session_id.as_deref().unwrap_or("unknown")
+                            );
+                            user_messages.push(UserIntervention {
+                                id,
+                                engine: Engine::Claude,
+                                session_id: session_id.clone(),
+                                block_id: block_id.map(ToString::to_string),
+                                label,
+                                session_file: path.to_string_lossy().into_owned(),
+                                timestamp: ts_val,
+                                text: truncate_chars(&cleaned, 500),
+                                is_queued: true,
+                            });
+                        }
+                    }
+                }
+            }
+            "assistant" => {
+                if let Some(m) = v.pointer("/message/model").and_then(Value::as_str)
+                    && !m.is_empty()
+                {
+                    model = Some(m.to_string());
+                }
+                if let Some(inp) = v
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    input_tokens = Some(inp);
+                }
+                if let Some(outp) = v
+                    .pointer("/message/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    output_tokens = Some(outp);
+                }
+                let is_api_err = v
+                    .get("isApiErrorMessage")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(content) = v.pointer("/message/content")
+                    && let Some(text) = extract_claude_assistant_text(content)
+                {
+                    let trimmed_text = text.trim();
+                    if !trimmed_text.is_empty() {
+                        extract_commits_into(trimmed_text, &mut commits);
+                        let has_err = is_api_err || looks_like_error_text(trimmed_text);
+                        if has_err {
+                            push_unique_limited(
+                                &mut errors,
+                                truncate_chars(trimmed_text, 240),
+                                20,
+                            );
+                        }
+                        turns.push(ConversationTurn {
+                            role: "assistant".to_string(),
+                            timestamp: ts.clone(),
+                            text: truncate_chars(trimmed_text, 1200),
+                            model: model.clone(),
+                            is_error: has_err,
+                        });
+                    }
+                }
+            }
+            "system" => {
+                if v.get("level").and_then(Value::as_str) == Some("error")
+                    && let Some(content) = v.get("content").and_then(Value::as_str)
+                {
+                    push_unique_limited(&mut errors, truncate_chars(content.trim(), 240), 20);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let earliest_user_timestamp = user_messages
+        .first()
+        .map(|m| m.timestamp.clone())
+        .filter(|s| !s.is_empty());
+    let current_goal = user_messages
+        .first()
+        .map(|m| truncate_chars(&m.text, 200));
+
+    Ok(ParsedSession {
+        engine: Engine::Claude,
+        session_id,
+        session_file: path.to_path_buf(),
+        cwd,
+        agent_name,
+        title: None,
+        model,
+        last_activity_at,
+        current_goal,
+        user_messages,
+        turns,
+        errors,
+        detected_commits: commits,
+        input_tokens,
+        output_tokens,
+        has_user_explicit: !earliest_user_timestamp.is_none(),
+        earliest_user_timestamp,
+    })
+}
+
+fn extract_claude_user_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(arr) => {
+            // Skip tool_result messages — they are tool responses, not user inputs
+            if arr
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+            {
+                return None;
+            }
+            let mut parts = Vec::new();
+            let mut has_image = false;
+            for item in arr {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = item.get("text").and_then(Value::as_str) {
+                            parts.push(t.to_string());
+                        }
+                    }
+                    Some("image") => has_image = true,
+                    _ => {}
+                }
+            }
+            let joined = parts.join(" ");
+            if !joined.trim().is_empty() {
+                Some(joined)
+            } else if has_image {
+                Some("[image]".to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_claude_tool_error(content: &Value) -> Option<String> {
+    let arr = content.as_array()?;
+    for item in arr {
+        if item.get("type").and_then(Value::as_str) == Some("tool_result")
+            && item.get("is_error").and_then(Value::as_bool) == Some(true)
+        {
+            if let Some(text) = item.get("content").and_then(Value::as_str) {
+                return Some(truncate_chars(text.trim(), 240));
+            }
+        }
+    }
+    None
+}
+
+fn extract_claude_assistant_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(arr) => {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity (`agy`) 1:1 binding & transcript parser
+// ---------------------------------------------------------------------------
+
+pub fn extract_agy_conversation_uuids(open_files: &[PathBuf]) -> Vec<String> {
+    let mut uuids = Vec::new();
+    let mut seen = HashSet::new();
+    for path in open_files {
+        let s = path.to_string_lossy();
+        if let Some(pos) = s.find("conversations/") {
+            let rest = &s[pos + "conversations/".len()..];
+            let file_name = rest.split('/').next().unwrap_or("");
+            // Strip `.db`, `.db-wal`, `.db-shm`, `.sqlite`, etc.
+            let stem = file_name
+                .split(".db")
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(".sqlite");
+            if is_uuid_like(stem) && seen.insert(stem.to_string()) {
+                uuids.push(stem.to_string());
+            }
+        }
+    }
+    uuids
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    s.len() == 36
+        && s.chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-')
+        && s.matches('-').count() == 4
+}
+
+pub fn resolve_agy_session_file(
+    open_files: &[PathBuf],
+    agy_root_dir: &Path,
+    title_hint: Option<&str>,
+    cwd_hint: Option<&str>,
+) -> Option<PathBuf> {
+    let brain_dir = agy_root_dir.join("brain");
+    let uuids = extract_agy_conversation_uuids(open_files);
+
+    let mut candidates: Vec<PathBuf> = uuids
+        .into_iter()
+        .map(|u| {
+            brain_dir
+                .join(u)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl")
+        })
+        .filter(|p| p.is_file())
+        .collect();
+
+    // If an active AGY process currently only holds a swarm worker/subagent DB open (while the
+    // main coordinator DB is closed/idle), follow `sender=<parent-uuid>` in the worker's
+    // initial SYSTEM_MESSAGE back to the parent conversation transcript!
+    if !candidates.is_empty() {
+        let mut extra_parents = Vec::new();
+        for c in &candidates {
+            if let Some(parent_uuid) = extract_agy_parent_uuid(c) {
+                let parent_path = brain_dir
+                    .join(parent_uuid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                if parent_path.is_file()
+                    && !candidates.contains(&parent_path)
+                    && !extra_parents.contains(&parent_path)
+                {
+                    extra_parents.push(parent_path);
+                }
+            }
+        }
+        candidates.extend(extra_parents);
+    }
+
+    let from_lsof = !candidates.is_empty();
+
+    if !from_lsof {
+        // Fallback: scan recently modified transcripts under brain/, requiring a real title or cwd match
+        // so an idle AGY tab never falsely binds to a different conversation's transcript!
+        if let Ok(entries) = fs::read_dir(&brain_dir) {
+            let mut recent: Vec<(SystemTime, PathBuf)> = entries
+                .flatten()
+                .map(|e| {
+                    e.path()
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl")
+                })
+                .filter(|p| p.is_file())
+                .filter_map(|p| {
+                    let mtime = fs::metadata(&p).ok()?.modified().ok()?;
+                    Some((mtime, p))
+                })
+                .collect();
+            recent.sort_by(|a, b| b.0.cmp(&a.0));
+            candidates = recent.into_iter().take(25).map(|(_, p)| p).collect();
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    if from_lsof && candidates.len() == 1 {
+        return candidates.into_iter().next();
+    }
+
+    // Disambiguate when multiple `.db` files are open (e.g. main session + subagents/swarm workers):
+    // Priority:
+    // 1. Contains top-level `source == "USER_EXPLICIT"`
+    // 2. Title or cwd matches `title_hint` / `cwd_hint`
+    // 3. Earliest `USER_INPUT` timestamp (root/main conversation rather than newly spawned subagent)
+    let mut scored: Vec<(i32, bool, String, PathBuf)> = Vec::new();
+    for path in candidates {
+        if let Ok(parsed) = parse_agy_transcript(&path, "", None, &[]) {
+            let mut score = 0i32;
+            let mut matched_hint = false;
+            if parsed.has_user_explicit {
+                score += 100;
+            }
+            if let Some(th) = title_hint
+                && !th.trim().is_empty()
+            {
+                let th_l = th.to_ascii_lowercase();
+                let matches_title = parsed
+                    .title
+                    .as_deref()
+                    .map(|t| {
+                        let tl = t.to_ascii_lowercase();
+                        tl.contains(&th_l) || th_l.contains(&tl)
+                    })
+                    .unwrap_or(false)
+                    || parsed
+                        .user_messages
+                        .iter()
+                        .any(|m| m.text.to_ascii_lowercase().contains(&th_l));
+                if matches_title {
+                    score += 50;
+                    matched_hint = true;
+                }
+            }
+            if let Some(cw) = cwd_hint
+                && !cw.is_empty()
+            {
+                if parsed.cwd.as_deref() == Some(cw) || agy_transcript_mentions_cwd(&path, cw) {
+                    score += 40;
+                    matched_hint = true;
+                }
+            }
+            // In fallback mode (no lsof hits), require an actual title or cwd match
+            if !from_lsof && !matched_hint {
+                continue;
+            }
+            let ts_key = parsed
+                .earliest_user_timestamp
+                .unwrap_or_else(|| "9999-99-99T99:99:99Z".to_string());
+            scored.push((score, matched_hint, ts_key, path));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    scored.into_iter().next().map(|(_, _, _, p)| p)
+}
+
+fn agy_transcript_mentions_cwd(path: &Path, cwd: &str) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(20).flatten() {
+        if line.contains(cwd) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_agy_parent_uuid(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(5).flatten() {
+        if let Some(pos) = line.find("sender=") {
+            let rest = &line[pos + "sender=".len()..];
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
+                .collect();
+            if is_uuid_like(&token) {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+pub fn strip_user_request_tags(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after.find("</USER_REQUEST>") {
+            return after[..end].trim().to_string();
+        }
+        return after.trim().to_string();
+    }
+    raw.replace("<USER_REQUEST>", "")
+        .replace("</USER_REQUEST>", "")
+        .trim()
+        .to_string()
+}
+
+pub fn parse_agy_transcript(
+    path: &Path,
+    default_label: &str,
+    block_id: Option<&str>,
+    exclude_prefixes: &[String],
+) -> Result<ParsedSession> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+
+    // Extract conversation UUID from `.../brain/<uuid>/.system_generated/logs/transcript.jsonl`
+    let session_id = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string);
+
+    let mut model: Option<String> = None;
+    let mut last_activity_at: Option<String> = None;
+    let mut user_messages: Vec<UserIntervention> = Vec::new();
+    let mut turns: Vec<ConversationTurn> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut commits: Vec<String> = Vec::new();
+    let mut input_tokens: Option<u64> = None;
+    let mut output_tokens: Option<u64> = None;
+    let mut has_user_explicit = false;
+    let mut earliest_user_timestamp: Option<String> = None;
+    let mut title: Option<String> = None;
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let ts = v
+            .get("created_at")
+            .or_else(|| v.get("timestamp"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(ref t) = ts {
+            last_activity_at = Some(t.clone());
+        }
+
+        let source = v.get("source").and_then(Value::as_str).unwrap_or("");
+        let step_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+
+        if source == "USER_EXPLICIT" {
+            has_user_explicit = true;
+        }
+
+        if step_type == "USER_INPUT" || source == "USER_EXPLICIT" {
+            let raw_content = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.get("user_input"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let unwrapped = strip_user_request_tags(raw_content);
+            let cleaned = normalize_whitespace(&unwrapped);
+            if !cleaned.is_empty() {
+                if let Some(ref t) = ts {
+                    if earliest_user_timestamp
+                        .as_deref()
+                        .map(|cur| t.as_str() < cur)
+                        .unwrap_or(true)
+                    {
+                        earliest_user_timestamp = Some(t.clone());
+                    }
+                }
+                if title.is_none() {
+                    title = Some(truncate_chars(&cleaned, 80));
+                }
+                if !is_noise_user_message(&cleaned, exclude_prefixes) {
+                    let id = format!(
+                        "agy:{}:{line_idx}",
+                        session_id.as_deref().unwrap_or("unknown")
+                    );
+                    user_messages.push(UserIntervention {
+                        id,
+                        engine: Engine::Agy,
+                        session_id: session_id.clone(),
+                        block_id: block_id.map(ToString::to_string),
+                        label: default_label.to_string(),
+                        session_file: path.to_string_lossy().into_owned(),
+                        timestamp: ts.clone().unwrap_or_default(),
+                        text: truncate_chars(&cleaned, 500),
+                        is_queued: false,
+                    });
+                    turns.push(ConversationTurn {
+                        role: "user".to_string(),
+                        timestamp: ts.clone(),
+                        text: truncate_chars(&cleaned, 1200),
+                        model: None,
+                        is_error: false,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if step_type == "PLANNER_RESPONSE" || source == "MODEL" {
+            if let Some(m) = v.get("model").and_then(Value::as_str)
+                && !m.is_empty()
+            {
+                model = Some(m.to_string());
+            }
+            if let Some(inp) = v.get("input_tokens").and_then(Value::as_u64) {
+                input_tokens = Some(inp);
+            }
+            if let Some(outp) = v.get("output_tokens").and_then(Value::as_u64) {
+                output_tokens = Some(outp);
+            }
+
+            if step_type == "PLANNER_RESPONSE" {
+                let text = v
+                    .get("response")
+                    .or_else(|| v.get("content"))
+                    .or_else(|| v.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !text.is_empty() {
+                    extract_commits_into(text, &mut commits);
+                    let is_err = status.eq_ignore_ascii_case("ERROR")
+                        || status.eq_ignore_ascii_case("FAILED")
+                        || looks_like_error_text(text);
+                    if is_err {
+                        push_unique_limited(&mut errors, truncate_chars(text, 240), 20);
+                    }
+                    turns.push(ConversationTurn {
+                        role: "assistant".to_string(),
+                        timestamp: ts.clone(),
+                        text: truncate_chars(text, 1200),
+                        model: model.clone(),
+                        is_error: is_err,
+                    });
+                }
+            }
+        }
+
+        if status.eq_ignore_ascii_case("ERROR") || status.eq_ignore_ascii_case("FAILED") {
+            let err_msg = v
+                .get("error")
+                .or_else(|| v.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("step error");
+            if !err_msg.trim().is_empty() {
+                push_unique_limited(&mut errors, truncate_chars(err_msg.trim(), 240), 20);
+            }
+        }
+    }
+
+    let current_goal = user_messages
+        .first()
+        .map(|m| truncate_chars(&m.text, 200));
+
+    Ok(ParsedSession {
+        engine: Engine::Agy,
+        session_id,
+        session_file: path.to_path_buf(),
+        cwd: None,
+        agent_name: None,
+        title,
+        model,
+        last_activity_at,
+        current_goal,
+        user_messages,
+        turns,
+        errors,
+        detected_commits: commits,
+        input_tokens,
+        output_tokens,
+        has_user_explicit,
+        earliest_user_timestamp,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Codex 1:1 binding & rollout parser
+// ---------------------------------------------------------------------------
+
+pub fn resolve_codex_session_file(
+    open_files: &[PathBuf],
+    cwd: Option<&str>,
+    codex_sessions_dir: &Path,
+) -> Option<PathBuf> {
+    // 1. Open rollout-*.jsonl directly from lsof.
+    // A Codex process with spawned subagents keeps multiple rollout files open simultaneously;
+    // prefer top-level CLI sessions (`session_meta.payload.source == "cli"`, not `{"subagent": ...}`),
+    // tie-breaking by earliest filename/timestamp.
+    let mut open_rollouts: Vec<PathBuf> = Vec::new();
+    let mut seen = HashSet::new();
+    for f in open_files {
+        let s = f.to_string_lossy();
+        if s.contains(".codex/sessions/") && s.ends_with(".jsonl") && f.is_file() && seen.insert(f.clone()) {
+            open_rollouts.push(f.clone());
+        }
+    }
+    if !open_rollouts.is_empty() {
+        return pick_main_codex_rollout(open_rollouts, cwd);
+    }
+
+    // 2. Fallback: walk codex_sessions_dir sorted by mtime descending and match cwd (preferring non-subagent)
+    let mut rollouts: Vec<(SystemTime, PathBuf)> = Vec::new();
+    collect_jsonl_recursive(codex_sessions_dir, 4, &mut rollouts);
+    rollouts.sort_by(|a, b| b.0.cmp(&a.0));
+
+    if let Some(target_cwd) = cwd {
+        let canonical_target = fs::canonicalize(target_cwd)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| target_cwd.to_string());
+        let mut fallback_subagent: Option<PathBuf> = None;
+        for (_, path) in rollouts.iter().take(40) {
+            let (file_cwd, is_subagent) = peek_codex_meta(path);
+            if let Some(fc) = file_cwd {
+                let canonical_file = fs::canonicalize(&fc)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(fc);
+                if canonical_file == canonical_target {
+                    if !is_subagent {
+                        return Some(path.clone());
+                    } else if fallback_subagent.is_none() {
+                        fallback_subagent = Some(path.clone());
+                    }
+                }
+            }
+        }
+        return fallback_subagent;
+    }
+
+    None
+}
+
+fn pick_main_codex_rollout(paths: Vec<PathBuf>, cwd: Option<&str>) -> Option<PathBuf> {
+    let canonical_target = cwd.map(|c| {
+        fs::canonicalize(c)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| c.to_string())
+    });
+
+    let mut scored: Vec<(i32, String, PathBuf)> = paths
+        .into_iter()
+        .map(|p| {
+            let (file_cwd, is_subagent) = peek_codex_meta(&p);
+            let mut score = if is_subagent { 0 } else { 100 };
+            if let (Some(tc), Some(fc)) = (&canonical_target, file_cwd) {
+                let cf = fs::canonicalize(&fc)
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or(fc);
+                if cf == *tc {
+                    score += 50;
+                }
+            }
+            let name_key = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            (score, name_key, p)
+        })
+        .collect();
+    // Higher score first; on ties, earlier rollout filename timestamp wins (root session)
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().next().map(|(_, _, p)| p)
+}
+
+fn collect_jsonl_recursive(dir: &Path, max_depth: usize, out: &mut Vec<(SystemTime, PathBuf)>) {
+    if max_depth == 0 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_jsonl_recursive(&path, max_depth - 1, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && let Ok(meta) = fs::metadata(&path)
+            && let Ok(mtime) = meta.modified()
+        {
+            out.push((mtime, path));
+        }
+    }
+}
+
+fn peek_codex_meta(path: &Path) -> (Option<String>, bool) {
+    let Ok(file) = File::open(path) else {
+        return (None, false);
+    };
+    let reader = BufReader::new(file);
+    let mut cwd = None;
+    let mut is_subagent = false;
+    for line in reader.lines().take(25).flatten() {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) == Some("session_meta") {
+            if let Some(src) = v.pointer("/payload/source")
+                && src.is_object()
+                && src.get("subagent").is_some()
+            {
+                is_subagent = true;
+            }
+        }
+        if cwd.is_none()
+            && let Some(c) = v.pointer("/payload/cwd").and_then(Value::as_str)
+            && !c.is_empty()
+        {
+            cwd = Some(c.to_string());
+        }
+        if cwd.is_some() && v.get("type").and_then(Value::as_str) == Some("session_meta") {
+            break;
+        }
+    }
+    (cwd, is_subagent)
+}
+
+pub fn parse_codex_rollout(
+    path: &Path,
+    default_label: &str,
+    block_id: Option<&str>,
+    exclude_prefixes: &[String],
+) -> Result<ParsedSession> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+
+    let mut session_id: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut last_activity_at: Option<String> = None;
+    let mut user_messages: Vec<UserIntervention> = Vec::new();
+    let mut turns: Vec<ConversationTurn> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut commits: Vec<String> = Vec::new();
+    let mut input_tokens: Option<u64> = None;
+    let mut output_tokens: Option<u64> = None;
+    let mut seen_user_texts: HashSet<String> = HashSet::new();
+    let mut last_assistant_text: Option<String> = None;
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let ts = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(ref t) = ts {
+            last_activity_at = Some(t.clone());
+        }
+
+        let rec_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = v.get("payload").unwrap_or(&Value::Null);
+
+        match rec_type {
+            "session_meta" => {
+                if let Some(id) = payload.get("id").and_then(Value::as_str) {
+                    session_id = Some(id.to_string());
+                }
+                if let Some(c) = payload.get("cwd").and_then(Value::as_str) {
+                    cwd = Some(c.to_string());
+                }
+                if let Some(m) = payload.get("model").and_then(Value::as_str) {
+                    model = Some(m.to_string());
+                }
+            }
+            "turn_context" => {
+                if let Some(c) = payload.get("cwd").and_then(Value::as_str) {
+                    cwd = Some(c.to_string());
+                }
+                if let Some(m) = payload.get("model").and_then(Value::as_str) {
+                    model = Some(m.to_string());
+                }
+            }
+            "event_msg" => {
+                let ev_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                match ev_type {
+                    "user_message" => {
+                        if let Some(msg) = payload.get("message").and_then(Value::as_str) {
+                            let cleaned = normalize_whitespace(msg);
+                            if !cleaned.is_empty()
+                                && !is_noise_user_message(&cleaned, exclude_prefixes)
+                            {
+                                let key = format!(
+                                    "{}|{}",
+                                    ts.as_deref().unwrap_or(""),
+                                    truncate_chars(&cleaned, 200)
+                                );
+                                if seen_user_texts.insert(key) {
+                                    let id = format!(
+                                        "codex:{}:{line_idx}",
+                                        session_id.as_deref().unwrap_or("unknown")
+                                    );
+                                    user_messages.push(UserIntervention {
+                                        id,
+                                        engine: Engine::Codex,
+                                        session_id: session_id.clone(),
+                                        block_id: block_id.map(ToString::to_string),
+                                        label: default_label.to_string(),
+                                        session_file: path.to_string_lossy().into_owned(),
+                                        timestamp: ts.clone().unwrap_or_default(),
+                                        text: truncate_chars(&cleaned, 500),
+                                        is_queued: false,
+                                    });
+                                    turns.push(ConversationTurn {
+                                        role: "user".to_string(),
+                                        timestamp: ts.clone(),
+                                        text: truncate_chars(&cleaned, 1200),
+                                        model: None,
+                                        is_error: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    "agent_message" => {
+                        if let Some(msg) = payload.get("message").and_then(Value::as_str) {
+                            let trimmed_msg = msg.trim();
+                            if !trimmed_msg.is_empty()
+                                && last_assistant_text.as_deref() != Some(trimmed_msg)
+                            {
+                                last_assistant_text = Some(trimmed_msg.to_string());
+                                extract_commits_into(trimmed_msg, &mut commits);
+                                let is_err = looks_like_error_text(trimmed_msg);
+                                if is_err {
+                                    push_unique_limited(
+                                        &mut errors,
+                                        truncate_chars(trimmed_msg, 240),
+                                        20,
+                                    );
+                                }
+                                turns.push(ConversationTurn {
+                                    role: "assistant".to_string(),
+                                    timestamp: ts.clone(),
+                                    text: truncate_chars(trimmed_msg, 1200),
+                                    model: model.clone(),
+                                    is_error: is_err,
+                                });
+                            }
+                        }
+                    }
+                    "error" | "turn_aborted" => {
+                        let msg = payload
+                            .get("message")
+                            .or_else(|| payload.get("reason"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(ev_type);
+                        push_unique_limited(&mut errors, truncate_chars(msg.trim(), 240), 20);
+                    }
+                    "token_count" => {
+                        if let Some(inp) = payload
+                            .pointer("/info/total_token_usage/input_tokens")
+                            .and_then(Value::as_u64)
+                        {
+                            input_tokens = Some(inp);
+                        }
+                        if let Some(outp) = payload
+                            .pointer("/info/total_token_usage/output_tokens")
+                            .and_then(Value::as_u64)
+                        {
+                            output_tokens = Some(outp);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "response_item" => {
+                let item_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                match item_type {
+                    "message" => {
+                        let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                        let text = extract_codex_message_content(payload.get("content"));
+                        let cleaned = normalize_whitespace(&text);
+                        if role == "user"
+                            && !cleaned.is_empty()
+                            && !is_codex_system_wrapper(&cleaned)
+                            && !is_noise_user_message(&cleaned, exclude_prefixes)
+                        {
+                            // Avoid duplicating what `event_msg.user_message` already recorded
+                            let already_recent = user_messages
+                                .last()
+                                .map(|m| m.text == truncate_chars(&cleaned, 500))
+                                .unwrap_or(false);
+                            if !already_recent {
+                                let id = format!(
+                                    "codex-ri:{}:{line_idx}",
+                                    session_id.as_deref().unwrap_or("unknown")
+                                );
+                                user_messages.push(UserIntervention {
+                                    id,
+                                    engine: Engine::Codex,
+                                    session_id: session_id.clone(),
+                                    block_id: block_id.map(ToString::to_string),
+                                    label: default_label.to_string(),
+                                    session_file: path.to_string_lossy().into_owned(),
+                                    timestamp: ts.clone().unwrap_or_default(),
+                                    text: truncate_chars(&cleaned, 500),
+                                    is_queued: false,
+                                });
+                                turns.push(ConversationTurn {
+                                    role: "user".to_string(),
+                                    timestamp: ts.clone(),
+                                    text: truncate_chars(&cleaned, 1200),
+                                    model: None,
+                                    is_error: false,
+                                });
+                            }
+                        } else if role == "assistant" {
+                            let trimmed_text = text.trim();
+                            if !trimmed_text.is_empty()
+                                && last_assistant_text.as_deref() != Some(trimmed_text)
+                            {
+                                last_assistant_text = Some(trimmed_text.to_string());
+                                extract_commits_into(trimmed_text, &mut commits);
+                                let is_err = looks_like_error_text(trimmed_text);
+                                if is_err {
+                                    push_unique_limited(
+                                        &mut errors,
+                                        truncate_chars(trimmed_text, 240),
+                                        20,
+                                    );
+                                }
+                                turns.push(ConversationTurn {
+                                    role: "assistant".to_string(),
+                                    timestamp: ts.clone(),
+                                    text: truncate_chars(trimmed_text, 1200),
+                                    model: model.clone(),
+                                    is_error: is_err,
+                                });
+                            }
+                        }
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        if let Some(output) = payload.get("output").and_then(Value::as_str) {
+                            if output.contains("Process exited with code ")
+                                && !output.contains("Process exited with code 0")
+                            {
+                                push_unique_limited(
+                                    &mut errors,
+                                    truncate_chars(output.trim(), 240),
+                                    20,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let has_user_explicit = !user_messages.is_empty();
+    let earliest_user_timestamp = user_messages
+        .first()
+        .map(|m| m.timestamp.clone())
+        .filter(|s| !s.is_empty());
+    let current_goal = user_messages
+        .first()
+        .map(|m| truncate_chars(&m.text, 200));
+
+    Ok(ParsedSession {
+        engine: Engine::Codex,
+        session_id,
+        session_file: path.to_path_buf(),
+        cwd,
+        agent_name: None,
+        title: None,
+        model,
+        last_activity_at,
+        current_goal,
+        user_messages,
+        turns,
+        errors,
+        detected_commits: commits,
+        input_tokens,
+        output_tokens,
+        has_user_explicit,
+        earliest_user_timestamp,
+    })
+}
+
+fn extract_codex_message_content(content: Option<&Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|item| {
+                item.get("text")
+                    .or_else(|| item.get("input_text"))
+                    .or_else(|| item.get("output_text"))
+                    .and_then(Value::as_str)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn is_codex_system_wrapper(s: &str) -> bool {
+    s.starts_with("<environment_context>")
+        || s.starts_with("<INSTRUCTIONS>")
+        || s.starts_with("# AGENTS.md")
+        || s.starts_with("<permissions instructions>")
+        || s.starts_with("<collaboration_mode>")
+        || s.starts_with("<app-context>")
+}
+
+// ---------------------------------------------------------------------------
+// Noise filtering, commit/error extraction, and 3-tier inspect assembly
+// ---------------------------------------------------------------------------
+
+pub fn is_noise_user_message(cleaned: &str, extra_exclude_prefixes: &[String]) -> bool {
+    if cleaned.is_empty() {
+        return true;
+    }
+    const STRUCTURAL_PREFIXES: &[&str] = &[
+        "<",
+        "[Cross-session",
+        "This session is being continued",
+        "Base directory for this skill",
+        "Caveat:",
+        "Stop hook feedback:",
+        "[Request interrupted",
+        "[Scheduled",
+        "总控派活：",
+        "派活：读 ",
+    ];
+    if STRUCTURAL_PREFIXES.iter().any(|p| cleaned.starts_with(p)) {
+        return true;
+    }
+    if extra_exclude_prefixes
+        .iter()
+        .any(|p| !p.is_empty() && cleaned.starts_with(p.as_str()))
+    {
+        return true;
+    }
+    false
+}
+
+fn normalize_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn looks_like_error_text(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("api error:")
+        || lower.contains("safeguards flagged")
+        || lower.contains("rate_limit_error")
+        || lower.contains("overloaded_error")
+        || lower.contains("credit balance is too low")
+        || lower.contains("cannot continue this conversation")
+}
+
+fn commit_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\bcommit\s+|\[[a-z0-9_./-]+\s+)([0-9a-f]{7,40})\b")
+            .expect("valid commit regex")
+    })
+}
+
+fn extract_commits_into(text: &str, commits: &mut Vec<String>) {
+    for cap in commit_regex().captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let sha = m.as_str().to_string();
+            if !commits.contains(&sha) {
+                commits.push(sha);
+            }
+        }
+    }
+}
+
+fn push_unique_limited(vec: &mut Vec<String>, item: String, max_len: usize) {
+    if !item.is_empty() && !vec.contains(&item) {
+        if vec.len() >= max_len {
+            vec.remove(0);
+        }
+        vec.push(item);
+    }
+}
+
+pub fn build_inspect_response(
+    conv: ConversationSummary,
+    parsed: Option<ParsedSession>,
+    depth: InspectDepth,
+    user_turns_limit: usize,
+    recent_turns_limit: usize,
+    raw_screen: Option<String>,
+) -> InspectResponse {
+    let mut blockers = Vec::new();
+    if conv.state == ConversationState::AwaitingApproval {
+        blockers.push(format!("awaiting_approval: {}", conv.state_reason));
+    } else if conv.state == ConversationState::Error {
+        blockers.push(format!("error: {}", conv.state_reason));
+    }
+    if let Some(ref scr) = raw_screen {
+        if is_screen_confirming(scr) {
+            blockers.push(format!(
+                "screen confirmation:\n{}",
+                tail_non_empty_lines(scr, 10)
+            ));
+        }
+        if let Some(err) = detect_screen_error(scr) {
+            blockers.push(format!("screen error: {err}"));
+        }
+    }
+
+    let (
+        session_file,
+        current_goal,
+        recent_user_messages,
+        recent_assistant_conclusions,
+        all_turns,
+        detected_commits,
+        errors,
+        token_usage,
+    ) = if let Some(p) = parsed {
+        let user_start = p.user_messages.len().saturating_sub(user_turns_limit);
+        let recent_users = p.user_messages[user_start..].to_vec();
+
+        let assistant_turns: Vec<ConversationTurn> = p
+            .turns
+            .iter()
+            .filter(|t| t.role == "assistant")
+            .cloned()
+            .collect();
+        let asst_start = assistant_turns.len().saturating_sub(2);
+        let recent_conclusions: Vec<ConversationTurn> = assistant_turns[asst_start..]
+            .iter()
+            .map(|t| ConversationTurn {
+                role: t.role.clone(),
+                timestamp: t.timestamp.clone(),
+                text: truncate_chars(&t.text, 600),
+                model: t.model.clone(),
+                is_error: t.is_error,
+            })
+            .collect();
+
+        let turns_slice = if depth == InspectDepth::RecentTurns {
+            let start = p.turns.len().saturating_sub(recent_turns_limit);
+            Some(p.turns[start..].to_vec())
+        } else {
+            None
+        };
+
+        let usage = if p.input_tokens.is_some() || p.output_tokens.is_some() {
+            Some(TokenUsage {
+                input_tokens: p.input_tokens,
+                output_tokens: p.output_tokens,
+            })
+        } else {
+            None
+        };
+
+        (
+            Some(p.session_file.to_string_lossy().into_owned()),
+            p.current_goal.or_else(|| {
+                conv.osc_status
+                    .as_ref()
+                    .and_then(|o| o.title.clone())
+                    .or_else(|| conv.terminal_title.clone())
+            }),
+            recent_users,
+            recent_conclusions,
+            turns_slice,
+            p.detected_commits,
+            p.errors,
+            usage,
+        )
+    } else {
+        (
+            conv.session_file.clone(),
+            conv.osc_status
+                .as_ref()
+                .and_then(|o| o.title.clone())
+                .or_else(|| conv.terminal_title.clone()),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    };
+
+    let screen_out = match depth {
+        InspectDepth::RawScreen => raw_screen,
+        InspectDepth::Errors => raw_screen.map(|s| tail_non_empty_lines(&s, 25)),
+        _ => None,
+    };
+
+    InspectResponse {
+        conversation: conv,
+        depth,
+        session_file,
+        current_goal,
+        recent_user_messages,
+        recent_assistant_conclusions,
+        turns: all_turns,
+        detected_commits,
+        errors,
+        blockers,
+        raw_screen: screen_out,
+        token_usage,
+    }
+}

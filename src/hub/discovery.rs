@@ -1,0 +1,939 @@
+use crate::rex_client::{
+    FlatBlock, ProcessInfo, ProgramStatusRecord, ResumeRecord, RexClient, TerminalProcess,
+    parse_file_url_or_path,
+};
+use anyhow::Result;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::str::FromStr;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    Claude,
+    Agy,
+    Codex,
+    Opencode,
+    Shell,
+    Other,
+}
+
+impl Engine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Engine::Claude => "claude",
+            Engine::Agy => "agy",
+            Engine::Codex => "codex",
+            Engine::Opencode => "opencode",
+            Engine::Shell => "shell",
+            Engine::Other => "other",
+        }
+    }
+
+    pub fn sort_rank(&self) -> u8 {
+        match self {
+            Engine::Claude => 1,
+            Engine::Agy => 2,
+            Engine::Codex => 3,
+            Engine::Opencode => 4,
+            Engine::Shell => 8,
+            Engine::Other => 9,
+        }
+    }
+
+    pub fn is_ai_agent(&self) -> bool {
+        matches!(
+            self,
+            Engine::Claude | Engine::Agy | Engine::Codex | Engine::Opencode
+        )
+    }
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Engine {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" | "claude_code" => Ok(Engine::Claude),
+            "agy" | "antigravity" | "antigravity-cli" => Ok(Engine::Agy),
+            "codex" => Ok(Engine::Codex),
+            "opencode" => Ok(Engine::Opencode),
+            "shell" | "zsh" | "bash" | "fish" | "sh" => Ok(Engine::Shell),
+            "other" => Ok(Engine::Other),
+            other => Err(anyhow::anyhow!("unknown engine: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationState {
+    AwaitingApproval,
+    Error,
+    Working,
+    Idle,
+    Unknown,
+}
+
+impl ConversationState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConversationState::AwaitingApproval => "awaiting_approval",
+            ConversationState::Error => "error",
+            ConversationState::Working => "working",
+            ConversationState::Idle => "idle",
+            ConversationState::Unknown => "unknown",
+        }
+    }
+
+    pub fn priority_rank(&self) -> u8 {
+        match self {
+            ConversationState::AwaitingApproval => 4,
+            ConversationState::Error => 3,
+            ConversationState::Working => 2,
+            ConversationState::Idle => 1,
+            ConversationState::Unknown => 0,
+        }
+    }
+}
+
+impl std::fmt::Display for ConversationState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ConversationState {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "awaiting_approval" | "blocked" | "approval" => Ok(ConversationState::AwaitingApproval),
+            "error" | "failed" => Ok(ConversationState::Error),
+            "working" | "running" | "busy" => Ok(ConversationState::Working),
+            "idle" | "done" | "ready" => Ok(ConversationState::Idle),
+            "unknown" => Ok(ConversationState::Unknown),
+            other => Err(anyhow::anyhow!("unknown conversation state: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OscStatus {
+    pub state: String,
+    pub app: Option<String>,
+    pub effective_app: Option<String>,
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub msg: Option<String>,
+    pub progress: Option<f64>,
+    pub updated_at: Option<String>,
+}
+
+impl From<ProgramStatusRecord> for OscStatus {
+    fn from(r: ProgramStatusRecord) -> Self {
+        Self {
+            state: r.state,
+            app: r.app,
+            effective_app: r.effective_app,
+            kind: r.kind,
+            title: r.title,
+            msg: r.msg,
+            progress: r.progress,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GitMetadata {
+    pub repo_root: String,
+    pub branch: Option<String>,
+    pub head_short_sha: Option<String>,
+    pub dirty_count: usize,
+    pub is_worktree: bool,
+    pub worktree_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    pub session_id: String,
+    pub session_label: String,
+    pub window_id: String,
+    pub window_label: String,
+    pub block_id: String,
+    pub label: String,
+    pub flavor: String,
+    pub is_grouped: bool,
+    pub is_active_window: bool,
+    pub is_focused: bool,
+    pub engine: Engine,
+    pub state: ConversationState,
+    pub state_reason: String,
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_pids: Vec<u32>,
+    pub process_name: Option<String>,
+    pub cwd: Option<String>,
+    pub terminal_title: Option<String>,
+    pub osc_status: Option<OscStatus>,
+    pub resume_session_id: Option<String>,
+    pub session_file: Option<String>,
+    pub git: Option<GitMetadata>,
+    pub model: Option<String>,
+    pub last_user_message: Option<String>,
+    pub last_assistant_summary: Option<String>,
+    pub last_activity_at: Option<String>,
+    pub screen_tail_hint: Option<String>,
+}
+
+fn approval_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(Do you want to|\[y/n\]|Allow\s*\(?(once|always)|Allow for this session|Press enter to confirm|Yes,\s*allow|Do you trust the files|Trust the files in this folder)",
+        )
+        .expect("valid approval regex")
+    })
+}
+
+fn error_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(safeguards flagged|cannot continue this conversation|API Error:\s*[0-9]+|Usage Policy|credit balance is too low|overloaded_error|rate_limit_error|Invalid bearer token|context_length_exceeded|ECONNREFUSED)",
+        )
+        .expect("valid error regex")
+    })
+}
+
+fn busy_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)(esc to (interrupt|cancel)|Working \(|Waiting for|Running scheduled|[0-9]+ task\(s\)|\] .* running$|Thinking\.\.\.|Generating\.\.\.)",
+        )
+        .expect("valid busy regex")
+    })
+}
+
+fn queued_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(Messages to be submitted after next tool call|Queued follow-up inputs|Press up to edit queued messages)",
+        )
+        .expect("valid queued regex")
+    })
+}
+
+fn prompt_empty_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*(❯|>|›)\s*(Ask Codex to do anything|Auto mode:.*)?\s*$")
+            .expect("valid prompt_empty regex")
+    })
+}
+
+fn done_timestamp_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"done [0-9]{2}:[0-9]{2}").expect("valid done regex"))
+}
+
+pub fn tail_non_empty_lines(screen: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = screen
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+pub fn is_screen_confirming(screen: &str) -> bool {
+    let tail = tail_non_empty_lines(screen, 15);
+    approval_regex().is_match(&tail)
+}
+
+pub fn detect_screen_error(screen: &str) -> Option<String> {
+    let tail = tail_non_empty_lines(screen, 15);
+    error_regex().find(&tail).map(|m| m.as_str().to_string())
+}
+
+pub fn is_screen_busy(screen: &str) -> bool {
+    let tail = tail_non_empty_lines(screen, 15);
+    busy_regex().is_match(&tail)
+}
+
+pub fn is_screen_queued(screen: &str) -> bool {
+    let tail = tail_non_empty_lines(screen, 25);
+    queued_regex().is_match(&tail)
+}
+
+pub fn is_screen_prompt_empty(screen: &str) -> bool {
+    let tail = tail_non_empty_lines(screen, 14);
+    prompt_empty_regex().is_match(&tail)
+}
+
+/// Fused state machine strictly enforcing priority:
+/// `AwaitingApproval` > `Error` > `Working` > `Idle` > `Unknown`.
+pub fn classify_state(
+    osc: Option<&OscStatus>,
+    screen_tail: &str,
+    engine: Engine,
+) -> (ConversationState, String) {
+    let osc_state = osc
+        .map(|s| s.state.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let osc_kind = osc
+        .and_then(|s| s.kind.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Priority 1: AwaitingApproval
+    if matches!(
+        osc_state.as_str(),
+        "blocked" | "approval" | "awaiting_approval" | "permission"
+    ) || matches!(osc_kind.as_str(), "approval" | "permission" | "confirm")
+    {
+        let detail = osc
+            .and_then(|s| s.msg.as_deref())
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| format!("osc7501 blocked: {}", truncate_chars(m.trim(), 120)))
+            .unwrap_or_else(|| "osc7501 blocked".to_string());
+        return (ConversationState::AwaitingApproval, detail);
+    }
+    if is_screen_confirming(screen_tail) {
+        let tail = tail_non_empty_lines(screen_tail, 15);
+        let matched = approval_regex()
+            .find(&tail)
+            .map(|m| m.as_str())
+            .unwrap_or("confirmation prompt");
+        return (
+            ConversationState::AwaitingApproval,
+            format!("screen approval prompt: {matched}"),
+        );
+    }
+
+    // Priority 2: Error
+    if matches!(osc_state.as_str(), "error" | "failed" | "crashed") {
+        let detail = osc
+            .and_then(|s| s.msg.as_deref())
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| format!("osc7501 error: {}", truncate_chars(m.trim(), 120)))
+            .unwrap_or_else(|| "osc7501 error".to_string());
+        return (ConversationState::Error, detail);
+    }
+    if let Some(matched) = detect_screen_error(screen_tail) {
+        return (
+            ConversationState::Error,
+            format!("screen error: {matched}"),
+        );
+    }
+
+    // Priority 3: Working
+    if matches!(
+        osc_state.as_str(),
+        "working" | "running" | "busy" | "thinking" | "in_progress" | "active"
+    ) {
+        let detail = osc
+            .and_then(|s| s.msg.as_deref())
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| format!("osc7501 working: {}", truncate_chars(m.trim(), 120)))
+            .unwrap_or_else(|| "osc7501 working".to_string());
+        return (ConversationState::Working, detail);
+    }
+    if is_screen_busy(screen_tail) {
+        return (
+            ConversationState::Working,
+            "screen active indicator".to_string(),
+        );
+    }
+
+    // Priority 4: Idle
+    if matches!(
+        osc_state.as_str(),
+        "done" | "idle" | "ready" | "completed" | "waiting"
+    ) {
+        return (ConversationState::Idle, format!("osc7501 {osc_state}"));
+    }
+    if is_screen_prompt_empty(screen_tail) {
+        return (ConversationState::Idle, "empty input prompt".to_string());
+    }
+    let tail14 = tail_non_empty_lines(screen_tail, 14);
+    if done_timestamp_regex().is_match(&tail14) {
+        return (ConversationState::Idle, "screen done marker".to_string());
+    }
+    if engine == Engine::Shell {
+        if let Some(last_line) = tail14.lines().last() {
+            let trimmed = last_line.trim_end();
+            if trimmed.ends_with('$')
+                || trimmed.ends_with('%')
+                || trimmed.ends_with('#')
+                || trimmed.ends_with('❯')
+            {
+                return (ConversationState::Idle, "shell prompt".to_string());
+            }
+        }
+    }
+
+    (ConversationState::Unknown, "no status signal".to_string())
+}
+
+pub fn detect_engine_from_signals(
+    proc: Option<&TerminalProcess>,
+    osc: Option<&OscStatus>,
+    resume_records: &[ResumeRecord],
+    title: Option<&str>,
+    screen_tail: &str,
+) -> (Engine, Option<u32>, Option<String>, Vec<u32>) {
+    let mut candidate_pids = Vec::new();
+    let mut push_pid = |pid: u32| {
+        if pid > 0 && !candidate_pids.contains(&pid) {
+            candidate_pids.push(pid);
+        }
+    };
+
+    let mut infos: Vec<&ProcessInfo> = Vec::new();
+    if let Some(p) = proc {
+        if let Some(ref fg) = p.foreground {
+            infos.push(fg);
+            push_pid(fg.pid);
+        }
+        if let Some(ref ch) = p.child {
+            infos.push(ch);
+            push_pid(ch.pid);
+        }
+        for anc in &p.ancestors {
+            infos.push(anc);
+            push_pid(anc.pid);
+        }
+    }
+
+    // 1. Check process tree for known AI engines (highest reliability + captures exact engine PID)
+    for info in &infos {
+        if let Some(engine) = match_engine_from_process(info) {
+            // Put the matched engine PID at the front of candidate_pids
+            candidate_pids.retain(|&p| p != info.pid);
+            candidate_pids.insert(0, info.pid);
+            return (
+                engine,
+                Some(info.pid),
+                Some(info.name.clone()),
+                candidate_pids,
+            );
+        }
+    }
+
+    // 2. Check OSC 7501 app / effective_app
+    if let Some(o) = osc {
+        for candidate in [o.effective_app.as_deref(), o.app.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(engine) = match_engine_from_str(candidate) {
+                let first_pid = infos.first().map(|p| p.pid);
+                let first_name = infos.first().map(|p| p.name.clone());
+                return (engine, first_pid, first_name, candidate_pids);
+            }
+        }
+    }
+
+    // 3. Check resume records
+    for rec in resume_records.iter().rev() {
+        if let Some(ref prog) = rec.program
+            && let Some(engine) = match_engine_from_str(prog)
+        {
+            let first_pid = infos.first().map(|p| p.pid);
+            let first_name = infos.first().map(|p| p.name.clone());
+            return (engine, first_pid, first_name, candidate_pids);
+        }
+        if let Some(cmd0) = rec.command.first()
+            && let Some(engine) = match_engine_from_str(cmd0)
+        {
+            let first_pid = infos.first().map(|p| p.pid);
+            let first_name = infos.first().map(|p| p.name.clone());
+            return (engine, first_pid, first_name, candidate_pids);
+        }
+    }
+
+    // 4. Check terminal title & screen hints
+    if let Some(t) = title {
+        let lower = t.to_ascii_lowercase();
+        if lower.contains("claude") {
+            return (
+                Engine::Claude,
+                infos.first().map(|p| p.pid),
+                infos.first().map(|p| p.name.clone()),
+                candidate_pids,
+            );
+        }
+        if lower.contains("antigravity") || lower.starts_with("agy ") || lower == "agy" {
+            return (
+                Engine::Agy,
+                infos.first().map(|p| p.pid),
+                infos.first().map(|p| p.name.clone()),
+                candidate_pids,
+            );
+        }
+        if lower.contains("codex") {
+            return (
+                Engine::Codex,
+                infos.first().map(|p| p.pid),
+                infos.first().map(|p| p.name.clone()),
+                candidate_pids,
+            );
+        }
+        if lower.contains("opencode") {
+            return (
+                Engine::Opencode,
+                infos.first().map(|p| p.pid),
+                infos.first().map(|p| p.name.clone()),
+                candidate_pids,
+            );
+        }
+    }
+
+    let tail8 = tail_non_empty_lines(screen_tail, 10);
+    if tail8.contains("Ask Codex to do anything") || tail8.contains("tab to queue message") {
+        return (
+            Engine::Codex,
+            infos.first().map(|p| p.pid),
+            infos.first().map(|p| p.name.clone()),
+            candidate_pids,
+        );
+    }
+
+    // 5. Fallback to shell or other
+    if let Some(fg) = infos.first() {
+        let lower = fg.name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "zsh" | "-zsh" | "bash" | "-bash" | "fish" | "-fish" | "sh" | "nu" | "pwsh"
+        ) {
+            return (
+                Engine::Shell,
+                Some(fg.pid),
+                Some(fg.name.clone()),
+                candidate_pids,
+            );
+        }
+        return (
+            Engine::Other,
+            Some(fg.pid),
+            Some(fg.name.clone()),
+            candidate_pids,
+        );
+    }
+
+    (Engine::Other, None, None, candidate_pids)
+}
+
+fn match_engine_from_process(info: &ProcessInfo) -> Option<Engine> {
+    let fields = [
+        Some(info.name.as_str()),
+        Some(info.path.as_str()),
+        info.invoked_path.as_deref(),
+        info.argv0.as_deref(),
+    ];
+    for f in fields.into_iter().flatten() {
+        if let Some(engine) = match_engine_from_str(f) {
+            return Some(engine);
+        }
+    }
+    None
+}
+
+fn match_engine_from_str(raw: &str) -> Option<Engine> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if base == "claude"
+        || base == "claude-code"
+        || lower.contains("/claude-code")
+        || lower.contains("/.claude/")
+        || lower.ends_with("/claude")
+    {
+        return Some(Engine::Claude);
+    }
+    if base == "agy"
+        || base == "antigravity"
+        || base.starts_with("language_server_macos")
+        || lower.contains("antigravity-cli")
+        || lower.ends_with("/agy")
+    {
+        return Some(Engine::Agy);
+    }
+    if base == "codex"
+        || lower.contains("@openai/codex")
+        || lower.contains("/codex/")
+        || lower.ends_with("/codex")
+    {
+        return Some(Engine::Codex);
+    }
+    if base == "opencode" || lower.ends_with("/opencode") {
+        return Some(Engine::Opencode);
+    }
+    None
+}
+
+pub fn extract_resume_session_id(records: &[ResumeRecord]) -> Option<String> {
+    let ordered: Vec<&ResumeRecord> = records
+        .iter()
+        .filter(|r| r.chosen == Some(true))
+        .chain(records.iter().rev().filter(|r| r.chosen != Some(true)))
+        .collect();
+
+    for rec in ordered {
+        let mut iter = rec.command.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--resume" || arg == "-r" {
+                if let Some(val) = iter.next()
+                    && !val.trim().is_empty()
+                {
+                    return Some(val.trim().to_string());
+                }
+            } else if let Some(val) = arg.strip_prefix("--resume=")
+                && !val.trim().is_empty()
+            {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_best_cwd(proc: Option<&TerminalProcess>, pwd_raw: Option<&str>) -> Option<String> {
+    if let Some(p) = proc {
+        // Prefer child/ancestor AI process cwd if foreground is in a subshell or same
+        if let Some(ref fg) = p.foreground
+            && let Some(ref c) = fg.cwd
+            && !c.is_empty()
+        {
+            return Some(c.clone());
+        }
+        if let Some(ref ch) = p.child
+            && let Some(ref c) = ch.cwd
+            && !c.is_empty()
+        {
+            return Some(c.clone());
+        }
+        for anc in &p.ancestors {
+            if let Some(ref c) = anc.cwd
+                && !c.is_empty()
+            {
+                return Some(c.clone());
+            }
+        }
+    }
+    if let Some(raw) = pwd_raw
+        && let Some(pb) = parse_file_url_or_path(raw)
+    {
+        return Some(pb.to_string_lossy().into_owned());
+    }
+    None
+}
+
+pub fn collect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
+    if !cwd.exists() {
+        return None;
+    }
+    let cwd_str = cwd.to_string_lossy();
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &cwd_str,
+            "rev-parse",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+    if lines.len() < 3 {
+        return None;
+    }
+    let repo_root = lines[0].to_string();
+    let git_dir = resolve_git_path(cwd, lines[1]);
+    let git_common_dir = resolve_git_path(cwd, lines[2]);
+    let is_worktree = git_dir != git_common_dir;
+    let worktree_path = if is_worktree {
+        Some(repo_root.clone())
+    } else {
+        None
+    };
+
+    let branch = Command::new("git")
+        .args(["-C", &cwd_str, "branch", "--show-current"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|b| !b.is_empty());
+
+    let head_short_sha = Command::new("git")
+        .args(["-C", &cwd_str, "rev-parse", "--short", "HEAD"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let dirty_count = Command::new("git")
+        .args(["-C", &cwd_str, "status", "--porcelain"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        })
+        .unwrap_or(0);
+
+    Some(GitMetadata {
+        repo_root,
+        branch,
+        head_short_sha,
+        dirty_count,
+        is_worktree,
+        worktree_path,
+    })
+}
+
+fn resolve_git_path(cwd: &Path, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    let abs = if p.is_absolute() { p } else { cwd.join(p) };
+    std::fs::canonicalize(&abs).unwrap_or(abs)
+}
+
+pub(crate) fn discover_blocks(
+    rex: &RexClient,
+    session_filter: Option<&str>,
+) -> Result<Vec<ConversationSummary>> {
+    let mut blocks = rex.list_all_blocks()?;
+    if let Some(sf) = session_filter {
+        let sf_trim = sf.trim();
+        if !sf_trim.is_empty() {
+            blocks.retain(|b| b.session_id == sf_trim || b.session_label == sf_trim);
+        }
+    }
+
+    let mut win_counts: HashMap<String, usize> = HashMap::new();
+    for b in &blocks {
+        *win_counts.entry(b.window_id.clone()).or_insert(0) += 1;
+    }
+
+    let raw_results: Vec<Option<(FlatBlock, Option<TerminalProcess>, Option<OscStatus>, Vec<ResumeRecord>, Option<String>, Option<String>, String)>> =
+        std::thread::scope(|scope| {
+            let max_workers = 12usize.min(blocks.len().max(1));
+            let chunk_size = blocks.len().div_ceil(max_workers).max(1);
+            let mut handles = Vec::new();
+
+            for chunk in blocks.chunks(chunk_size) {
+                let handle = scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for b in chunk {
+                        local.push(probe_single_block(rex, b));
+                    }
+                    local
+                });
+                handles.push(handle);
+            }
+
+            let mut all = Vec::with_capacity(blocks.len());
+            for h in handles {
+                if let Ok(mut part) = h.join() {
+                    all.append(&mut part);
+                }
+            }
+            all
+        });
+
+    // Deduplicate git metadata collection across blocks sharing the same cwd
+    let mut unique_cwds: HashSet<String> = HashSet::new();
+    let mut intermediate = Vec::with_capacity(raw_results.len());
+    for item in raw_results.into_iter().flatten() {
+        let cwd = extract_best_cwd(item.1.as_ref(), item.5.as_deref());
+        if let Some(ref c) = cwd {
+            unique_cwds.insert(c.clone());
+        }
+        intermediate.push((item, cwd));
+    }
+
+    let cwds: Vec<String> = unique_cwds.into_iter().collect();
+    let git_by_cwd: HashMap<String, Option<GitMetadata>> = std::thread::scope(|scope| {
+        let max_workers = 8usize.min(cwds.len().max(1));
+        let chunk_size = cwds.len().div_ceil(max_workers).max(1);
+        let mut handles = Vec::new();
+        for chunk in cwds.chunks(chunk_size) {
+            let handle = scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|c| (c.clone(), collect_git_metadata(Path::new(c))))
+                    .collect::<Vec<_>>()
+            });
+            handles.push(handle);
+        }
+        let mut map = HashMap::new();
+        for h in handles {
+            if let Ok(pairs) = h.join() {
+                for (k, v) in pairs {
+                    map.insert(k, v);
+                }
+            }
+        }
+        map
+    });
+
+    let mut out = Vec::with_capacity(intermediate.len());
+    for ((flat, proc, osc, resume_records, title, _pwd, screen_tail), cwd) in intermediate {
+        let (engine, pid, process_name, candidate_pids) = detect_engine_from_signals(
+            proc.as_ref(),
+            osc.as_ref(),
+            &resume_records,
+            title.as_deref(),
+            &screen_tail,
+        );
+        let (state, state_reason) = classify_state(osc.as_ref(), &screen_tail, engine);
+        let resume_session_id = extract_resume_session_id(&resume_records);
+        let git = cwd.as_ref().and_then(|c| git_by_cwd.get(c)).cloned().flatten();
+        let label = if flat.block_label.trim().is_empty() {
+            flat.window_label.clone()
+        } else {
+            flat.block_label.clone()
+        };
+        let is_grouped = win_counts.get(&flat.window_id).copied().unwrap_or(1) > 1
+            || (!flat.window_label.is_empty() && flat.window_label != label);
+
+        let screen_tail_hint = {
+            let t = tail_non_empty_lines(&screen_tail, 4);
+            if t.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(&t, 280))
+            }
+        };
+
+        let last_activity_at = osc.as_ref().and_then(|o| o.updated_at.clone());
+
+        out.push(ConversationSummary {
+            session_id: flat.session_id,
+            session_label: flat.session_label,
+            window_id: flat.window_id,
+            window_label: flat.window_label,
+            block_id: flat.block_id,
+            label,
+            flavor: flat.flavor,
+            is_grouped,
+            is_active_window: flat.is_active_window,
+            is_focused: flat.is_focused,
+            engine,
+            state,
+            state_reason,
+            pid,
+            candidate_pids,
+            process_name,
+            cwd,
+            terminal_title: title,
+            osc_status: osc,
+            resume_session_id,
+            session_file: None,
+            git,
+            model: None,
+            last_user_message: None,
+            last_assistant_summary: None,
+            last_activity_at,
+            screen_tail_hint,
+        });
+    }
+
+    Ok(out)
+}
+
+fn probe_single_block(
+    rex: &RexClient,
+    b: &FlatBlock,
+) -> Option<(
+    FlatBlock,
+    Option<TerminalProcess>,
+    Option<OscStatus>,
+    Vec<ResumeRecord>,
+    Option<String>,
+    Option<String>,
+    String,
+)> {
+    let is_terminal = b.flavor.is_empty() || b.flavor.contains("terminal");
+    if !is_terminal {
+        return Some((b.clone(), None, None, Vec::new(), None, None, String::new()));
+    }
+
+    let sid = &b.session_id;
+    let bid = &b.block_id;
+
+    let proc = rex.terminal_process(sid, bid).ok();
+    let osc = rex
+        .terminal_program_status(sid, bid)
+        .ok()
+        .and_then(|resp| pick_latest_osc_status(resp.records));
+    let resume_records = rex
+        .terminal_resume_records(sid, bid)
+        .map(|r| r.records)
+        .unwrap_or_default();
+    let title = rex
+        .terminal_title(sid, bid)
+        .ok()
+        .map(|t| t.title)
+        .filter(|t| !t.trim().is_empty());
+    let pwd = rex.terminal_pwd(sid, bid).ok().and_then(|p| p.pwd);
+
+    let screen = rex
+        .terminal_format(sid, bid, true, true, true)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| rex.terminal_format(sid, bid, true, true, false).ok())
+        .unwrap_or_default();
+    let screen_tail = tail_non_empty_lines(&screen, 30);
+
+    Some((b.clone(), proc, osc, resume_records, title, pwd, screen_tail))
+}
+
+fn pick_latest_osc_status(mut records: Vec<ProgramStatusRecord>) -> Option<OscStatus> {
+    if records.is_empty() {
+        return None;
+    }
+    records.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+    records.pop().map(OscStatus::from)
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let collected: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}

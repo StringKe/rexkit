@@ -1,0 +1,897 @@
+use crate::config::{Config, MarkdownAction};
+use crate::hub::HubService;
+use crate::opener::{HitTarget, ResolveContext, TargetKind, dispatch_target, resolve_input};
+use crate::preview::ipc::{BindOutcome, PreviewRequest, PreviewResult, bind_ipc_listener, spawn_ipc_server};
+use crate::preview::render::{decode_base64, lookup_asset, read_local_media};
+use crate::preview::watcher::FileWatcher;
+use crate::rex_client::RexClient;
+use anyhow::{Context, Result, anyhow};
+use percent_encoding::percent_decode_str;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Window, WindowBuilder};
+use uuid::Uuid;
+use wry::http::{Response, StatusCode, header};
+use wry::{WebView, WebViewBuilder};
+
+const CUSTOM_PROTOCOL: &str = "rexkit";
+const START_URL: &str = "rexkit://localhost/index.html";
+
+#[derive(Debug)]
+enum UserEvent {
+    OpenRequest {
+        req: PreviewRequest,
+        reply: Option<mpsc::SyncSender<PreviewResult>>,
+    },
+    FileChanged(PathBuf),
+    HubSnapshotReady {
+        tab_id: String,
+        snapshot: Value,
+    },
+    HubSnapshotError {
+        tab_id: String,
+        error: String,
+    },
+    Toast {
+        message: String,
+        kind: String,
+    },
+    Frontend(FrontendMessage),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum FrontendMessage {
+    Ready,
+    SetPin {
+        pin: bool,
+    },
+    SetTitle {
+        title: String,
+    },
+    OpenInEditor {
+        path: String,
+    },
+    RevealInFinder {
+        path: String,
+    },
+    OpenLink {
+        href: String,
+        base_dir: Option<String>,
+        #[serde(default)]
+        alt: bool,
+    },
+    OpenMermaidTab {
+        code: String,
+        title: String,
+    },
+    HubRefresh {
+        tab_id: String,
+    },
+    HubFocus {
+        session_id: String,
+        block_id: String,
+    },
+    ExportFile {
+        filename: String,
+        content_type: String,
+        data: String,
+    },
+    TabClosed {
+        tab_id: String,
+        path: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct TabRecord {
+    id: String,
+    canonical_path: Option<PathBuf>,
+    watched: bool,
+}
+
+struct WindowState {
+    cfg: Config,
+    ready: bool,
+    pinned: bool,
+    pending_js: Vec<String>,
+    tabs: HashMap<String, TabRecord>,
+    hub_tab_id: Option<String>,
+    watcher: Arc<FileWatcher>,
+    proxy: EventLoopProxy<UserEvent>,
+}
+
+impl WindowState {
+    fn push_js(&mut self, webview: &WebView, payload: &Value) {
+        let Ok(json_str) = serde_json::to_string(payload) else {
+            return;
+        };
+        let script = format!("window.__rexkitReceive && window.__rexkitReceive({json_str});");
+        if self.ready {
+            let _ = webview.evaluate_script(&script);
+        } else {
+            self.pending_js.push(script);
+        }
+    }
+
+    fn flush_pending(&mut self, webview: &WebView) {
+        self.ready = true;
+        let init = json!({ "type": "init_state", "pin": self.pinned });
+        let init_script = format!(
+            "window.__rexkitReceive && window.__rexkitReceive({});",
+            serde_json::to_string(&init).unwrap_or_else(|_| "{}".into())
+        );
+        let _ = webview.evaluate_script(&init_script);
+        for script in self.pending_js.drain(..) {
+            let _ = webview.evaluate_script(&script);
+        }
+    }
+
+    fn handle_open_request(
+        &mut self,
+        req: PreviewRequest,
+        window: &Window,
+        webview: &WebView,
+    ) -> PreviewResult {
+        bring_window_to_front(window);
+
+        match req {
+            PreviewRequest::Focus => PreviewResult::ok("", "focus"),
+            PreviewRequest::MarkdownFile {
+                path,
+                anchor,
+                title,
+                watch,
+                pin,
+            } => {
+                let canon = canonicalize_or_self(&path);
+                let content = match fs::read_to_string(&canon) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return PreviewResult::err(
+                            "markdown_file",
+                            format!("无法读取文件 {}: {err}", path.display()),
+                        );
+                    }
+                };
+
+                if pin {
+                    self.pinned = true;
+                    window.set_always_on_top(true);
+                }
+
+                // Reuse existing tab if the same file is already open
+                let existing_id = self
+                    .tabs
+                    .values()
+                    .find(|t| t.canonical_path.as_ref() == Some(&canon))
+                    .map(|t| t.id.clone());
+
+                let tab_id = existing_id.unwrap_or_else(|| format!("md-{}", short_id()));
+                let should_watch = watch && self.cfg.preview.watch_files;
+
+                if !self.tabs.contains_key(&tab_id) {
+                    let watched = if should_watch {
+                        self.watcher.watch(&canon).is_ok()
+                    } else {
+                        false
+                    };
+                    self.tabs.insert(
+                        tab_id.clone(),
+                        TabRecord {
+                            id: tab_id.clone(),
+                            canonical_path: Some(canon.clone()),
+                            watched,
+                        },
+                    );
+                }
+
+                let resolved_title = title.unwrap_or_else(|| {
+                    canon
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Markdown")
+                        .to_string()
+                });
+
+                self.push_js(
+                    webview,
+                    &json!({
+                        "type": "open_tab",
+                        "pin": self.pinned,
+                        "tab": {
+                            "id": tab_id,
+                            "mode": "markdown_file",
+                            "title": resolved_title,
+                            "path": canon.to_string_lossy(),
+                            "anchor": anchor,
+                            "watch": should_watch,
+                            "content": content,
+                        }
+                    }),
+                );
+
+                PreviewResult {
+                    ok: true,
+                    tab_id,
+                    mode: "markdown_file".into(),
+                    url: Some(START_URL.into()),
+                    message: None,
+                }
+            }
+            PreviewRequest::MarkdownContent {
+                content,
+                title,
+                pin,
+            } => {
+                if pin {
+                    self.pinned = true;
+                    window.set_always_on_top(true);
+                }
+                let tab_id = format!("mdc-{}", short_id());
+                self.tabs.insert(
+                    tab_id.clone(),
+                    TabRecord {
+                        id: tab_id.clone(),
+                        canonical_path: None,
+                        watched: false,
+                    },
+                );
+                self.push_js(
+                    webview,
+                    &json!({
+                        "type": "open_tab",
+                        "pin": self.pinned,
+                        "tab": {
+                            "id": tab_id,
+                            "mode": "markdown_content",
+                            "title": title,
+                            "content": content,
+                        }
+                    }),
+                );
+                PreviewResult {
+                    ok: true,
+                    tab_id,
+                    mode: "markdown_content".into(),
+                    url: Some(START_URL.into()),
+                    message: None,
+                }
+            }
+            PreviewRequest::Mermaid { code, title, pin } => {
+                if pin {
+                    self.pinned = true;
+                    window.set_always_on_top(true);
+                }
+                let tab_id = format!("mmd-{}", short_id());
+                self.tabs.insert(
+                    tab_id.clone(),
+                    TabRecord {
+                        id: tab_id.clone(),
+                        canonical_path: None,
+                        watched: false,
+                    },
+                );
+                self.push_js(
+                    webview,
+                    &json!({
+                        "type": "open_tab",
+                        "pin": self.pinned,
+                        "tab": {
+                            "id": tab_id,
+                            "mode": "mermaid",
+                            "title": title,
+                            "content": code,
+                        }
+                    }),
+                );
+                PreviewResult {
+                    ok: true,
+                    tab_id,
+                    mode: "mermaid".into(),
+                    url: Some(START_URL.into()),
+                    message: None,
+                }
+            }
+            PreviewRequest::HubDashboard { pin } => {
+                if pin {
+                    self.pinned = true;
+                    window.set_always_on_top(true);
+                }
+                let tab_id = self
+                    .hub_tab_id
+                    .clone()
+                    .filter(|id| self.tabs.contains_key(id))
+                    .unwrap_or_else(|| format!("hub-{}", short_id()));
+                self.hub_tab_id = Some(tab_id.clone());
+                self.tabs.entry(tab_id.clone()).or_insert_with(|| TabRecord {
+                    id: tab_id.clone(),
+                    canonical_path: None,
+                    watched: false,
+                });
+
+                self.push_js(
+                    webview,
+                    &json!({
+                        "type": "open_tab",
+                        "pin": self.pinned,
+                        "tab": {
+                            "id": tab_id,
+                            "mode": "hub_dashboard",
+                            "title": "Rex Hub 实时态势",
+                        }
+                    }),
+                );
+
+                spawn_hub_refresh(self.cfg.clone(), tab_id.clone(), self.proxy.clone());
+
+                PreviewResult {
+                    ok: true,
+                    tab_id,
+                    mode: "hub_dashboard".into(),
+                    url: Some(START_URL.into()),
+                    message: None,
+                }
+            }
+        }
+    }
+
+    fn handle_file_changed(&mut self, changed_path: &Path, webview: &WebView) {
+        let canon = canonicalize_or_self(changed_path);
+        let matching_tabs: Vec<String> = self
+            .tabs
+            .values()
+            .filter(|t| t.canonical_path.as_ref() == Some(&canon))
+            .map(|t| t.id.clone())
+            .collect();
+        if matching_tabs.is_empty() {
+            return;
+        }
+        let Ok(content) = fs::read_to_string(&canon) else {
+            return;
+        };
+        for tab_id in matching_tabs {
+            self.push_js(
+                webview,
+                &json!({
+                    "type": "update_markdown",
+                    "tab_id": tab_id,
+                    "content": content,
+                }),
+            );
+        }
+    }
+
+    fn handle_frontend_message(
+        &mut self,
+        msg: FrontendMessage,
+        window: &Window,
+        webview: &WebView,
+    ) {
+        match msg {
+            FrontendMessage::Ready => {
+                self.flush_pending(webview);
+            }
+            FrontendMessage::SetPin { pin } => {
+                self.pinned = pin;
+                window.set_always_on_top(pin);
+            }
+            FrontendMessage::SetTitle { title } => {
+                window.set_title(&title);
+            }
+            FrontendMessage::OpenInEditor { path } => {
+                let mut cfg = self.cfg.clone();
+                cfg.opener.markdown_action = MarkdownAction::Editor;
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let p = PathBuf::from(&path);
+                    let cwd = p
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let ctx = ResolveContext::from_cwd(cwd);
+                    if let Some(HitTarget::Path(target)) = resolve_input(&path, &ctx) {
+                        if let Err(err) = dispatch_target(&target, false, &cfg, None, false) {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("编辑器打开失败: {err}"),
+                                kind: "error".into(),
+                            });
+                        }
+                    } else {
+                        let _ = open_external_url(&path);
+                    }
+                });
+            }
+            FrontendMessage::RevealInFinder { path } => {
+                thread::spawn(move || {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = Command::new("open")
+                            .arg("-R")
+                            .arg(&path)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn();
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = open_external_url(&path);
+                    }
+                });
+            }
+            FrontendMessage::OpenLink {
+                href,
+                base_dir,
+                alt,
+            } => {
+                if href.starts_with("http://")
+                    || href.starts_with("https://")
+                    || href.starts_with("mailto:")
+                {
+                    thread::spawn(move || {
+                        let _ = open_external_url(&href);
+                    });
+                    return;
+                }
+
+                let cfg = self.cfg.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let cwd = base_dir
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                    let ctx = ResolveContext::from_cwd(cwd);
+                    match resolve_input(&href, &ctx) {
+                        Some(HitTarget::Path(target)) => {
+                            if target.kind == TargetKind::Markdown
+                                && !alt
+                                && cfg.opener.markdown_action == MarkdownAction::Preview
+                            {
+                                let _ = proxy.send_event(UserEvent::OpenRequest {
+                                    req: PreviewRequest::MarkdownFile {
+                                        path: target.path,
+                                        anchor: target.anchor,
+                                        title: None,
+                                        watch: cfg.preview.watch_files,
+                                        pin: false,
+                                    },
+                                    reply: None,
+                                });
+                            } else if let Err(err) =
+                                dispatch_target(&target, alt, &cfg, None, false)
+                            {
+                                let _ = proxy.send_event(UserEvent::Toast {
+                                    message: format!("打开链接失败: {err}"),
+                                    kind: "error".into(),
+                                });
+                            }
+                        }
+                        Some(HitTarget::Mermaid { code, title, .. }) => {
+                            let _ = proxy.send_event(UserEvent::OpenRequest {
+                                req: PreviewRequest::Mermaid {
+                                    code,
+                                    title: title.unwrap_or_else(|| "Mermaid 图表".into()),
+                                    pin: false,
+                                },
+                                reply: None,
+                            });
+                        }
+                        Some(HitTarget::PassthroughUrl(url)) => {
+                            let _ = open_external_url(&url);
+                        }
+                        None => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("未找到目标: {href}"),
+                                kind: "error".into(),
+                            });
+                        }
+                    }
+                });
+            }
+            FrontendMessage::OpenMermaidTab { code, title } => {
+                let _ = self.handle_open_request(
+                    PreviewRequest::Mermaid {
+                        code,
+                        title,
+                        pin: false,
+                    },
+                    window,
+                    webview,
+                );
+            }
+            FrontendMessage::HubRefresh { tab_id } => {
+                spawn_hub_refresh(self.cfg.clone(), tab_id, self.proxy.clone());
+            }
+            FrontendMessage::HubFocus {
+                session_id,
+                block_id,
+            } => {
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    if let Err(err) = RexClient::new().focus_block(&session_id, &block_id) {
+                        let _ = proxy.send_event(UserEvent::Toast {
+                            message: format!("跳转 Rex 失败: {err}"),
+                            kind: "error".into(),
+                        });
+                    }
+                });
+            }
+            FrontendMessage::ExportFile {
+                filename,
+                content_type,
+                data,
+            } => {
+                let proxy = self.proxy.clone();
+                thread::spawn(move || match save_exported_file(&filename, &content_type, &data) {
+                    Ok(Some(saved)) => {
+                        let _ = proxy.send_event(UserEvent::Toast {
+                            message: format!("已导出到 {}", saved.display()),
+                            kind: "info".into(),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = proxy.send_event(UserEvent::Toast {
+                            message: format!("导出失败: {err}"),
+                            kind: "error".into(),
+                        });
+                    }
+                });
+            }
+            FrontendMessage::TabClosed { tab_id, path } => {
+                if let Some(record) = self.tabs.remove(&tab_id) {
+                    if record.watched {
+                        if let Some(p) = record.canonical_path {
+                            self.watcher.unwatch(&p);
+                        }
+                    }
+                } else if let Some(p) = path {
+                    self.watcher.unwatch(Path::new(&p));
+                }
+                if self.hub_tab_id.as_deref() == Some(&tab_id) {
+                    self.hub_tab_id = None;
+                }
+            }
+        }
+    }
+}
+
+/// Launch the singleton native macOS multi-tab preview window (`tao` + `wry`).
+pub fn run_preview_window(cfg: Config) -> Result<()> {
+    let socket_path = Config::preview_socket_path();
+    let BindOutcome::Bound { listener, guard } = bind_ipc_listener(&socket_path)? else {
+        // Another preview-window instance is already running and has been focused.
+        return Ok(());
+    };
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = WindowBuilder::new()
+        .with_title("RexKit Preview")
+        .with_inner_size(LogicalSize::new(
+            cfg.preview.width as f64,
+            cfg.preview.height as f64,
+        ))
+        .with_min_inner_size(LogicalSize::new(640.0, 440.0))
+        .with_always_on_top(cfg.preview.always_on_top)
+        .build(&event_loop)
+        .context("failed to create preview window")?;
+
+    let ipc_proxy = proxy.clone();
+    let webview = WebViewBuilder::new()
+        .with_custom_protocol(CUSTOM_PROTOCOL.into(), move |_webview_id, request| {
+            handle_protocol_request(request)
+        })
+        .with_ipc_handler(move |request| {
+            if let Ok(msg) = serde_json::from_str::<FrontendMessage>(request.body()) {
+                let _ = ipc_proxy.send_event(UserEvent::Frontend(msg));
+            }
+        })
+        .with_navigation_handler(|uri| {
+            if uri.starts_with("rexkit://") || uri == "about:blank" {
+                true
+            } else {
+                let owned = uri.to_string();
+                thread::spawn(move || {
+                    let _ = open_external_url(&owned);
+                });
+                false
+            }
+        })
+        .with_url(START_URL)
+        .build(&window)
+        .context("failed to build WKWebView for preview window")?;
+
+    // File hot-reload watcher
+    let watch_proxy = proxy.clone();
+    let watcher = Arc::new(FileWatcher::new(Duration::from_millis(120), move |path| {
+        let _ = watch_proxy.send_event(UserEvent::FileChanged(path));
+    })?);
+
+    // Background Unix socket IPC server
+    let srv_proxy = proxy.clone();
+    let _ipc_thread = spawn_ipc_server(listener, move |req| {
+        let (tx, rx) = mpsc::sync_channel::<PreviewResult>(1);
+        if srv_proxy
+            .send_event(UserEvent::OpenRequest {
+                req,
+                reply: Some(tx),
+            })
+            .is_err()
+        {
+            return PreviewResult::err("ipc", "preview window event loop closed");
+        }
+        rx.recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| PreviewResult::err("ipc", "timed out waiting for preview window"))
+    });
+
+    let mut state = WindowState {
+        pinned: cfg.preview.always_on_top,
+        cfg,
+        ready: false,
+        pending_js: Vec::new(),
+        tabs: HashMap::new(),
+        hub_tab_id: None,
+        watcher,
+        proxy,
+    };
+
+    let mut socket_guard = Some(guard);
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                // Clean up socket immediately because macOS NSApp.run() terminates on Exit
+                socket_guard.take();
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::LoopDestroyed => {
+                socket_guard.take();
+            }
+            Event::UserEvent(user_event) => match user_event {
+                UserEvent::OpenRequest { req, reply } => {
+                    let res = state.handle_open_request(req, &window, &webview);
+                    if let Some(tx) = reply {
+                        let _ = tx.send(res);
+                    }
+                }
+                UserEvent::FileChanged(path) => {
+                    state.handle_file_changed(&path, &webview);
+                }
+                UserEvent::HubSnapshotReady { tab_id, snapshot } => {
+                    state.push_js(
+                        &webview,
+                        &json!({
+                            "type": "hub_snapshot",
+                            "tab_id": tab_id,
+                            "snapshot": snapshot,
+                        }),
+                    );
+                }
+                UserEvent::HubSnapshotError { tab_id, error } => {
+                    state.push_js(
+                        &webview,
+                        &json!({
+                            "type": "hub_error",
+                            "tab_id": tab_id,
+                            "error": error,
+                        }),
+                    );
+                }
+                UserEvent::Toast { message, kind } => {
+                    state.push_js(
+                        &webview,
+                        &json!({
+                            "type": "toast",
+                            "message": message,
+                            "kind": kind,
+                        }),
+                    );
+                }
+                UserEvent::Frontend(msg) => {
+                    state.handle_frontend_message(msg, &window, &webview);
+                }
+            },
+            _ => {}
+        }
+    });
+}
+
+fn handle_protocol_request(
+    request: wry::http::Request<Vec<u8>>,
+) -> Response<Cow<'static, [u8]>> {
+    let uri = request.uri();
+    let path = uri.path();
+
+    if path == "/local-file" {
+        if let Some(query) = uri.query()
+            && let Some(raw_path) = parse_query_param(query, "path")
+            && let Some((mime, bytes)) = read_local_media(Path::new(&raw_path))
+        {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime)
+                .body(Cow::Owned(bytes))
+                .unwrap();
+        }
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Cow::Borrowed(b"Not Found" as &[u8]))
+            .unwrap();
+    }
+
+    if let Some((mime, bytes)) = lookup_asset(path) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .body(Cow::Borrowed(bytes))
+            .unwrap();
+    }
+
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Cow::Borrowed(b"Not Found" as &[u8]))
+        .unwrap()
+}
+
+fn parse_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let mut iter = pair.splitn(2, '=');
+        let k = iter.next()?;
+        let v = iter.next().unwrap_or("");
+        if k == key {
+            return Some(percent_decode_str(v).decode_utf8_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn spawn_hub_refresh(cfg: Config, tab_id: String, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let result = (|| -> Result<Value> {
+            let svc = HubService::new(cfg)?;
+            let snap = svc.dashboard_snapshot()?;
+            Ok(serde_json::to_value(snap)?)
+        })();
+        match result {
+            Ok(snapshot) => {
+                let _ = proxy.send_event(UserEvent::HubSnapshotReady { tab_id, snapshot });
+            }
+            Err(err) => {
+                let _ = proxy.send_event(UserEvent::HubSnapshotError {
+                    tab_id,
+                    error: err.to_string(),
+                });
+            }
+        }
+    });
+}
+
+fn save_exported_file(filename: &str, content_type: &str, data: &str) -> Result<Option<PathBuf>> {
+    let bytes = match content_type {
+        "png" => decode_base64(data)?,
+        "svg" | "html" | _ => data.as_bytes().to_vec(),
+    };
+
+    let target = pick_save_destination(filename)?;
+    let Some(dest) = target else {
+        return Ok(None);
+    };
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&dest, bytes)
+        .with_context(|| format!("failed to write exported file {}", dest.display()))?;
+    Ok(Some(dest))
+}
+
+fn pick_save_destination(default_name: &str) -> Result<Option<PathBuf>> {
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = default_name.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "POSIX path of (choose file name with prompt \"导出文件\" default name \"{escaped}\")"
+        );
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(output) = out {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Ok(Some(PathBuf::from(path)));
+                }
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                // User clicked Cancel (-128)
+                if stderr.contains("-128") || stderr.to_lowercase().contains("cancel") {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    let fallback_dir = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| anyhow!("unable to resolve Downloads directory"))?;
+    Ok(Some(fallback_dir.join(default_name)))
+}
+
+fn open_external_url(url: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(not(target_os = "macos"))]
+    let cmd = "xdg-open";
+
+    Command::new(cmd)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to execute `{cmd}` for {url}"))?;
+    Ok(())
+}
+
+fn bring_window_to_front(window: &Window) {
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.set_focus();
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+        let app = NSRunningApplication::currentApplication();
+        #[allow(deprecated)]
+        let _ = app.activateWithOptions(
+            NSApplicationActivationOptions::ActivateAllWindows
+                | NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+        );
+    }
+}
+
+fn canonicalize_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn short_id() -> String {
+    Uuid::new_v4().to_string()[..8].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_query_param_decodes_utf8_and_spaces() {
+        let q = "foo=1&path=%2Ftmp%2F%E6%B5%8B%E8%AF%95%20shot.png&bar=2";
+        assert_eq!(
+            parse_query_param(q, "path").as_deref(),
+            Some("/tmp/测试 shot.png")
+        );
+        assert_eq!(parse_query_param(q, "foo").as_deref(), Some("1"));
+        assert!(parse_query_param(q, "missing").is_none());
+    }
+}

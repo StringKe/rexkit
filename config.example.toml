@@ -1,0 +1,38 @@
+# rexkit 配置文件（默认路径：~/.config/rexkit/config.toml）
+
+[opener]
+# 点击目录时的默认动作：finder | cursor | code | rex_tab | open
+folder_action = "finder"
+# 按住 Cmd+Option+Click 点击目录时的次级动作
+folder_alt_action = "rex_tab"
+# 点击代码/文本文件时的默认编辑器：cursor | code | zed | open
+editor = "cursor"
+# 点击 .md/.markdown 文件时的默认动作：preview | editor | open
+markdown_action = "preview"
+# 编辑器可执行路径覆盖（留空则自动按 PATH 查找）
+# editor_bin = "/usr/local/bin/cursor"
+
+[companion]
+# 是否在按住 Cmd 悬停到可点击路径/Mermaid 块时显示高亮下划线与提示条
+hover_highlight = true
+# 悬停防抖间隔（毫秒）
+hover_throttle_ms = 30
+# 是否接管终端内 ```mermaid 代码块的 Cmd+Click
+intercept_mermaid = true
+
+[preview]
+# 窗口默认置顶
+always_on_top = false
+# 窗口默认尺寸
+width = 1100
+height = 780
+# 是否默认监听已打开 Markdown 文件变更自动热刷新
+watch_files = true
+
+[hub]
+# 后台同步保底周期（秒，主通道走 rex events 实时推送）
+poll_interval_secs = 15
+# 摘要返回的最大用户插话条数
+summary_user_turns = 5
+# 默认投递等待超时（秒）
+deliver_timeout_secs = 20

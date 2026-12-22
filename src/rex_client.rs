@@ -1,0 +1,539 @@
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone)]
+pub struct RexClient {
+    rex_bin: PathBuf,
+}
+
+impl Default for RexClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RexClient {
+    pub fn new() -> Self {
+        let rex_bin = std::env::var_os("REX_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("rex"));
+        Self { rex_bin }
+    }
+
+    pub fn rex_bin(&self) -> &PathBuf {
+        &self.rex_bin
+    }
+
+    fn run_json<T: for<'de> Deserialize<'de>>(&self, args: &[&str]) -> Result<T> {
+        let out = Command::new(&self.rex_bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("failed to execute {:?}", self.rex_bin))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(anyhow!(
+                "rex {} failed ({}): {}",
+                args.join(" "),
+                out.status,
+                stderr.trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str(&stdout).with_context(|| {
+            format!(
+                "failed to parse JSON from `rex {}`: {}",
+                args.join(" "),
+                &stdout[..stdout.len().min(300)]
+            )
+        })
+    }
+
+    pub fn whoami(&self) -> Result<Whoami> {
+        self.run_json(&["whoami", "--json"])
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
+        let resp: SessionListResponse = self.run_json(&["list", "--json"])?;
+        Ok(resp.sessions)
+    }
+
+    pub fn inspect_session(&self, session_id: &str) -> Result<SessionView> {
+        self.run_json(&["session", "inspect", session_id, "--json"])
+    }
+
+    pub fn block_call<T: for<'de> Deserialize<'de>>(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        method: &str,
+        args: Value,
+    ) -> Result<T> {
+        let args_str = serde_json::to_string(&args)?;
+        self.run_json(&[
+            "block",
+            "call",
+            "-s",
+            session_id,
+            "-b",
+            block_id,
+            method,
+            &args_str,
+        ])
+    }
+
+    pub fn terminal_process(&self, session_id: &str, block_id: &str) -> Result<TerminalProcess> {
+        self.block_call(session_id, block_id, "process", json!({}))
+    }
+
+    pub fn terminal_pwd(&self, session_id: &str, block_id: &str) -> Result<TerminalPwd> {
+        self.block_call(session_id, block_id, "pwd", json!({}))
+    }
+
+    pub fn terminal_program_status(
+        &self,
+        session_id: &str,
+        block_id: &str,
+    ) -> Result<ProgramStatusResponse> {
+        self.block_call(session_id, block_id, "program_status", json!({}))
+    }
+
+    pub fn terminal_resume_records(
+        &self,
+        session_id: &str,
+        block_id: &str,
+    ) -> Result<ResumeRecordsResponse> {
+        self.block_call(session_id, block_id, "program_resume_records", json!({}))
+    }
+
+    pub fn terminal_title(&self, session_id: &str, block_id: &str) -> Result<TerminalTitle> {
+        self.block_call(session_id, block_id, "title", json!({}))
+    }
+
+    pub fn terminal_size(&self, session_id: &str, block_id: &str) -> Result<TerminalSize> {
+        self.block_call(session_id, block_id, "size", json!({}))
+    }
+
+    pub(crate) fn build_terminal_format_request(unwrap: bool, trim: bool, live_only: bool) -> Value {
+        let mut req = json!({
+            "format": "text",
+            "unwrap": unwrap,
+            "trim": trim,
+        });
+        if live_only {
+            req["area"] = json!({ "from": { "tag": "active", "x": 0, "y": 0 } });
+        }
+        req
+    }
+
+    pub fn terminal_format(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        unwrap: bool,
+        trim: bool,
+        live_only: bool,
+    ) -> Result<String> {
+        let req = Self::build_terminal_format_request(unwrap, trim, live_only);
+        let resp: Value = self.block_call(session_id, block_id, "format", req)?;
+        if let Some(s) = resp.get("text").and_then(|v| v.as_str()) {
+            return Ok(s.to_string());
+        }
+        if let Some(s) = resp.get("content").and_then(|v| v.as_str()) {
+            return Ok(s.to_string());
+        }
+        // Fallback to `rex capture` if blob or alternative field is used
+        let mut args = vec!["capture", "-s", session_id, "-b", block_id];
+        if trim {
+            args.push("--trim");
+        }
+        if unwrap {
+            args.push("--unwrap");
+        }
+        let out = Command::new(&self.rex_bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "rex capture failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Atomic paste + key submission via `com.superlogical.terminal.input`.
+    pub fn terminal_input_paste_enter(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        text: &str,
+    ) -> Result<Value> {
+        self.block_call(
+            session_id,
+            block_id,
+            "input",
+            json!({
+                "parts": [
+                    { "paste": text },
+                    { "key": "enter" }
+                ]
+            }),
+        )
+    }
+
+    pub fn terminal_send_key(&self, session_id: &str, block_id: &str, key: &str) -> Result<Value> {
+        self.block_call(
+            session_id,
+            block_id,
+            "input",
+            json!({ "parts": [{ "key": key }] }),
+        )
+    }
+
+    pub fn focus_block(&self, session_id: &str, block_id: &str) -> Result<()> {
+        let out = Command::new(&self.rex_bin)
+            .args(["focus", "-s", session_id, "-b", block_id])
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "rex focus failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn new_window_in_dir(
+        &self,
+        session_id: Option<&str>,
+        label: &str,
+        cwd: &str,
+        command: Option<&[String]>,
+    ) -> Result<Value> {
+        let mut options = json!({ "cwd": cwd });
+        if let Some(cmd) = command {
+            options["command"] = json!(cmd);
+        }
+        let sid = match session_id {
+            Some(s) => s.to_string(),
+            None => self
+                .whoami()?
+                .session_id
+                .ok_or_else(|| anyhow!("no active rex session"))?,
+        };
+        let payload = json!({
+            "session_id": sid,
+            "label": label,
+            "focus": true,
+            "layout": {
+                "block": {
+                    "flavor": "com.superlogical.terminal.shell",
+                    "label": label,
+                    "options": options
+                }
+            }
+        });
+        let payload_str = serde_json::to_string(&payload)?;
+        self.run_json(&["api", "call", "-s", &sid, "session.new_window", &payload_str])
+    }
+
+    /// Resolve effective working directory + home directory for a Rex terminal block.
+    /// Falls back from `process.foreground.cwd` -> `process.child.cwd` -> `process.ancestors[].cwd` -> `pwd` -> `$HOME`.
+    pub fn resolve_block_context(
+        &self,
+        session_id: &str,
+        block_id: &str,
+    ) -> Result<BlockPathContext> {
+        let proc = self.terminal_process(session_id, block_id).ok();
+        let pwd = self.terminal_pwd(session_id, block_id).ok();
+
+        let mut candidate_cwds = Vec::new();
+        let mut home = dirs::home_dir();
+
+        if let Some(ref p) = proc {
+            if let Some(ref h) = p.home {
+                home = Some(PathBuf::from(h));
+            }
+            if let Some(ref fg) = p.foreground
+                && let Some(ref c) = fg.cwd
+            {
+                push_unique(&mut candidate_cwds, PathBuf::from(c));
+            }
+            if let Some(ref ch) = p.child
+                && let Some(ref c) = ch.cwd
+            {
+                push_unique(&mut candidate_cwds, PathBuf::from(c));
+            }
+            for anc in &p.ancestors {
+                if let Some(ref c) = anc.cwd {
+                    push_unique(&mut candidate_cwds, PathBuf::from(c));
+                }
+            }
+        }
+        if let Some(ref pw) = pwd
+            && let Some(ref raw) = pw.pwd
+            && let Some(path) = parse_file_url_or_path(raw)
+        {
+            push_unique(&mut candidate_cwds, path);
+        }
+
+        let primary_cwd = candidate_cwds.first().cloned();
+        let git_root = primary_cwd.as_deref().and_then(find_git_root);
+        if let Some(ref gr) = git_root {
+            push_unique(&mut candidate_cwds, gr.clone());
+        }
+
+        Ok(BlockPathContext {
+            session_id: session_id.to_string(),
+            block_id: block_id.to_string(),
+            primary_cwd,
+            candidate_cwds,
+            git_root,
+            home,
+        })
+    }
+
+    /// Find all blocks across all sessions with their labels and window info.
+    pub fn list_all_blocks(&self) -> Result<Vec<FlatBlock>> {
+        let sessions = self.list_sessions()?;
+        let mut out = Vec::new();
+        for s in sessions {
+            if let Ok(view) = self.inspect_session(&s.session_id) {
+                for w in view.windows {
+                    let is_active_window = view.active_window_id.as_deref() == Some(&w.window_id);
+                    for layer in w.layers {
+                        for b in layer.blocks {
+                            let is_focused = w.focused_block_id.as_deref() == Some(&b.block_id);
+                            out.push(FlatBlock {
+                                session_id: s.session_id.clone(),
+                                session_label: s.label.clone(),
+                                window_id: w.window_id.clone(),
+                                window_label: w.label.clone(),
+                                block_id: b.block_id,
+                                block_label: b.label,
+                                flavor: b.flavor,
+                                is_active_window,
+                                is_focused,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn push_unique(vec: &mut Vec<PathBuf>, p: PathBuf) {
+    if !vec.contains(&p) {
+        vec.push(p);
+    }
+}
+
+pub fn parse_file_url_or_path(raw: &str) -> Option<PathBuf> {
+    if let Ok(u) = url::Url::parse(raw)
+        && u.scheme() == "file"
+    {
+        return u.to_file_path().ok();
+    }
+    if raw.starts_with('/') {
+        return Some(PathBuf::from(raw));
+    }
+    None
+}
+
+pub fn find_git_root(dir: &std::path::Path) -> Option<PathBuf> {
+    let mut cur = dir.to_path_buf();
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockPathContext {
+    pub session_id: String,
+    pub block_id: String,
+    pub primary_cwd: Option<PathBuf>,
+    pub candidate_cwds: Vec<PathBuf>,
+    pub git_root: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlatBlock {
+    pub session_id: String,
+    pub session_label: String,
+    pub window_id: String,
+    pub window_label: String,
+    pub block_id: String,
+    pub block_label: String,
+    pub flavor: String,
+    pub is_active_window: bool,
+    pub is_focused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Whoami {
+    pub session_id: Option<String>,
+    pub window_id: Option<String>,
+    pub block_id: Option<String>,
+    pub rex_version: Option<String>,
+    pub api_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SessionListResponse {
+    #[serde(default)]
+    sessions: Vec<SessionSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionView {
+    pub session_id: String,
+    #[serde(default)]
+    pub label: String,
+    pub active_window_id: Option<String>,
+    #[serde(default)]
+    pub windows: Vec<WindowView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowView {
+    pub window_id: String,
+    #[serde(default)]
+    pub label: String,
+    pub focused_block_id: Option<String>,
+    #[serde(default)]
+    pub layers: Vec<LayerView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerView {
+    pub layer_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub blocks: Vec<BlockView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockView {
+    pub block_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub creator_name: String,
+    #[serde(default)]
+    pub flavor: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TerminalProcess {
+    pub last_exit: Option<Value>,
+    pub child: Option<ProcessInfo>,
+    pub foreground: Option<ProcessInfo>,
+    #[serde(default)]
+    pub ancestors: Vec<ProcessInfo>,
+    pub home: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    pub invoked_path: Option<String>,
+    pub argv0: Option<String>,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TerminalPwd {
+    pub pwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TerminalTitle {
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TerminalSize {
+    pub columns: u32,
+    pub rows: u32,
+    pub cell_width_px: Option<u32>,
+    pub cell_height_px: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProgramStatusResponse {
+    #[serde(default)]
+    pub records: Vec<ProgramStatusRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramStatusRecord {
+    pub state: String,
+    pub app: Option<String>,
+    pub effective_app: Option<String>,
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub msg: Option<String>,
+    pub progress: Option<f64>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResumeRecordsResponse {
+    #[serde(default)]
+    pub records: Vec<ResumeRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeRecord {
+    pub program: Option<String>,
+    pub cwd: Option<String>,
+    pub reported_at: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    pub chosen: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_format_request_uses_text_format_and_optional_active_area() {
+        let full = RexClient::build_terminal_format_request(true, true, false);
+        assert_eq!(full["format"], "text");
+        assert_eq!(full["unwrap"], true);
+        assert_eq!(full["trim"], true);
+        assert!(full.get("area").is_none());
+
+        let live = RexClient::build_terminal_format_request(false, true, true);
+        assert_eq!(live["format"], "text");
+        assert_eq!(live["area"]["from"]["tag"], "active");
+    }
+}
