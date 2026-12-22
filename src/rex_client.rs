@@ -16,11 +16,62 @@ impl Default for RexClient {
 }
 
 impl RexClient {
+    pub fn resolve_rex_binary() -> PathBuf {
+        if let Some(env_bin) = std::env::var_os("REX_BIN")
+            && !env_bin.is_empty()
+        {
+            return PathBuf::from(env_bin);
+        }
+        Self::resolve_rex_binary_with(
+            std::env::var_os("PATH").as_deref(),
+            dirs::home_dir().as_deref(),
+        )
+    }
+
+    pub(crate) fn resolve_rex_binary_with(
+        path_var: Option<&std::ffi::OsStr>,
+        home: Option<&std::path::Path>,
+    ) -> PathBuf {
+        if let Some(pv) = path_var {
+            for dir in std::env::split_paths(pv) {
+                let cand = dir.join("rex");
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(h) = home {
+            candidates.push(
+                h.join("Library")
+                    .join("Application Support")
+                    .join("com.superlogical.rex")
+                    .join("RexServer")
+                    .join("Versions")
+                    .join("Current")
+                    .join("Rex Server.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("rex"),
+            );
+            candidates.push(h.join(".local").join("bin").join("rex"));
+        }
+        candidates.push(PathBuf::from("/Applications/Rex.app/Contents/MacOS/rex"));
+        candidates.push(PathBuf::from("/opt/homebrew/bin/rex"));
+        candidates.push(PathBuf::from("/usr/local/bin/rex"));
+
+        for cand in candidates {
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        PathBuf::from("rex")
+    }
+
     pub fn new() -> Self {
-        let rex_bin = std::env::var_os("REX_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("rex"));
-        Self { rex_bin }
+        Self {
+            rex_bin: Self::resolve_rex_binary(),
+        }
     }
 
     pub fn rex_bin(&self) -> &PathBuf {
@@ -713,5 +764,30 @@ mod tests {
         assert_eq!(layer["bounds"], json!([0.10, 0.08, 0.80, 0.84]));
         assert_eq!(layer["focus"], true);
         assert!(layer["layout"]["block"]["options"].get("cwd").is_none());
+    }
+
+    #[test]
+    fn resolve_rex_binary_finds_app_support_bundle_under_minimal_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_rex = tmp
+            .path()
+            .join("Library")
+            .join("Application Support")
+            .join("com.superlogical.rex")
+            .join("RexServer")
+            .join("Versions")
+            .join("Current")
+            .join("Rex Server.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("rex");
+        std::fs::create_dir_all(fake_rex.parent().unwrap()).unwrap();
+        std::fs::write(&fake_rex, "#!/bin/sh\n").unwrap();
+
+        let resolved = RexClient::resolve_rex_binary_with(
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(tmp.path()),
+        );
+        assert_eq!(resolved, fake_rex);
     }
 }

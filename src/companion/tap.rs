@@ -2,6 +2,16 @@ use crate::companion::overlay::OverlayAccent;
 use crate::config::{Config, EditorKind, FolderAction, MarkdownAction};
 use crate::opener::{HitTarget, ResolvedTarget, TargetKind};
 
+/// Decide whether `Cmd+LeftMouseDown` should be intercepted and consumed by `rexkit companion`.
+///
+/// Every resolved filesystem path (`HitTarget::Path`, including absolute `/...`, `~/...`,
+/// `./...`, `../...`, bare relative paths, files, directories, and executables) and every
+/// Mermaid fenced block is intercepted; only standard web/scheme URLs (`PassthroughUrl`)
+/// are passed through untouched to Rex.
+pub fn should_intercept_target(target: &HitTarget) -> bool {
+    matches!(target, HitTarget::Path(_) | HitTarget::Mermaid { .. })
+}
+
 /// Format the concise hover badge text and accent style for a detected target.
 pub fn format_tooltip(hit: &HitTarget, alt: bool, cfg: &Config) -> Option<(String, OverlayAccent)> {
     match hit {
@@ -48,7 +58,14 @@ fn action_label_for_target(target: &ResolvedTarget, alt: bool, cfg: &Config) -> 
             MarkdownAction::Editor => editor_label(cfg.opener.editor),
             MarkdownAction::Open => "打开",
         },
-        TargetKind::Code | TargetKind::File => editor_label(cfg.opener.editor),
+        TargetKind::Code => editor_label(cfg.opener.editor),
+        TargetKind::File => {
+            if crate::opener::is_executable_binary(&target.path) {
+                "在 Finder 显示"
+            } else {
+                editor_label(cfg.opener.editor)
+            }
+        }
         TargetKind::Image | TargetKind::Pdf => "预览",
     }
 }
@@ -77,7 +94,7 @@ fn shorten_home(display: &str) -> String {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::format_tooltip;
+    use super::{format_tooltip, should_intercept_target};
     use crate::companion::RexContextCache;
     use crate::companion::ax::{self, AxTerminalHit};
     use crate::companion::overlay::{
@@ -160,6 +177,7 @@ mod macos {
 
     #[derive(Debug, Clone)]
     struct HoverRequest {
+        rex_pid: i32,
         point: CGPoint,
         alt_down: bool,
         generation: u64,
@@ -234,10 +252,11 @@ mod macos {
             }
         }
 
-        fn schedule_hover(&self, point: CGPoint, alt_down: bool) {
+        fn schedule_hover(&self, rex_pid: i32, point: CGPoint, alt_down: bool) {
             let generation = current_generation();
             if let Ok(mut slot) = self.hover_slot.lock() {
                 *slot = Some(HoverRequest {
+                    rex_pid,
                     point,
                     alt_down,
                     generation,
@@ -248,6 +267,7 @@ mod macos {
     }
 
     fn compute_hit_at_point(
+        rex_pid: i32,
         point: CGPoint,
         cfg: &Config,
         cache: &Arc<RexContextCache>,
@@ -258,7 +278,7 @@ mod macos {
         } else {
             2
         };
-        let ax_hit: AxTerminalHit = ax::hit_test_rex(point, context_lines)?;
+        let ax_hit: AxTerminalHit = ax::hit_test_rex_pid(rex_pid, point, context_lines)?;
 
         let cached_ctx = if nonblocking_cache {
             cache.get_cached_nonblocking(
@@ -364,8 +384,13 @@ mod macos {
                         continue;
                     }
 
-                    let outcome =
-                        compute_hit_at_point(req.point, &shared.cfg, &shared.cache, false);
+                    let outcome = compute_hit_at_point(
+                        req.rex_pid,
+                        req.point,
+                        &shared.cfg,
+                        &shared.cache,
+                        false,
+                    );
 
                     if !shared.cmd_down.load(Ordering::SeqCst)
                         || req.generation != current_generation()
@@ -380,11 +405,7 @@ mod macos {
                             session_id,
                             block_id,
                         }) => {
-                            let actionable = matches!(
-                                &target,
-                                HitTarget::Path(_) | HitTarget::Mermaid { .. }
-                            );
-                            if !actionable {
+                            if !should_intercept_target(&target) {
                                 shared.clear_hit_and_hide();
                                 continue;
                             }
@@ -469,7 +490,7 @@ mod macos {
     }
 
     fn hit_matches_point(hit: &ActiveHit, pt: CGPoint) -> bool {
-        if hit.updated_at.elapsed() > Duration::from_millis(1500) {
+        if hit.updated_at.elapsed() > Duration::from_secs(5) {
             return false;
         }
         if hit.rect.contains_padded(pt.x, pt.y, 6.0) {
@@ -519,9 +540,11 @@ mod macos {
                     if prev_cmd || shared.overlay_active.load(Ordering::SeqCst) {
                         shared.clear_hit_and_hide();
                     }
-                } else if (!prev_cmd || prev_alt != alt_down) && ax::is_rex_frontmost().is_some() {
-                    let pt = unsafe { CGEventGetLocation(event) };
-                    shared.schedule_hover(pt, alt_down);
+                } else if !prev_cmd || prev_alt != alt_down {
+                    if let Some(rex_pid) = ax::is_rex_frontmost() {
+                        let pt = unsafe { CGEventGetLocation(event) };
+                        shared.schedule_hover(rex_pid, pt, alt_down);
+                    }
                 }
                 event
             }
@@ -536,12 +559,12 @@ mod macos {
                     return event;
                 }
 
-                if ax::is_rex_frontmost().is_none() {
+                let Some(rex_pid) = ax::is_rex_frontmost() else {
                     if shared.overlay_active.load(Ordering::SeqCst) {
                         shared.clear_hit_and_hide();
                     }
                     return event;
-                }
+                };
 
                 let pt = unsafe { CGEventGetLocation(event) };
                 // Immediately hide stale highlight once the cursor leaves the active hit bounds.
@@ -555,7 +578,7 @@ mod macos {
                     shared.clear_hit_and_hide();
                 }
 
-                shared.schedule_hover(pt, alt_down);
+                shared.schedule_hover(rex_pid, pt, alt_down);
                 event
             }
             K_CG_EVENT_LEFT_MOUSE_DRAGGED => {
@@ -568,9 +591,12 @@ mod macos {
                 shared.cmd_down.store(cmd_down, Ordering::SeqCst);
                 shared.alt_down.store(alt_down, Ordering::SeqCst);
 
-                if !cmd_down || ax::is_rex_frontmost().is_none() {
+                if !cmd_down {
                     return event;
                 }
+                let Some(rex_pid) = ax::is_rex_frontmost() else {
+                    return event;
+                };
 
                 let pt = unsafe { CGEventGetLocation(event) };
 
@@ -584,15 +610,14 @@ mod macos {
                 // 2. Fast timeout-bounded fallback if user pressed Cmd+Click before hover settled.
                 if matched.is_none() {
                     if let Some(hit) =
-                        compute_hit_at_point(pt, &shared.cfg, &shared.cache, true)
+                        compute_hit_at_point(rex_pid, pt, &shared.cfg, &shared.cache, true)
                     {
                         matched = Some((hit.target, hit.session_id, hit.block_id));
                     }
                 }
 
                 match matched {
-                    Some((target @ HitTarget::Path(_), session_id, block_id))
-                    | Some((target @ HitTarget::Mermaid { .. }, session_id, block_id)) => {
+                    Some((target, session_id, block_id)) if should_intercept_target(&target) => {
                         shared.suppress_next_mouse_up.store(true, Ordering::SeqCst);
                         shared.clear_hit_and_hide();
                         let _ = shared.dispatch_tx.send(DispatchJob {
@@ -781,5 +806,62 @@ mod tests {
         assert!(mmd_label.contains("[渲染 Mermaid]"));
 
         assert!(format_tooltip(&HitTarget::PassthroughUrl("https://example.com".into()), false, &cfg).is_none());
+    }
+
+    #[test]
+    fn should_intercept_all_paths_and_mermaid_but_passthrough_urls() {
+        let abs_dir = HitTarget::Path(ResolvedTarget {
+            raw: "/tmp".into(),
+            path: PathBuf::from("/tmp"),
+            kind: TargetKind::Directory,
+            line: None,
+            column: None,
+            anchor: None,
+            display: "/tmp".into(),
+            span_utf16: Some((0, 4)),
+        });
+        let abs_file = HitTarget::Path(ResolvedTarget {
+            raw: "/etc/hosts".into(),
+            path: PathBuf::from("/etc/hosts"),
+            kind: TargetKind::File,
+            line: None,
+            column: None,
+            anchor: None,
+            display: "/etc/hosts".into(),
+            span_utf16: Some((0, 10)),
+        });
+        let mermaid = HitTarget::Mermaid {
+            code: "graph LR; A-->B".into(),
+            title: None,
+            span_utf16: (0, 20),
+        };
+        let url = HitTarget::PassthroughUrl("https://example.com".into());
+
+        assert!(should_intercept_target(&abs_dir));
+        assert!(should_intercept_target(&abs_file));
+        assert!(should_intercept_target(&mermaid));
+        assert!(!should_intercept_target(&url));
+    }
+
+    #[test]
+    fn tooltip_shows_reveal_in_finder_for_executable_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("demo-bin");
+        // Mach-O 64-bit little-endian magic
+        std::fs::write(&bin_path, b"\xCF\xFA\xED\xFE\x00\x00\x00\x00").unwrap();
+
+        let cfg = Config::default();
+        let target = ResolvedTarget {
+            raw: "target/release/demo-bin".into(),
+            path: bin_path.clone(),
+            kind: TargetKind::File,
+            line: None,
+            column: None,
+            anchor: None,
+            display: bin_path.display().to_string(),
+            span_utf16: Some((0, 23)),
+        };
+        let (label, _) = format_tooltip(&HitTarget::Path(target), false, &cfg).unwrap();
+        assert!(label.contains("[在 Finder 显示]"), "got: {label}");
     }
 }

@@ -425,38 +425,56 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
 
     if opts.effective_register_mcp() {
         let bin_str = effective_bin.display().to_string();
-        let out = Command::new("magpie")
-            .args(["library", "mcp", "add", "rexkit", &bin_str, "mcp", "--local"])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => steps.push(InstallStep {
+        let magpie_bin = find_tool("magpie").unwrap_or_else(|| PathBuf::from("magpie"));
+        let already_registered = Command::new(&magpie_bin)
+            .args(["library", "mcp", "show", "rexkit"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if already_registered {
+            steps.push(InstallStep {
                 name: "magpie_mcp".into(),
-                status: "registered".into(),
+                status: "ok".into(),
                 path: None,
-                detail: {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    if s.is_empty() {
-                        format!("已注册：{magpie_mcp_command}")
-                    } else {
-                        s
-                    }
-                },
-            }),
-            Ok(o) => steps.push(InstallStep {
-                name: "magpie_mcp".into(),
-                status: "warn".into(),
-                path: None,
-                detail: format!(
-                    "magpie 返回非零退出码：{}",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                ),
-            }),
-            Err(e) => steps.push(InstallStep {
-                name: "magpie_mcp".into(),
-                status: "warn".into(),
-                path: None,
-                detail: format!("未找到或无法执行 magpie：{e}"),
-            }),
+                detail: "rexkit 已在 Magpie MCP 中注册（幂等保留）".into(),
+            });
+        } else {
+            let out = Command::new(&magpie_bin)
+                .args(["library", "mcp", "add", "rexkit", &bin_str, "mcp", "--local"])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => steps.push(InstallStep {
+                    name: "magpie_mcp".into(),
+                    status: "registered".into(),
+                    path: None,
+                    detail: {
+                        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if s.is_empty() {
+                            format!("已注册：{magpie_mcp_command}")
+                        } else {
+                            s
+                        }
+                    },
+                }),
+                Ok(o) => steps.push(InstallStep {
+                    name: "magpie_mcp".into(),
+                    status: "warn".into(),
+                    path: None,
+                    detail: format!(
+                        "magpie 返回非零退出码：{}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                }),
+                Err(e) => steps.push(InstallStep {
+                    name: "magpie_mcp".into(),
+                    status: "warn".into(),
+                    path: None,
+                    detail: format!("未找到或无法执行 magpie：{e}"),
+                }),
+            }
         }
     }
 
@@ -709,10 +727,84 @@ pub fn run_uninstall(opts: &UninstallOptions) -> Result<InstallReport> {
     })
 }
 
-fn find_in_path(bin: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+fn find_tool(bin: &str) -> Option<PathBuf> {
+    find_tool_with(
+        bin,
+        std::env::var_os("PATH").as_deref(),
+        dirs::home_dir().as_deref(),
+    )
+}
+
+fn find_tool_with(
+    bin: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(pv) = path_var {
+        for dir in std::env::split_paths(pv) {
+            let cand = dir.join(bin);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    let mut extra_dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(h) = home {
+        extra_dirs.push(h.join(".local").join("bin"));
+        extra_dirs.push(h.join(".bun").join("bin"));
+        extra_dirs.push(h.join(".npm-global").join("bin"));
+        extra_dirs.push(h.join(".cargo").join("bin"));
+    }
+    for dir in extra_dirs {
         let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+
+    let mut app_candidates: Vec<PathBuf> = Vec::new();
+    match bin {
+        "cursor" => {
+            app_candidates.push(PathBuf::from(
+                "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+            ));
+            if let Some(h) = home {
+                app_candidates.push(
+                    h.join("Applications")
+                        .join("Cursor.app")
+                        .join("Contents/Resources/app/bin/cursor"),
+                );
+            }
+        }
+        "code" => {
+            app_candidates.push(PathBuf::from(
+                "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+            ));
+            if let Some(h) = home {
+                app_candidates.push(
+                    h.join("Applications")
+                        .join("Visual Studio Code.app")
+                        .join("Contents/Resources/app/bin/code"),
+                );
+            }
+        }
+        "zed" => {
+            app_candidates.push(PathBuf::from("/Applications/Zed.app/Contents/MacOS/cli"));
+            if let Some(h) = home {
+                app_candidates.push(
+                    h.join("Applications")
+                        .join("Zed.app")
+                        .join("Contents/MacOS/cli"),
+                );
+            }
+        }
+        _ => {}
+    }
+    for cand in app_candidates {
         if cand.is_file() {
             return Some(cand);
         }
@@ -797,10 +889,26 @@ pub fn run_doctor() -> Result<DoctorReport> {
         }),
     }
 
-    // 2. macOS Accessibility & Rex AX probe
+    // 2. macOS Accessibility & Rex AX probe + companion status
     match crate::companion::probe_rex_ax() {
-        Ok(ax_val) => {
-            let (status, detail, hint) = evaluate_rex_ax_probe(&ax_val);
+        Ok(mut ax_val) => {
+            let (status, mut detail, hint) = evaluate_rex_ax_probe(&ax_val);
+            if let Ok(comp_st) = crate::companion::companion_status() {
+                detail.push_str(&format!(
+                    ", companion_running={}, companion_pid={}",
+                    comp_st.running,
+                    comp_st
+                        .pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into())
+                ));
+                if let Some(obj) = ax_val.as_object_mut() {
+                    obj.insert(
+                        "companion".into(),
+                        serde_json::to_value(&comp_st).unwrap_or(Value::Null),
+                    );
+                }
+            }
             checks.push(DoctorCheck {
                 name: "accessibility_rex_ax".into(),
                 status: status.into(),
@@ -854,13 +962,13 @@ pub fn run_doctor() -> Result<DoctorReport> {
 
     // 4. Editors, Finder / open & utilities
     let tools = [
-        ("cursor", find_in_path("cursor")),
-        ("code", find_in_path("code")),
-        ("zed", find_in_path("zed")),
-        ("mmdc", find_in_path("mmdc")),
-        ("open", find_in_path("open")),
-        ("lsof", find_in_path("lsof")),
-        ("git", find_in_path("git")),
+        ("cursor", find_tool("cursor")),
+        ("code", find_tool("code")),
+        ("zed", find_tool("zed")),
+        ("mmdc", find_tool("mmdc")),
+        ("open", find_tool("open")),
+        ("lsof", find_tool("lsof")),
+        ("git", find_tool("git")),
     ];
     let has_open = tools.iter().any(|(n, p)| *n == "open" && p.is_some());
     let has_editor = tools
@@ -983,7 +1091,8 @@ pub fn run_doctor() -> Result<DoctorReport> {
     });
 
     // 8. Magpie MCP registration status
-    let magpie_check = match Command::new("magpie")
+    let magpie_bin = find_tool("magpie").unwrap_or_else(|| PathBuf::from("magpie"));
+    let magpie_check = match Command::new(&magpie_bin)
         .args(["library", "mcp", "show", "rexkit"])
         .stdin(Stdio::null())
         .output()
@@ -1096,5 +1205,20 @@ mod tests {
         assert_eq!(status2, "ok");
         assert!(detail2.contains("bounds_for_range=true"));
         assert!(hint2.is_none());
+    }
+
+    #[test]
+    fn find_tool_locates_binaries_in_home_extra_dirs_under_minimal_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bun_mmdc = tmp.path().join(".bun").join("bin").join("mmdc");
+        fs::create_dir_all(bun_mmdc.parent().unwrap()).unwrap();
+        fs::write(&bun_mmdc, "#!/bin/sh\n").unwrap();
+
+        let found = find_tool_with(
+            "mmdc",
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(tmp.path()),
+        );
+        assert_eq!(found, Some(bun_mmdc));
     }
 }

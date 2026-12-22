@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -250,6 +251,42 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         PathBuf::from(".")
     } else {
         out
+    }
+}
+
+/// Returns true if `path` is a native executable binary (Mach-O or ELF) detected via magic bytes.
+///
+/// Used so clicking compiled binaries (e.g. `target/release/rexkit`) safely reveals them in Finder
+/// (`open -R`) instead of opening binary garbage in an editor or executing them.
+pub fn is_executable_binary(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 4 {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    match magic {
+        // Mach-O 64-bit / 32-bit (little-endian & big-endian) and 64-bit Fat binary
+        [0xCF, 0xFA, 0xED, 0xFE]
+        | [0xFE, 0xED, 0xFA, 0xCF]
+        | [0xCE, 0xFA, 0xED, 0xFE]
+        | [0xFE, 0xED, 0xFA, 0xCE]
+        | [0xCA, 0xFE, 0xBA, 0xBF]
+        | [0xBF, 0xBA, 0xFE, 0xCA]
+        | [0xBE, 0xBA, 0xFE, 0xCA] => true,
+        // Mach-O 32-bit Fat binary (`CAFEBABE`) shares magic with Java `.class` files:
+        // only treat as native binary when extensionless.
+        [0xCA, 0xFE, 0xBA, 0xBE] => path.extension().is_none(),
+        // ELF binary (`\x7FELF`)
+        [0x7F, b'E', b'L', b'F'] => true,
+        _ => false,
     }
 }
 
@@ -829,6 +866,14 @@ fn resolve_core(
                 cur = &cur[..cur.len() - last.len_utf8()];
                 peeled = true;
                 continue;
+            }
+            // Also handle CJK prose following a CJK punctuation delimiter (e.g. `/abs/文档，期间保留了`).
+            if let Some(delim_idx) = cur.find(|c: char| matches!(c, '，' | '。' | '、' | '；' | '！' | '？')) {
+                if delim_idx > 0 {
+                    cur = &cur[..delim_idx];
+                    peeled = true;
+                    continue;
+                }
             }
         }
         break;

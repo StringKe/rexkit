@@ -168,7 +168,7 @@ pub fn encode_kitty_png(png_bytes: &[u8], cols: u16, rows: u16) -> Vec<String> {
 
         let seq = if is_first {
             format!(
-                "\x1b_Ga=T,f=100,t=d,q=2,c={},r={},m={};{}\x1b\\",
+                "\x1b_Ga=T,f=100,t=d,q=2,C=1,c={},r={},m={};{}\x1b\\",
                 cols.max(1),
                 rows.max(1),
                 m,
@@ -241,7 +241,7 @@ mod tests {
         let png = make_fake_png(200, 100, 32);
         let chunks = encode_kitty_png(&png, 40, 12);
         assert_eq!(chunks.len(), 1);
-        assert!(chunks[0].starts_with("\x1b_Ga=T,f=100,t=d,q=2,c=40,r=12,m=0;"));
+        assert!(chunks[0].starts_with("\x1b_Ga=T,f=100,t=d,q=2,C=1,c=40,r=12,m=0;"));
         assert!(chunks[0].ends_with("\x1b\\"));
     }
 
@@ -260,7 +260,7 @@ mod tests {
             let (ctrl, payload) = inner.split_once(';').expect("control;payload");
             assert!(payload.len() <= KITTY_CHUNK_BYTES);
             if i == 0 {
-                assert!(ctrl.contains("a=T,f=100,t=d,q=2,c=60,r=20,m=1"));
+                assert!(ctrl.contains("a=T,f=100,t=d,q=2,C=1,c=60,r=20,m=1"));
             } else if i + 1 == chunks.len() {
                 assert_eq!(ctrl, "m=0");
             } else {

@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use rexkit::config::{Config, EditorKind, FolderAction, MarkdownAction, PreviewMode};
 use rexkit::opener::{
     byte_span_to_utf16_span, byte_to_utf16_offset, classify_path, detect_at_utf16,
-    dispatch_target, dispatch_target_in_context, extract_mermaid_blocks, parse_location_suffix,
-    plan_dispatch, plan_dispatch_in_context, resolve_input, scan_paths, utf16_len,
-    utf16_to_byte_offset, DispatchOutcome, HitTarget, ResolveContext, ResolvedTarget, TargetKind,
+    dispatch_target, dispatch_target_in_context, extract_mermaid_blocks, is_executable_binary,
+    parse_location_suffix, plan_dispatch, plan_dispatch_in_context, resolve_input, scan_paths,
+    utf16_len, utf16_to_byte_offset, DispatchOutcome, HitTarget, ResolveContext, ResolvedTarget,
+    TargetKind,
 };
 use rexkit::rex_client::BlockPathContext;
 use tempfile::TempDir;
@@ -1640,4 +1641,102 @@ fn negative_nonexistent_prefixed_with_existing_abs_dir_not_split() {
     let ta = expect_path(detect_at_utf16("dir ./a here", 5, None, &ctx, false));
     assert_eq!(ta.path, fx.repo.join("a"));
     assert_eq!(ta.kind, TargetKind::Directory);
+}
+
+#[test]
+fn executable_binaries_dispatch_to_reveal_in_finder() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let cfg = Config::default();
+
+    let bin_dir = fx.repo.join("target/release");
+    fs::create_dir_all(&bin_dir).expect("mkdir target/release");
+
+    let cases: &[(&str, &[u8])] = &[
+        ("macho_le", &[0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01]),
+        ("macho_be", &[0xFE, 0xED, 0xFA, 0xCF, 0x00, 0x00, 0x00, 0x00]),
+        ("macho_fat", &[0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x02]),
+        ("elf_bin", &[0x7F, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00]),
+    ];
+
+    for (name, bytes) in cases {
+        let p = bin_dir.join(name);
+        fs::write(&p, bytes).expect("write binary fixture");
+        assert!(is_executable_binary(&p), "{name} should be detected as binary");
+
+        let rel = format!("target/release/{name}");
+        let target = expect_path(resolve_input(&rel, &ctx));
+        assert_eq!(target.path, p);
+        assert_eq!(target.kind, TargetKind::File);
+
+        let plan = plan_dispatch(&target, false, &cfg);
+        assert_eq!(plan.action, "reveal_in_finder");
+        assert_eq!(plan.target, p.display().to_string());
+        assert_eq!(plan.detail.as_deref(), Some(format!("open -R {}", p.display()).as_str()));
+
+        let dry = dispatch_target(&target, false, &cfg, None, true).expect("dry run binary");
+        assert_eq!(dry.action, "reveal_in_finder");
+    }
+
+    // Java `.class` starts with CAFEBABE but has an extension -> must NOT be flagged as native binary
+    let java_class = bin_dir.join("Demo.class");
+    fs::write(&java_class, [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x41]).expect("write class");
+    assert!(!is_executable_binary(&java_class));
+
+    // Plain text extensionless file -> must NOT be flagged as binary
+    assert!(!is_executable_binary(&fx.repo.join("sss")));
+    assert!(!is_executable_binary(&fx.repo.join("Makefile")));
+}
+
+#[test]
+fn box_drawing_cjk_punctuation_adjacent_dirs_regression() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let cfg = Config::default();
+
+    let abs_dir = fx.repo.join("docs");
+    let home_rel_dir = fx.home.join("docs");
+    let line = format!(
+        "│ 提示：已保留 {}，期间保留了；可稍后用 trash ~/docs 清理。",
+        abs_dir.display()
+    );
+
+    // 1. Hover/click absolute dir followed immediately by Chinese comma `，`
+    let off_abs = utf16_offset_of(&line, &abs_dir.display().to_string());
+    let t_abs = expect_path(detect_at_utf16(&line, off_abs + 4, None, &ctx, false));
+    assert_eq!(t_abs.path, abs_dir);
+    assert_eq!(t_abs.kind, TargetKind::Directory);
+    assert_eq!(
+        slice_by_utf16_span(&line, t_abs.span_utf16.unwrap()),
+        abs_dir.display().to_string()
+    );
+    assert_eq!(plan_dispatch(&t_abs, false, &cfg).action, "finder");
+
+    // 2. Hover/click `~/docs` surrounded by CJK prose
+    let off_tilde = utf16_offset_of(&line, "~/docs");
+    let t_tilde = expect_path(detect_at_utf16(&line, off_tilde + 2, None, &ctx, false));
+    assert_eq!(t_tilde.path, home_rel_dir);
+    assert_eq!(t_tilde.kind, TargetKind::Directory);
+    assert_eq!(
+        slice_by_utf16_span(&line, t_tilde.span_utf16.unwrap()),
+        "~/docs"
+    );
+    assert_eq!(plan_dispatch(&t_tilde, false, &cfg).action, "finder");
+
+    // 3. Direct CLI `resolve_input` with trailing Chinese comma / prose attached
+    let with_comma = format!("{}，", abs_dir.display());
+    assert_eq!(expect_path(resolve_input(&with_comma, &ctx)).path, abs_dir);
+    let with_prose = format!("{}，期间保留了", abs_dir.display());
+    assert_eq!(expect_path(resolve_input(&with_prose, &ctx)).path, abs_dir);
+
+    // 4. Direct CLI `resolve_input` on CJK directory name followed by Chinese comma prose
+    let cjk_dir = fx.repo.join("文档");
+    let cjk_prose = format!("{}，期间保留了", cjk_dir.display());
+    assert_eq!(expect_path(resolve_input(&cjk_prose, &ctx)).path, cjk_dir);
+
+    // 5. `scan_paths` picks up both directories cleanly
+    let scanned = scan_paths(&line, &ctx);
+    let scanned_paths: Vec<PathBuf> = scanned.into_iter().map(|t| t.path).collect();
+    assert!(scanned_paths.contains(&abs_dir));
+    assert!(scanned_paths.contains(&home_rel_dir));
 }

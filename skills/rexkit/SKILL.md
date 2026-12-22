@@ -55,6 +55,6 @@ description: 使用 rexkit 统一打开终端路径、在 Rex 窗格内嵌或独
 ## 标准接入与自检
 
 - 预览安装计划（不修改系统）：`rexkit install`
-- 执行标准 4 步接入（软链 `~/.local/bin/rexkit`、安装 `~/.config/rex/rexkit/init.lua` 并 `rex config reload`、注册 Magpie MCP、安装 Skill，不装任何后台守护进程）：`rexkit install --apply`
-- 在 Rex 命令面板运行 `RexKit: Toggle Cmd+Click Helper` 按需启停物理 `Cmd+Click` 伴侣
+- 执行标准 4 步接入（软链 `~/.local/bin/rexkit`、安装 `~/.config/rex/rexkit/init.lua` 并 `rex config reload` 自动保活 `companion`、注册 Magpie MCP、安装 Skill，不装任何 LaunchAgent）：`rexkit install --apply`
+- 管理物理 `Cmd+Click` 伴侣：`rexkit companion --status|--ensure|--toggle|--stop`，或在 Rex 命令面板运行 `RexKit: Toggle Cmd+Click Helper`
 - 环境自检：`rexkit doctor --json`

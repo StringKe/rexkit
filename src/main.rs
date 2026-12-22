@@ -70,8 +70,23 @@ enum Commands {
         #[command(subcommand)]
         kind: EmbedViewCommands,
     },
-    /// 前台运行 macOS Cmd+Click 与悬停高亮常驻伴侣
-    Companion,
+    /// 运行或管理 macOS Cmd+Click 与悬停高亮伴侣（默认前台运行）
+    Companion {
+        /// 幂等确保唯一 companion 后台实例正在运行（带文件锁与版本校验）
+        #[arg(long)]
+        ensure: bool,
+        /// 停止正在运行的 companion 后台实例
+        #[arg(long)]
+        stop: bool,
+        /// 切换 companion 运行状态（运行中则停止，未运行则拉起）
+        #[arg(long)]
+        toggle: bool,
+        /// 查询 companion 运行状态
+        #[arg(long)]
+        status: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// 跨引擎 AI 对话发现、巡视、派活与排版编排
     Hub {
         #[command(subcommand)]
@@ -779,8 +794,65 @@ fn main() -> Result<()> {
                 rexkit::preview::run_embed_hub(session, cfg)?;
             }
         },
-        Commands::Companion => {
-            rexkit::companion::run_companion(cfg)?;
+        Commands::Companion {
+            ensure,
+            stop,
+            toggle,
+            status,
+            json: as_json,
+        } => {
+            if ensure {
+                let st = rexkit::companion::ensure_companion_running(&cfg)?;
+                if as_json {
+                    print_json(&st)?;
+                } else {
+                    println!(
+                        "companion: {} (running={}, pid={})",
+                        st.action,
+                        st.running,
+                        st.pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".into())
+                    );
+                }
+            } else if stop {
+                let st = rexkit::companion::stop_companion()?;
+                if as_json {
+                    print_json(&st)?;
+                } else {
+                    println!("companion: {} (running={})", st.action, st.running);
+                }
+            } else if toggle {
+                let st = rexkit::companion::toggle_companion(&cfg)?;
+                if as_json {
+                    print_json(&st)?;
+                } else {
+                    println!(
+                        "companion: {} (running={}, pid={})",
+                        st.action,
+                        st.running,
+                        st.pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".into())
+                    );
+                }
+            } else if status {
+                let st = rexkit::companion::companion_status()?;
+                if as_json {
+                    print_json(&st)?;
+                } else {
+                    println!(
+                        "companion: {} (running={}, pid={})",
+                        st.action,
+                        st.running,
+                        st.pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".into())
+                    );
+                }
+            } else {
+                rexkit::companion::run_companion(cfg)?;
+            }
         }
         Commands::Hub { action } => {
             run_hub_command(action, cfg)?;

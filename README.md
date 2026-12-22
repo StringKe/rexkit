@@ -10,7 +10,7 @@
 - **Rex 内嵌与独立窗口双模预览（Preview）**：
   - **默认 Rex 右侧分屏内嵌（`split`）**与**窗内浮层（`float`）**：直接在 Rex 窗格内渲染富文本 Markdown（分级标题、Unicode 框线对齐表格、代码块、TOC、热重载、内嵌 Mermaid）、通过 Kitty Graphics Protocol 在终端内绘制高清 Mermaid 图，以及实时 Hub 态势看板 TUI；按 `q`/`Esc` 退出并关闭分屏，按 `w` 一键弹出独立窗口。
   - **独立原生窗口（`window`）**：基于 `tao` + `wry`（macOS `WKWebView`）的单例多 Tab 窗口，全部前端资产离线嵌入二进制，支持 SVG/PNG 导出与缩放平移；不在 Rex 会话内运行时自动回退至此模式。
-- **按需启停的 `Cmd+Click` 伴侣（Companion）**：基于 macOS Accessibility（`AXRangeForPosition` / `AXBoundsForRange`）与 `CGEventTap`，按住 `Cmd` 悬停在有效路径或 Mermaid 围栏块上显示下划线与提示标签，点击即打开；标准 `http(s)://` 链接透传给 Rex 原生处理。通过 Rex 命令面板动作 `RexKit: Toggle Cmd+Click Helper` 按需一键启停。
+- **标准 `init.lua` 自动保活的 `Cmd+Click` 伴侣（Companion）**：基于 macOS Accessibility（`AXRangeForPosition` / `AXBoundsForRange`）与 `CGEventTap`，按住 `Cmd` 悬停在有效路径或 Mermaid 围栏块上显示下划线与提示标签，点击即打开（目录进 Finder，可执行二进制 `open -R` 在 Finder 中定位，Markdown 默认右侧分屏内嵌预览，标准 `http(s)://` 透传给 Rex 原生）。默认由 `init.lua` 的 `setup()` 幂等拉起（零 LaunchAgent 魔法），也可通过命令面板 `RexKit: Toggle Cmd+Click Helper` 一键启停。
 - **跨引擎对话总控（Hub）**：按需直连 Rex Server 与本地 SQLite，自动发现全部 Session / Window / Block，识别 `claude`、`agy`、`codex`、`opencode`、`shell`，融合 OSC 7501 状态、Git 信息与三引擎结构化日志，提供巡视、按游标抓用户插话、确认框保护投递、标准化派活、分组排序和事件等待。
 - **统一 MCP Server**：通过 `rexkit mcp` 向所有 Agent 暴露 18 个标准 stdio JSON-RPC 2.0 MCP 工具。
 
@@ -57,6 +57,9 @@ require("rexkit").setup({
     folder = "finder",    -- "finder" | "cursor" | "code" | "rex_tab" | "open"
     editor = "cursor",    -- "cursor" | "code" | "zed" | "open"
     markdown = "preview", -- "preview" | "editor" | "open"
+  },
+  companion = {
+    autostart = true, -- 加载 init.lua 时幂等确保 Cmd+Click 伴侣运行（设为 false 可关闭）
   },
   keys = {
     open_picker = "shift+cmd+o",

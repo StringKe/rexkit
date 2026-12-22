@@ -5,7 +5,7 @@ use crate::preview::kitty::{
 };
 use crate::preview::tui_md::truncate_display;
 use crate::preview::{PreviewOpenOptions, open_mermaid_with_opts};
-use crate::rex_client::RexClient;
+use crate::rex_client::{FlatBlock, RexClient};
 use anyhow::{Context, Result, anyhow};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -150,35 +150,65 @@ fn resolve_rex_anchor(
     if session.is_none() || block.is_none() {
         if let Ok(me) = rex.whoami() {
             if session.is_none() {
-                session = me.session_id;
+                session = me.session_id.filter(|s| !s.trim().is_empty());
             }
             if block.is_none() {
-                block = me.block_id;
+                block = me.block_id.filter(|s| !s.trim().is_empty());
             }
         }
     }
 
-    if session.is_none() {
-        if let Ok(blocks) = rex.list_all_blocks() {
-            if let Some(ref bid) = block
-                && let Some(found) = blocks.iter().find(|b| b.block_id == *bid)
-            {
-                session = Some(found.session_id.clone());
-            } else if let Some(active) = blocks
-                .iter()
-                .find(|b| b.is_active_window && b.is_focused)
-                .or_else(|| blocks.first())
-            {
-                session = Some(active.session_id.clone());
-                if block.is_none() {
-                    block = Some(active.block_id.clone());
-                }
+    if session.is_none() || block.is_none() {
+        if let Ok(blocks) = rex.list_all_blocks()
+            && let Some((picked_sid, picked_bid)) =
+                pick_anchor_from_blocks(&blocks, session.as_deref(), block.as_deref())
+        {
+            session = Some(picked_sid);
+            if block.is_none() {
+                block = picked_bid;
             }
         }
     }
 
     let sid = session.ok_or_else(|| anyhow!("未检测到活跃 Rex 会话"))?;
     Ok((sid, block))
+}
+
+/// Choose the best `(session_id, block_id)` anchor from all known Rex blocks when
+/// `Rex.app` triggers an action without `REX_SESSION`/`REX_BLOCK` env vars.
+pub(crate) fn pick_anchor_from_blocks(
+    blocks: &[FlatBlock],
+    session_hint: Option<&str>,
+    block_hint: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    if let Some(bid) = block_hint.filter(|s| !s.trim().is_empty()) {
+        if let Some(found) = blocks.iter().find(|b| b.block_id == bid) {
+            return Some((found.session_id.clone(), Some(found.block_id.clone())));
+        }
+        if let Some(sid) = session_hint.filter(|s| !s.trim().is_empty()) {
+            return Some((sid.to_string(), Some(bid.to_string())));
+        }
+    }
+
+    if let Some(sid) = session_hint.filter(|s| !s.trim().is_empty()) {
+        let in_session = |b: &&FlatBlock| b.session_id == sid || b.session_label == sid;
+        let chosen = blocks
+            .iter()
+            .find(|b| in_session(b) && b.is_active_window && b.is_focused)
+            .or_else(|| blocks.iter().find(|b| in_session(b) && b.is_active_window))
+            .or_else(|| blocks.iter().find(|b| in_session(b)));
+        return Some((
+            chosen.map(|b| b.session_id.clone()).unwrap_or_else(|| sid.to_string()),
+            chosen.map(|b| b.block_id.clone()),
+        ));
+    }
+
+    let active = blocks
+        .iter()
+        .find(|b| b.is_active_window && b.is_focused)
+        .or_else(|| blocks.iter().find(|b| b.is_active_window))
+        .or_else(|| blocks.first())?;
+    Some((active.session_id.clone(), Some(active.block_id.clone())))
 }
 
 fn build_embed_command(
@@ -379,6 +409,9 @@ fn run_mermaid_tui_loop(code: &str, title: &str, cfg: &Config) -> Result<()> {
     draw_mermaid_loading(title, &status_msg, geom)?;
 
     let mut rendered = render_mermaid_png(code, target_render_size(geom));
+    // Re-query terminal size after mmdc finishes because Rex split/float resize may settle
+    // while rendering was in progress.
+    geom = TerminalGeometry::query();
     let mut show_source = !matches!(rendered, MermaidRenderOutcome::Png { .. });
     let mut scroll: usize = 0;
 
@@ -393,11 +426,23 @@ fn run_mermaid_tui_loop(code: &str, title: &str, cfg: &Config) -> Result<()> {
 
     loop {
         if !event::poll(Duration::from_millis(80))? {
+            let latest = TerminalGeometry::query();
+            if latest.cols != geom.cols || latest.rows != geom.rows {
+                geom = latest;
+                draw_mermaid_screen(code, title, &rendered, show_source, scroll, &status_msg, geom)?;
+            }
             continue;
         }
         match event::read()? {
-            Event::Resize(_, _) => {
-                geom = TerminalGeometry::query();
+            Event::Resize(nc, nr) => {
+                let mut latest = TerminalGeometry::query();
+                if nc > 0 {
+                    latest.cols = nc;
+                }
+                if nr > 0 {
+                    latest.rows = nr;
+                }
+                geom = latest;
                 draw_mermaid_screen(code, title, &rendered, show_source, scroll, &status_msg, geom)?;
             }
             Event::Mouse(me) => {
@@ -559,7 +604,6 @@ fn draw_mermaid_screen(
     } else {
         "源码视图"
     };
-    draw_mermaid_chrome(&mut out, title, mode_badge, status_msg, geom)?;
 
     let body_rows = geom.rows.saturating_sub(2);
     let body_cols = geom.cols;
@@ -575,9 +619,12 @@ fn draw_mermaid_screen(
         let avail_r = body_rows.saturating_sub(1).max(1);
         let (off_c, off_r, cols, rows) = fit_image_cells(*width, *height, avail_c, avail_r, geom);
         draw_kitty_png(&mut out, bytes, off_c + 1, off_r + 1, cols, rows)?;
+        draw_mermaid_chrome(&mut out, title, mode_badge, status_msg, geom)?;
         out.flush()?;
         return Ok(());
     }
+
+    draw_mermaid_chrome(&mut out, title, mode_badge, status_msg, geom)?;
 
     // Source / fallback summary view
     let mut row_cursor: u16 = 2;
@@ -676,6 +723,7 @@ fn draw_mermaid_chrome<W: Write>(
     execute!(
         out,
         MoveTo(0, geom.rows.saturating_sub(1)),
+        Clear(ClearType::CurrentLine),
         SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
         SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
     )?;
@@ -813,6 +861,9 @@ fn run_mmdc(
     if let Some(cfg) = puppeteer_cfg {
         cmd.arg("-p").arg(cfg);
     }
+    if let Some(aug_path) = augmented_path_for_mmdc(mmdc_bin) {
+        cmd.env("PATH", aug_path);
+    }
     let output = cmd
         .stdin(Stdio::null())
         .output()
@@ -823,6 +874,94 @@ fn run_mmdc(
     }
     let bytes = fs::read(out_file).context("mmdc succeeded but output PNG missing")?;
     Ok(bytes)
+}
+
+fn standard_tool_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs_vec = Vec::new();
+    if let Some(bun_install) = std::env::var_os("BUN_INSTALL") {
+        dirs_vec.push(PathBuf::from(bun_install).join("bin"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs_vec.push(home.join(".bun").join("bin"));
+        dirs_vec.push(home.join(".npm-global").join("bin"));
+        dirs_vec.push(home.join(".local").join("bin"));
+        dirs_vec.push(home.join(".volta").join("bin"));
+        dirs_vec.push(home.join(".local").join("share").join("mise").join("shims"));
+    }
+    dirs_vec.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs_vec.push(PathBuf::from("/usr/local/bin"));
+    dirs_vec
+}
+
+fn build_augmented_path_entries(
+    mmdc_bin: &Path,
+    current_path: Option<&std::ffi::OsStr>,
+    extra_dirs: &[PathBuf],
+    login_shell_path: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    if let Some(parent) = mmdc_bin.parent() {
+        push_unique(parent.to_path_buf());
+    }
+    if let Some(cur) = current_path {
+        for p in std::env::split_paths(cur) {
+            push_unique(p);
+        }
+    }
+    for d in extra_dirs {
+        push_unique(d.clone());
+    }
+    if let Some(lsp) = login_shell_path {
+        for p in std::env::split_paths(lsp) {
+            push_unique(p);
+        }
+    }
+    out
+}
+
+fn augmented_path_for_mmdc(mmdc_bin: &Path) -> Option<std::ffi::OsString> {
+    let current = std::env::var_os("PATH");
+    let extra = standard_tool_bin_dirs();
+    let initial = build_augmented_path_entries(mmdc_bin, current.as_deref(), &extra, None);
+    let has_runtime = initial
+        .iter()
+        .any(|d| d.join("node").is_file() || d.join("bun").is_file());
+
+    let entries = if has_runtime {
+        initial
+    } else {
+        let login_path = query_login_shell_path();
+        build_augmented_path_entries(
+            mmdc_bin,
+            current.as_deref(),
+            &extra,
+            login_path.as_deref(),
+        )
+    };
+    std::env::join_paths(entries).ok()
+}
+
+fn query_login_shell_path() -> Option<String> {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+        .unwrap_or_else(|| "/bin/zsh".to_string());
+    let out = Command::new(shell)
+        .args(["-lc", "printf '%s' \"$PATH\""])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
 }
 
 /// Discover `mmdc` generically via env override, `PATH`, standard global JS/Homebrew bin dirs,
@@ -844,20 +983,7 @@ pub fn find_mmdc_bin() -> Option<PathBuf> {
         }
     }
 
-    let mut extra_dirs = Vec::new();
-    if let Some(bun_install) = std::env::var_os("BUN_INSTALL") {
-        extra_dirs.push(PathBuf::from(bun_install).join("bin"));
-    }
-    if let Some(home) = dirs::home_dir() {
-        extra_dirs.push(home.join(".bun").join("bin"));
-        extra_dirs.push(home.join(".npm-global").join("bin"));
-        extra_dirs.push(home.join(".local").join("bin"));
-        extra_dirs.push(home.join(".volta").join("bin"));
-    }
-    extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
-    extra_dirs.push(PathBuf::from("/usr/local/bin"));
-
-    for dir in extra_dirs {
+    for dir in standard_tool_bin_dirs() {
         let cand = dir.join("mmdc");
         if cand.is_file() {
             return Some(cand);
@@ -865,17 +991,11 @@ pub fn find_mmdc_bin() -> Option<PathBuf> {
     }
 
     // Fallback: ask login shell (helps when invoked from launchd/GUI where PATH is minimal)
-    if let Ok(out) = Command::new("/bin/zsh")
-        .args(["-lc", "command -v mmdc"])
-        .stdin(Stdio::null())
-        .output()
-        && out.status.success()
-    {
-        let found = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !found.is_empty() {
-            let p = PathBuf::from(found);
-            if p.is_file() {
-                return Some(p);
+    if let Some(login_path) = query_login_shell_path() {
+        for dir in std::env::split_paths(&login_path) {
+            let cand = dir.join("mmdc");
+            if cand.is_file() {
+                return Some(cand);
             }
         }
     }
@@ -1065,5 +1185,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(win_res.tab_id, "win-2");
+    }
+
+    #[test]
+    fn pick_anchor_from_blocks_selects_active_focused_without_env() {
+        let mk = |sid: &str, bid: &str, active: bool, focused: bool| FlatBlock {
+            session_id: sid.into(),
+            session_label: format!("label-{sid}"),
+            window_id: "w1".into(),
+            window_label: "win".into(),
+            block_id: bid.into(),
+            block_label: "blk".into(),
+            flavor: "com.superlogical.terminal.shell".into(),
+            is_active_window: active,
+            is_focused: focused,
+        };
+        let blocks = vec![
+            mk("s1", "b1", false, true),
+            mk("s2", "b2", true, false),
+            mk("s2", "b3", true, true),
+        ];
+
+        // Neither session nor block -> active+focused (s2, b3)
+        assert_eq!(
+            pick_anchor_from_blocks(&blocks, None, None),
+            Some(("s2".into(), Some("b3".into())))
+        );
+        // Only session hint -> active+focused in that session
+        assert_eq!(
+            pick_anchor_from_blocks(&blocks, Some("s1"), None),
+            Some(("s1".into(), Some("b1".into())))
+        );
+        // Only block hint -> owning session resolved
+        assert_eq!(
+            pick_anchor_from_blocks(&blocks, None, Some("b2")),
+            Some(("s2".into(), Some("b2".into())))
+        );
+    }
+
+    #[test]
+    fn augmented_path_preserves_mmdc_dir_and_merges_login_shell_path() {
+        let entries = build_augmented_path_entries(
+            Path::new("/opt/custom-bun/bin/mmdc"),
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            &[PathBuf::from("/opt/homebrew/bin")],
+            Some("/opt/mise/shims:/usr/bin"),
+        );
+        assert_eq!(entries[0], PathBuf::from("/opt/custom-bun/bin"));
+        assert!(entries.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(entries.contains(&PathBuf::from("/opt/mise/shims")));
+        assert_eq!(
+            entries.iter().filter(|p| **p == PathBuf::from("/usr/bin")).count(),
+            1
+        );
     }
 }

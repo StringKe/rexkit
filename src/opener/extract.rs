@@ -895,9 +895,11 @@ fn is_hard_delimiter(c: char, paren_depth: usize) -> bool {
             | '，'
             | '。'
             | '；'
+            | '：'
             | '！'
             | '？'
             | '|'
+            | '│'
     )
 }
 

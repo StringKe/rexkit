@@ -588,14 +588,14 @@ fn draw_list_pane<W: Write>(
         let marker = if is_sel { "▸" } else { " " };
         let (lamp_color, _) = state_style(item.state);
         let (eng_tag, eng_color) = engine_badge(item.engine);
-        let branch = item
+        let branch_str = item
             .git
             .as_ref()
             .and_then(|g| g.branch.as_deref())
-            .map(|b| format!(" ⎇{b}"))
+            .map(|b| format!(" ({b})"))
             .unwrap_or_default();
-        let unread_mark = if unread_blocks.contains(item.block_id.as_str()) {
-            " •"
+        let unread_tag = if unread_blocks.contains(item.block_id.as_str()) {
+            " [新插话]"
         } else {
             ""
         };
@@ -605,8 +605,31 @@ fn draw_list_pane<W: Write>(
         execute!(out, SetForegroundColor(lamp_color))?;
         write!(out, "● ")?;
         execute!(out, SetForegroundColor(eng_color), SetAttribute(Attribute::Bold))?;
-        write!(out, "{eng_tag:<6}")?;
+        write!(out, "{eng_tag:<6} ")?;
         execute!(out, SetAttribute(Attribute::Reset))?;
+
+        let used = 10; // marker(1) + dot(2) + engine(6) + space(1)
+        let rem = width.saturating_sub(used);
+        let unread_w = UnicodeWidthStr::width(unread_tag);
+        let show_unread = !unread_tag.is_empty() && rem >= unread_w + 6;
+        let text_budget = if show_unread {
+            rem.saturating_sub(unread_w)
+        } else {
+            rem
+        };
+
+        let label_clipped = truncate_display(&item.label, text_budget);
+        let label_w = UnicodeWidthStr::width(label_clipped.as_str());
+        let branch_budget = text_budget.saturating_sub(label_w);
+        let branch_clipped = if !branch_str.is_empty() && branch_budget >= 4 {
+            truncate_display(&branch_str, branch_budget)
+        } else {
+            String::new()
+        };
+        let branch_w = UnicodeWidthStr::width(branch_clipped.as_str());
+        let written_w = label_w + branch_w + if show_unread { unread_w } else { 0 };
+        let trailing_pad = rem.saturating_sub(written_w);
+
         if is_sel {
             execute!(
                 out,
@@ -617,11 +640,32 @@ fn draw_list_pane<W: Write>(
         } else {
             execute!(out, SetForegroundColor(Color::Rgb { r: 220, g: 224, b: 238 }))?;
         }
+        write!(out, "{label_clipped}")?;
 
-        let used = 9; // marker(1) + dot(2) + engine(6)
-        let rem = width.saturating_sub(used);
-        let label_part = format!("{}{}{}", item.label, branch, unread_mark);
-        write!(out, "{}", pad_right(&label_part, rem))?;
+        if !branch_clipped.is_empty() {
+            execute!(out, SetAttribute(Attribute::Reset))?;
+            if is_sel {
+                execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+            }
+            execute!(out, SetForegroundColor(Color::Rgb { r: 120, g: 130, b: 152 }))?;
+            write!(out, "{branch_clipped}")?;
+        }
+
+        if show_unread {
+            execute!(out, SetAttribute(Attribute::Reset))?;
+            if is_sel {
+                execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+            }
+            execute!(out, SetForegroundColor(Color::Rgb { r: 240, g: 160, b: 60 }))?;
+            write!(out, "{unread_tag}")?;
+        }
+
+        if trailing_pad > 0 {
+            if is_sel {
+                execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+            }
+            write!(out, "{}", " ".repeat(trailing_pad))?;
+        }
         execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
     }
 
@@ -679,7 +723,7 @@ fn draw_detail_pane<W: Write>(
         lines.push((
             Color::Rgb { r: 137, g: 180, b: 250 },
             false,
-            format!("Git:  ⎇ {br}{dirty}{wt}"),
+            format!("Git:  {br}{dirty}{wt}"),
         ));
     }
     if let Some(ref cwd) = conv.cwd {
