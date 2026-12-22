@@ -1,17 +1,21 @@
 pub mod daemon;
 pub mod delivery;
+pub mod diff;
 pub mod discovery;
+pub mod history;
 pub mod layout;
+pub mod orchestration;
 pub mod sessions;
 pub mod store;
+pub mod worktree;
 
 use crate::config::Config;
 use crate::rex_client::RexClient;
 use anyhow::{Result, anyhow};
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -21,19 +25,38 @@ pub use delivery::{
     DeliveryResult, DeliveryStatus, DispatchRequest, DispatchResult, SendRequest,
     build_dispatch_prompt, derive_reply_path,
 };
+pub use diff::{
+    DiffAgentTarget, DiffAnnotateAddRequest, DiffAnnotation, DiffFile, DiffHunk, DiffLine,
+    DiffSendBatchRequest, DiffSendBatchResult, DiffSnapshot, format_batch_annotations_prompt,
+    parse_unified_diff,
+};
 pub use discovery::{
-    ConversationState, ConversationSummary, Engine, GitMetadata, OscStatus, classify_state,
-    collect_git_metadata,
+    ConversationState, ConversationSummary, Engine, GitMetadata, OscStatus, TriageBucket,
+    TriageCounts, classify_state, classify_triage, collect_git_metadata,
+};
+pub use history::{
+    HistoryEntry, HistoryResumeRequest, HistorySearchRequest, HistorySearchResponse,
 };
 pub use layout::{
     CloseRequest, FocusRequest, GroupRequest, GroupSpec, LayoutResult, RegroupRequest,
     RestartRequest, SortTabsRequest, SortTabsResult, SortedTabEntry, SpawnRequest, UngroupRequest,
+};
+pub use orchestration::{
+    AskRequest, AskResponse, GateCreateRequest, GateResolveRequest, GateResolveResponse,
+    MailCheckRequest, MailCheckResponse, MailSendRequest, MailSendResult, OrchDispatch, OrchGate,
+    OrchMessage, OrchRun, OrchTask, OrchestrationReceipt, RunCreateRequest, RunDetail, RunSummary,
+    TaskCreateRequest, TaskUpdateRequest, WorkerDoneRequest, WorkerReadResponse,
+    WorkerStartRequest,
 };
 pub use sessions::{
     ConversationTurn, EngineLogRoots, InspectDepth, InspectResponse, ParsedSession, TokenUsage,
     UserIntervention,
 };
 pub use store::{HubEvent, HubStore};
+pub use worktree::{
+    CheckpointSetRequest, WorktreeCheckpoint, WorktreeCleanRequest, WorktreeCleanResult,
+    WorktreeCreateRequest, WorktreeCreateResult, WorktreeInfo,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListFilter {
@@ -89,6 +112,7 @@ pub struct ListResponse {
     pub generated_at: String,
     pub total: usize,
     pub counts: StateCounts,
+    pub triage_counts: TriageCounts,
     pub by_engine: BTreeMap<String, usize>,
     pub conversations: Vec<ConversationSummary>,
 }
@@ -130,11 +154,13 @@ pub struct PatrolReport {
     pub generated_at: String,
     pub total_watched: usize,
     pub counts: StateCounts,
+    pub triage_counts: TriageCounts,
     pub awaiting_approval: Vec<ConversationSummary>,
     pub errors: Vec<ConversationSummary>,
     pub idle: Vec<ConversationSummary>,
     pub working: Vec<ConversationSummary>,
     pub unknown: Vec<ConversationSummary>,
+    pub open_gates: Vec<OrchGate>,
     pub user_interventions: InterventionsResponse,
 }
 
@@ -179,12 +205,18 @@ pub struct DashboardSnapshot {
     pub generated_at: String,
     pub total: usize,
     pub counts: StateCounts,
+    #[serde(default)]
+    pub triage_counts: TriageCounts,
     pub by_engine: BTreeMap<String, usize>,
     pub conversations: Vec<ConversationSummary>,
     pub awaiting_approval: Vec<ConversationSummary>,
     pub errors: Vec<ConversationSummary>,
     pub recent_interventions: Vec<UserIntervention>,
     pub recent_events: Vec<HubEvent>,
+    #[serde(default)]
+    pub runs_summary: Vec<RunSummary>,
+    #[serde(default)]
+    pub open_gates: Vec<OrchGate>,
 }
 
 #[derive(Debug, Clone)]
@@ -198,7 +230,6 @@ pub struct HubService {
 impl HubService {
     pub fn new(config: Config) -> Result<Self> {
         let db_path = Config::hub_db_path();
-        // Ensure SQLite database initializes cleanly up front
         let _ = HubStore::open(&db_path)?;
         Ok(Self {
             rex: RexClient::new(),
@@ -283,6 +314,24 @@ impl HubService {
             std::collections::HashMap::new()
         };
 
+        // Load checkpoints, active orchestration contexts, and patrol cursor once per discovery
+        let (checkpoints, orch_contexts, patrol_since) = if let Ok(store) = self.open_store() {
+            let cps = worktree::list_all_checkpoints(&store).unwrap_or_default();
+            let octx = orchestration::load_active_block_orch_contexts(&store);
+            let cursor = store
+                .get_cursor("patrol")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| (Utc::now() - Duration::minutes(30)).to_rfc3339());
+            (cps, octx, cursor)
+        } else {
+            (
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+                (Utc::now() - Duration::minutes(30)).to_rfc3339(),
+            )
+        };
+
         let mut summaries = Vec::with_capacity(discovered.len());
         let mut with_parsed = Vec::with_capacity(discovered.len());
 
@@ -305,6 +354,11 @@ impl HubService {
                 }
                 if let Some(last_u) = p.user_messages.last() {
                     summary.last_user_message = Some(discovery::truncate_chars(&last_u.text, 160));
+                    if !last_u.timestamp.is_empty()
+                        && last_u.timestamp.as_str() >= patrol_since.as_str()
+                    {
+                        summary.has_new_intervention = true;
+                    }
                 }
                 if let Some(last_a) = p.turns.iter().rev().find(|t| t.role == "assistant") {
                     summary.last_assistant_summary =
@@ -321,6 +375,31 @@ impl HubService {
                     }
                 }
             }
+
+            // Attach worktree checkpoint by matching cwd or git repo_root
+            if let Some(ref cwd) = summary.cwd {
+                let norm_cwd = worktree::normalize_path_key(Path::new(cwd));
+                if let Some(cp) = checkpoints.get(&norm_cwd) {
+                    summary.checkpoint = Some(cp.clone());
+                } else if let Some(ref g) = summary.git {
+                    let norm_root = worktree::normalize_path_key(Path::new(&g.repo_root));
+                    if let Some(cp) = checkpoints.get(&norm_root) {
+                        summary.checkpoint = Some(cp.clone());
+                    }
+                }
+            }
+
+            // Attach active orchestration task/note/gates/mail
+            if let Some(octx) = orch_contexts.get(&summary.block_id) {
+                summary.active_task_id = octx.task_id.clone();
+                summary.active_task_title = octx.task_title.clone();
+                summary.task_note = octx.task_note.clone();
+                summary.open_gates_count = octx.open_gates_count;
+                summary.unread_mail_count = octx.unread_mail_count;
+            }
+
+            // Recompute final 4-bucket triage with all enriched signals
+            summary.triage = classify_triage(&summary);
 
             summaries.push(summary.clone());
             with_parsed.push((summary, parsed));
@@ -355,14 +434,16 @@ impl HubService {
         }
 
         conversations.sort_by(|a, b| {
-            b.state
+            b.triage
                 .priority_rank()
-                .cmp(&a.state.priority_rank())
+                .cmp(&a.triage.priority_rank())
+                .then_with(|| b.state.priority_rank().cmp(&a.state.priority_rank()))
                 .then_with(|| a.engine.sort_rank().cmp(&b.engine.sort_rank()))
                 .then_with(|| a.label.cmp(&b.label))
         });
 
         let counts = StateCounts::from_conversations(&conversations);
+        let triage_counts = TriageCounts::from_conversations(&conversations);
         let mut by_engine: BTreeMap<String, usize> = BTreeMap::new();
         for c in &conversations {
             *by_engine.entry(c.engine.as_str().to_string()).or_insert(0) += 1;
@@ -372,6 +453,7 @@ impl HubService {
             generated_at: Utc::now().to_rfc3339(),
             total: conversations.len(),
             counts,
+            triage_counts,
             by_engine,
             conversations,
         })
@@ -501,18 +583,22 @@ impl HubService {
             all_messages,
             req.advance_cursor,
         )?;
+        let open_gates = orchestration::gate_list(&store, None, true).unwrap_or_default();
 
         let counts = StateCounts::from_conversations(&watched_all);
+        let triage_counts = TriageCounts::from_conversations(&watched_all);
 
         Ok(PatrolReport {
             generated_at: Utc::now().to_rfc3339(),
             total_watched: watched_all.len(),
             counts,
+            triage_counts,
             awaiting_approval,
             errors,
             idle,
             working,
             unknown,
+            open_gates,
             user_interventions: InterventionsResponse {
                 consumer,
                 since,
@@ -615,8 +701,184 @@ impl HubService {
         daemon::run_daemon(self, opts, shutdown)
     }
 
-    /// Snapshot specifically designed for the native `preview` Hub Dashboard view.
-    /// Does NOT advance the coordinator's intervention cursor.
+    // -----------------------------------------------------------------------
+    // Phase 1: Orca Orchestration (Run / Task DAG / Worker / Mailbox / Ask / Gate)
+    // -----------------------------------------------------------------------
+
+    pub fn run_create(&self, req: RunCreateRequest) -> Result<OrchestrationReceipt> {
+        let store = self.open_store()?;
+        orchestration::run_create(&store, &req)
+    }
+
+    pub fn run_list(&self) -> Result<Vec<RunSummary>> {
+        let store = self.open_store()?;
+        orchestration::run_list(&store)
+    }
+
+    pub fn run_show(&self, run_id: &str) -> Result<RunDetail> {
+        let store = self.open_store()?;
+        orchestration::run_show(&store, run_id)
+    }
+
+    pub fn task_create(&self, req: TaskCreateRequest) -> Result<OrchestrationReceipt> {
+        let store = self.open_store()?;
+        orchestration::task_create(&store, &req)
+    }
+
+    pub fn task_list(&self, run_id: Option<&str>) -> Result<Vec<OrchTask>> {
+        let store = self.open_store()?;
+        orchestration::task_list(&store, run_id)
+    }
+
+    pub fn task_update(&self, req: TaskUpdateRequest) -> Result<OrchTask> {
+        let store = self.open_store()?;
+        orchestration::task_update(&store, &req)
+    }
+
+    pub fn worker_start(&self, req: WorkerStartRequest) -> Result<OrchestrationReceipt> {
+        let store = self.open_store()?;
+        orchestration::worker_start(&self.rex, &store, &req)
+    }
+
+    pub fn worker_done(&self, req: WorkerDoneRequest) -> Result<OrchestrationReceipt> {
+        let store = self.open_store()?;
+        orchestration::worker_done(&store, &req)
+    }
+
+    pub fn worker_show(&self, dispatch_id: &str) -> Result<OrchDispatch> {
+        let store = self.open_store()?;
+        orchestration::worker_show(&store, dispatch_id)
+    }
+
+    pub fn worker_read(&self, dispatch_id: &str, limit: Option<usize>) -> Result<WorkerReadResponse> {
+        let store = self.open_store()?;
+        orchestration::worker_read(&self.rex, &store, dispatch_id, limit)
+    }
+
+    pub fn worker_release(&self, dispatch_id: &str) -> Result<OrchestrationReceipt> {
+        let store = self.open_store()?;
+        orchestration::worker_release(&self.rex, &store, dispatch_id)
+    }
+
+    pub fn worker_retry(
+        &self,
+        dispatch_id: &str,
+        agent: Option<String>,
+    ) -> Result<OrchestrationReceipt> {
+        let store = self.open_store()?;
+        orchestration::worker_retry(&self.rex, &store, dispatch_id, agent)
+    }
+
+    pub fn worker_stop(&self, dispatch_id: &str) -> Result<OrchestrationReceipt> {
+        let store = self.open_store()?;
+        orchestration::worker_stop(&self.rex, &store, dispatch_id)
+    }
+
+    pub fn mail_send(&self, req: MailSendRequest) -> Result<MailSendResult> {
+        let store = self.open_store()?;
+        orchestration::mail_send(&self.rex, &self.config, &store, &req)
+    }
+
+    pub fn mail_check(&self, req: MailCheckRequest) -> Result<MailCheckResponse> {
+        let store = self.open_store()?;
+        orchestration::mail_check(&store, &req)
+    }
+
+    pub fn ask(&self, req: AskRequest) -> Result<AskResponse> {
+        let store = self.open_store()?;
+        orchestration::ask(&store, &req)
+    }
+
+    pub fn gate_create(&self, req: GateCreateRequest) -> Result<OrchGate> {
+        let store = self.open_store()?;
+        orchestration::gate_create(&store, &req)
+    }
+
+    pub fn gate_resolve(&self, req: GateResolveRequest) -> Result<GateResolveResponse> {
+        let store = self.open_store()?;
+        orchestration::gate_resolve(&store, &req)
+    }
+
+    pub fn gate_list(&self, run_id: Option<&str>, open_only: bool) -> Result<Vec<OrchGate>> {
+        let store = self.open_store()?;
+        orchestration::gate_list(&store, run_id, open_only)
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Worktree Isolation + Checkpoints
+    // -----------------------------------------------------------------------
+
+    pub fn wt_create(&self, req: WorktreeCreateRequest) -> Result<WorktreeCreateResult> {
+        worktree::wt_create(&self.rex, &req)
+    }
+
+    pub fn wt_list(&self, repo: Option<&Path>) -> Result<Vec<WorktreeInfo>> {
+        let store = self.open_store()?;
+        worktree::wt_list(&self.rex, &store, repo)
+    }
+
+    pub fn wt_clean(&self, req: WorktreeCleanRequest) -> Result<WorktreeCleanResult> {
+        let store = self.open_store()?;
+        worktree::wt_clean(&store, &req)
+    }
+
+    pub fn checkpoint_set(&self, req: CheckpointSetRequest) -> Result<WorktreeCheckpoint> {
+        let store = self.open_store()?;
+        worktree::checkpoint_set(&store, &req)
+    }
+
+    pub fn checkpoint_get(&self, path: &Path) -> Result<Option<WorktreeCheckpoint>> {
+        let store = self.open_store()?;
+        worktree::checkpoint_get(&store, path)
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Cross-Engine History FTS5 Search & One-Click Resume
+    // -----------------------------------------------------------------------
+
+    pub fn history_search(&self, req: HistorySearchRequest) -> Result<HistorySearchResponse> {
+        let mut store = self.open_store()?;
+        history::history_search(&mut store, &self.log_roots, &req)
+    }
+
+    pub fn history_resume(&self, req: HistoryResumeRequest) -> Result<LayoutResult> {
+        let mut store = self.open_store()?;
+        history::history_resume(&self.rex, &mut store, &self.log_roots, &req)
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3: AI Diff & Batch Line-Level Annotations
+    // -----------------------------------------------------------------------
+
+    pub fn diff_collect(&self, target_or_path: &str, base_ref: Option<&str>) -> Result<DiffSnapshot> {
+        let store = self.open_store()?;
+        diff::diff_collect(&self.rex, &store, target_or_path, base_ref)
+    }
+
+    pub fn diff_annotate_add(&self, req: DiffAnnotateAddRequest) -> Result<DiffAnnotation> {
+        let store = self.open_store()?;
+        diff::diff_annotate_add(&store, &req)
+    }
+
+    pub fn diff_annotate_resolve(&self, id: i64, resolved: bool) -> Result<DiffAnnotation> {
+        let store = self.open_store()?;
+        diff::diff_annotate_resolve(&store, id, resolved)
+    }
+
+    pub fn diff_annotate_clear(&self, repo_root: &Path, resolved_only: bool) -> Result<usize> {
+        let store = self.open_store()?;
+        diff::diff_annotate_clear(&store, repo_root, resolved_only)
+    }
+
+    pub fn diff_send_batch(&self, req: DiffSendBatchRequest) -> Result<DiffSendBatchResult> {
+        let store = self.open_store()?;
+        diff::diff_send_batch(&self.rex, &self.config, &store, &req)
+    }
+
+    // -----------------------------------------------------------------------
+    // Native Dashboard Snapshot (TUI & WKWebView)
+    // -----------------------------------------------------------------------
+
     pub fn dashboard_snapshot(&self) -> Result<DashboardSnapshot> {
         self.dashboard_snapshot_for_session(None)
     }
@@ -637,14 +899,16 @@ impl HubService {
         }
 
         conversations.sort_by(|a, b| {
-            b.state
+            b.triage
                 .priority_rank()
-                .cmp(&a.state.priority_rank())
+                .cmp(&a.triage.priority_rank())
+                .then_with(|| b.state.priority_rank().cmp(&a.state.priority_rank()))
                 .then_with(|| a.engine.sort_rank().cmp(&b.engine.sort_rank()))
                 .then_with(|| a.label.cmp(&b.label))
         });
 
         let counts = StateCounts::from_conversations(&conversations);
+        let triage_counts = TriageCounts::from_conversations(&conversations);
         let mut by_engine: BTreeMap<String, usize> = BTreeMap::new();
         for c in &conversations {
             *by_engine.entry(c.engine.as_str().to_string()).or_insert(0) += 1;
@@ -664,21 +928,29 @@ impl HubService {
         all_interventions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
         all_interventions.truncate(20);
 
-        let recent_events = self
-            .open_store()
-            .and_then(|s| s.recent_events(30, None))
-            .unwrap_or_default();
+        let (recent_events, runs_summary, open_gates) = if let Ok(store) = self.open_store() {
+            (
+                store.recent_events(30, None).unwrap_or_default(),
+                orchestration::run_list(&store).unwrap_or_default(),
+                orchestration::gate_list(&store, None, true).unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
 
         Ok(DashboardSnapshot {
             generated_at: Utc::now().to_rfc3339(),
             total: conversations.len(),
             counts,
+            triage_counts,
             by_engine,
             conversations,
             awaiting_approval,
             errors,
             recent_interventions: all_interventions,
             recent_events,
+            runs_summary,
+            open_gates,
         })
     }
 }

@@ -89,6 +89,23 @@ pub enum PreviewRequest {
         #[serde(default)]
         block_id: Option<String>,
     },
+    DiffReview {
+        path: PathBuf,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default)]
+        target_agent: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        pin: bool,
+        #[serde(default)]
+        mode: Option<PreviewMode>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        block_id: Option<String>,
+    },
     Focus,
 }
 
@@ -98,7 +115,8 @@ impl PreviewRequest {
             Self::MarkdownFile { mode, .. }
             | Self::MarkdownContent { mode, .. }
             | Self::Mermaid { mode, .. }
-            | Self::HubDashboard { mode, .. } => *mode,
+            | Self::HubDashboard { mode, .. }
+            | Self::DiffReview { mode, .. } => *mode,
             Self::Focus => Some(PreviewMode::Window),
         }
     }
@@ -108,7 +126,8 @@ impl PreviewRequest {
             Self::MarkdownFile { mode, .. }
             | Self::MarkdownContent { mode, .. }
             | Self::Mermaid { mode, .. }
-            | Self::HubDashboard { mode, .. } => *mode = new_mode,
+            | Self::HubDashboard { mode, .. }
+            | Self::DiffReview { mode, .. } => *mode = new_mode,
             Self::Focus => {}
         }
     }
@@ -118,7 +137,8 @@ impl PreviewRequest {
             Self::MarkdownFile { session_id, .. }
             | Self::MarkdownContent { session_id, .. }
             | Self::Mermaid { session_id, .. }
-            | Self::HubDashboard { session_id, .. } => session_id.as_deref(),
+            | Self::HubDashboard { session_id, .. }
+            | Self::DiffReview { session_id, .. } => session_id.as_deref(),
             Self::Focus => None,
         }
     }
@@ -128,7 +148,8 @@ impl PreviewRequest {
             Self::MarkdownFile { block_id, .. }
             | Self::MarkdownContent { block_id, .. }
             | Self::Mermaid { block_id, .. }
-            | Self::HubDashboard { block_id, .. } => block_id.as_deref(),
+            | Self::HubDashboard { block_id, .. }
+            | Self::DiffReview { block_id, .. } => block_id.as_deref(),
             Self::Focus => None,
         }
     }
@@ -456,6 +477,16 @@ mod tests {
             },
             PreviewRequest::HubDashboard {
                 pin: true,
+                mode: Some(PreviewMode::Window),
+                session_id: None,
+                block_id: None,
+            },
+            PreviewRequest::DiffReview {
+                path: PathBuf::from("/tmp/repo"),
+                base_ref: Some("origin/main".into()),
+                target_agent: Some("worker-1".into()),
+                title: Some("Diff Review".into()),
+                pin: false,
                 mode: Some(PreviewMode::Window),
                 session_id: None,
                 block_id: None,

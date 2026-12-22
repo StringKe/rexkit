@@ -1,8 +1,10 @@
+use crate::hub::worktree::WorktreeCheckpoint;
 use crate::rex_client::{
     FlatBlock, ProcessInfo, ProgramStatusRecord, ResumeRecord, RexClient, TerminalProcess,
     parse_file_url_or_path,
 };
 use anyhow::Result;
+use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -165,6 +167,114 @@ pub struct GitMetadata {
     pub worktree_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageBucket {
+    NeedsYou,
+    Working,
+    Done,
+    #[default]
+    Idle,
+}
+
+impl TriageBucket {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TriageBucket::NeedsYou => "needs_you",
+            TriageBucket::Working => "working",
+            TriageBucket::Done => "done",
+            TriageBucket::Idle => "idle",
+        }
+    }
+
+    pub fn priority_rank(&self) -> u8 {
+        match self {
+            TriageBucket::NeedsYou => 3,
+            TriageBucket::Working => 2,
+            TriageBucket::Done => 1,
+            TriageBucket::Idle => 0,
+        }
+    }
+}
+
+impl std::fmt::Display for TriageBucket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TriageCounts {
+    pub needs_you: usize,
+    pub working: usize,
+    pub done: usize,
+    pub idle: usize,
+}
+
+impl TriageCounts {
+    pub fn from_conversations(convs: &[ConversationSummary]) -> Self {
+        let mut c = Self::default();
+        for item in convs {
+            match item.triage {
+                TriageBucket::NeedsYou => c.needs_you += 1,
+                TriageBucket::Working => c.working += 1,
+                TriageBucket::Done => c.done += 1,
+                TriageBucket::Idle => c.idle += 1,
+            }
+        }
+        c
+    }
+}
+
+/// Orca-style 4-bucket triage classification (`NeedsYou` > `Working` > `Done` > `Idle`).
+pub fn classify_triage(conv: &ConversationSummary) -> TriageBucket {
+    if matches!(
+        conv.state,
+        ConversationState::AwaitingApproval | ConversationState::Error
+    ) || conv.open_gates_count > 0
+    {
+        return TriageBucket::NeedsYou;
+    }
+
+    if conv.state == ConversationState::Working {
+        return TriageBucket::Working;
+    }
+
+    if !conv.engine.is_ai_agent() {
+        return TriageBucket::Idle;
+    }
+
+    if conv.has_new_intervention || conv.unread_mail_count > 0 {
+        return TriageBucket::Done;
+    }
+
+    if let Some(ref cp) = conv.checkpoint
+        && matches!(cp.card_status.as_str(), "in-review" | "completed")
+    {
+        return TriageBucket::Done;
+    }
+
+    if conv.state == ConversationState::Idle {
+        let recent_threshold = Utc::now() - Duration::minutes(30);
+        let is_recent = conv
+            .last_activity_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc) >= recent_threshold)
+            .unwrap_or(false);
+        let osc_done = conv
+            .osc_status
+            .as_ref()
+            .map(|o| matches!(o.state.trim().to_ascii_lowercase().as_str(), "done" | "completed"))
+            .unwrap_or(false);
+        if is_recent || (osc_done && conv.last_activity_at.is_none()) {
+            return TriageBucket::Done;
+        }
+    }
+
+    TriageBucket::Idle
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
     pub session_id: String,
@@ -180,6 +290,8 @@ pub struct ConversationSummary {
     pub engine: Engine,
     pub state: ConversationState,
     pub state_reason: String,
+    #[serde(default)]
+    pub triage: TriageBucket,
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_pids: Vec<u32>,
@@ -195,6 +307,20 @@ pub struct ConversationSummary {
     pub last_assistant_summary: Option<String>,
     pub last_activity_at: Option<String>,
     pub screen_tail_hint: Option<String>,
+    #[serde(default)]
+    pub checkpoint: Option<WorktreeCheckpoint>,
+    #[serde(default)]
+    pub active_task_id: Option<String>,
+    #[serde(default)]
+    pub active_task_title: Option<String>,
+    #[serde(default)]
+    pub task_note: Option<String>,
+    #[serde(default)]
+    pub open_gates_count: usize,
+    #[serde(default)]
+    pub unread_mail_count: usize,
+    #[serde(default)]
+    pub has_new_intervention: bool,
 }
 
 fn approval_regex() -> &'static Regex {
@@ -839,7 +965,7 @@ pub(crate) fn discover_blocks(
 
         let last_activity_at = osc.as_ref().and_then(|o| o.updated_at.clone());
 
-        out.push(ConversationSummary {
+        let mut item = ConversationSummary {
             session_id: flat.session_id,
             session_label: flat.session_label,
             window_id: flat.window_id,
@@ -853,6 +979,7 @@ pub(crate) fn discover_blocks(
             engine,
             state,
             state_reason,
+            triage: TriageBucket::Idle,
             pid,
             candidate_pids,
             process_name,
@@ -867,7 +994,16 @@ pub(crate) fn discover_blocks(
             last_assistant_summary: None,
             last_activity_at,
             screen_tail_hint,
-        });
+            checkpoint: None,
+            active_task_id: None,
+            active_task_title: None,
+            task_note: None,
+            open_gates_count: 0,
+            unread_mail_count: 0,
+            has_new_intervention: false,
+        };
+        item.triage = classify_triage(&item);
+        out.push(item);
     }
 
     Ok(out)

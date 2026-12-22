@@ -2,6 +2,7 @@ pub mod embed;
 pub mod ipc;
 pub mod kitty;
 pub mod render;
+pub mod tui_diff;
 pub mod tui_hub;
 pub mod tui_md;
 pub mod watcher;
@@ -10,7 +11,8 @@ pub mod window;
 pub use embed::run_embed_mermaid;
 pub use ipc::{PreviewOpenOptions, PreviewRequest, PreviewResult, open_request};
 pub use render::{assets_health, render_request_standalone_html, render_standalone_html};
-pub use tui_hub::run_embed_hub;
+pub use tui_diff::run_embed_diff;
+pub use tui_hub::{run_embed_hub, run_embed_hub_with_view};
 pub use tui_md::run_embed_markdown;
 pub use window::run_preview_window;
 
@@ -133,6 +135,47 @@ pub fn open_hub_dashboard_with_opts(
 ) -> Result<PreviewResult> {
     open_request(
         PreviewRequest::HubDashboard {
+            pin: opts.pin.unwrap_or(cfg.preview.always_on_top),
+            mode: opts.mode,
+            session_id: opts.session_id,
+            block_id: opts.block_id,
+        },
+        cfg,
+    )
+}
+
+/// Open AI Diff review & line annotation view for a Git repository/worktree.
+pub fn open_diff_review(
+    path: &Path,
+    base_ref: Option<&str>,
+    target_agent: Option<&str>,
+    cfg: &Config,
+) -> Result<PreviewResult> {
+    open_diff_review_with_opts(path, base_ref, target_agent, PreviewOpenOptions::default(), cfg)
+}
+
+/// Open AI Diff review with explicit preview mode and Rex anchor context.
+pub fn open_diff_review_with_opts(
+    path: &Path,
+    base_ref: Option<&str>,
+    target_agent: Option<&str>,
+    opts: PreviewOpenOptions,
+    cfg: &Config,
+) -> Result<PreviewResult> {
+    let abs = resolve_abs_path(path);
+    let title = opts.title.or_else(|| {
+        let name = abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Diff");
+        Some(format!("Diff · {name}"))
+    });
+    open_request(
+        PreviewRequest::DiffReview {
+            path: abs,
+            base_ref: base_ref.map(ToOwned::to_owned),
+            target_agent: target_agent.map(ToOwned::to_owned),
+            title,
             pin: opts.pin.unwrap_or(cfg.preview.always_on_top),
             mode: opts.mode,
             session_id: opts.session_id,

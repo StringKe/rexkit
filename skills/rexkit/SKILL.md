@@ -1,60 +1,54 @@
 ---
 name: rexkit
-description: 使用 rexkit 统一打开终端路径、在 Rex 窗格内嵌或独立窗口预览 Markdown/Mermaid/看板，以及跨引擎（Claude Code / Antigravity / Codex）发现、巡视、派活和编排 Rex 对话。
+description: 使用 rexkit 统一打开终端路径、在 Rex 窗格内嵌或独立窗口预览 Markdown/Mermaid/看板/Diff 批注，以及使用 Orca 级跨引擎编排（Run/Task DAG/Worker/Mailbox/Gate/Worktree/Checkpoint/历史检索）管理 Rex 对话。
 ---
 
 # rexkit
 
-`rexkit` 是遵循 Rex 标准 `init.lua` 接入方式的伴侣工具，提供 CLI、MCP Server、按需启停的 macOS `Cmd+Click` 辅助进程、Rex 窗格内嵌与独立窗口双模预览，以及跨引擎对话总控（Hub）。
+`rexkit` 是遵循 Rex 标准 `init.lua` 接入方式的伴侣工具，整合了智能路径打开、自动保活的 `Cmd+Click` 伴侣、Rex 窗格内嵌与独立窗口双模预览（Markdown / Mermaid / 四态分诊看板 / AI Diff 行级批注）以及 Orca 级跨引擎多 Agent 编排系统（Hub）。
 
-## 常用能力
+## 核心能力速览
 
-### 1. 智能打开路径
+### 1. 智能路径打开与双模预览
 
-支持绝对路径、`~/`、`./`、`../`、裸相对路径、`file://`、`git diff` `a/` `b/` 前缀，以及 `:line:col`、`(line,col)`、`#L10-L20`、`#anchor` 等后缀。目录默认用 Finder 打开，Markdown 默认在当前 Rex 窗格右侧分屏内嵌打开，代码文件默认定位到 Cursor 行列号。
+- 路径打开：`rexkit open <target> [--cwd <dir>] [--alt] [--dry-run] [--json]`（目录进 Finder，可执行二进制 `open -R` 定位，Markdown 默认右侧分屏内嵌预览）
+- 扫描当前终端屏幕路径：`rexkit scan [--json]`
+- Markdown / Mermaid 预览：`rexkit view md <file|--stdin> [--mode split|float|window]`、`rexkit view mermaid [file|--from-screen] [--mode split|float|window]`
+- 实时四态分诊看板：`rexkit hub dashboard [--mode split|float|window]`（按 `需我处理 -> 运行中 -> 已完成 -> 空闲(默认折叠)` 分组，支持 `i` 折叠空闲、`h` 历史检索、`d` 审阅 Diff、`w` 弹出 `WKWebView`）
 
-- CLI：`rexkit open <target> [--cwd <dir>] [--session <id>] [--block <id>] [--alt] [--dry-run] [--json]`
-- 扫描当前终端屏幕所有路径：`rexkit scan [--session <id>] [--block <id>] [--json]`
-- MCP：`open_path`
+### 2. Orca 级跨引擎编排（Run / Task DAG / Worker / Mailbox / Ask & Gate）
 
-### 2. Rex 内嵌与独立窗口预览（Markdown / Mermaid / 看板）
-
-默认采用 Rex 右侧分屏内嵌模式（`split`），同时支持窗内浮层（`float`）与独立原生 `WKWebView` 多 Tab 窗口（`window`）。不在 Rex 终端内运行时自动回退到 `window` 模式。
-
-- 预览 Markdown：`rexkit view md <file|--stdin> [--mode split|float|window] [--title <t>] [--anchor <a>] [--pin] [--no-watch]`
-- 预览 Mermaid：`rexkit view mermaid [file|--stdin|--from-screen] [--mode split|float|window] [--title <t>] [--pin]`
-- 打开 Hub 态势看板：`rexkit hub dashboard [--mode split|float|window] [--session <id>] [--block <id>]`
-- 内嵌视图快捷键：`q` / `Esc` 退出并关闭分屏，`w` 一键弹出独立 `WKWebView` 窗口；Markdown 支持 `j`/`k`/滚轮、`t` 切换目录、`m` 渲染内嵌 Mermaid、`e` 打开编辑器；Mermaid 支持 `s` 切换源码；看板支持 `j`/`k` 选择、`Enter` 聚焦对话、`r` 刷新。
-- MCP：`preview_markdown`、`preview_mermaid`、`hub_dashboard`（均支持 `mode`、`session`、`block` 参数）
-
-### 3. 跨引擎对话总控（Hub）
-
-自动发现 Rex 上所有 Session / Window / Block，识别 `claude`、`agy`、`codex`、`opencode`、`shell` 引擎，融合 OSC 7501 状态、Git 状态和三引擎结构化会话日志。
-
-| 场景 | CLI | MCP 工具 |
+| 能力 | CLI | MCP 工具 |
 | --- | --- | --- |
-| 查看全局活跃对话 | `rexkit hub ls --json` | `hub_list` |
-| 按需深看单个对话 | `rexkit hub inspect <target> --depth summary\|recent_turns\|errors\|raw_screen --json` | `hub_inspect` |
-| 一键巡视异常、空闲与用户插话 | `rexkit hub patrol --json` | `hub_patrol` |
-| 按游标拉取全引擎用户插话 | `rexkit hub interventions --consumer <name> --advance --json` | `hub_user_interventions` |
-| 原子发消息（含确认框保护） | `rexkit hub tell <target> "<msg>" --json` | `hub_send` |
-| 标准化派活（支持任务文件与 swarm） | `rexkit hub dispatch <target> --task-file <path> [--swarm] --json` | `hub_dispatch` |
-| 启动、重启、关闭对话 | `rexkit hub spawn\|restart\|close ...` | `hub_spawn` / `hub_restart` / `hub_close` |
-| 多对话分组、拆分与排序 | `rexkit hub group\|ungroup\|regroup\|sort ...` | `hub_group` / `hub_ungroup` / `hub_sort_tabs` |
-| 等待状态变化或聚焦标签 | `rexkit hub wait ...` / `rexkit hub focus <target>` | `hub_wait_events` / `hub_focus` |
-| 打开实时对话态势看板 | `rexkit hub dashboard [--mode split\|float\|window]` | `hub_dashboard` |
+| 创建/列表/查看 Run | `rexkit hub run create\|ls\|show` | `hub_run_create` / `hub_run_list` / `hub_run_show` |
+| 创建/列表/更新 Task（支持 `--depends-on` DAG） | `rexkit hub task create\|ls\|update` | `hub_task_create` / `hub_task_list` / `hub_task_update` |
+| 启动/完成/查看/读输出/释放归档/重试/停止 Worker | `rexkit hub worker start\|done\|show\|read\|release\|retry\|stop` | `hub_worker_start` / `hub_worker_done` / `hub_worker_show` / `hub_worker_read` / `hub_worker_release` / `hub_worker_retry` / `hub_worker_stop` |
+| 结构化邮箱（支持 `@all`/`@idle`/`@claude`/`@codex`/`@agy`/`@worktree:<p>`/`run:<id>`/`dispatch:<id>`） | `rexkit hub mail send\|check [--peek\|--all\|--wait]` | `hub_mail_send` / `hub_mail_check` |
+| 阻塞提问与显式决策门（首次决议锁定防冲突） | `rexkit hub ask`、`rexkit hub gate create\|resolve\|ls` | `hub_ask` / `hub_gate_create` / `hub_gate_resolve` / `hub_gate_list` |
 
-## 总控标准巡视与派活流程
+### 3. Worktree 隔离、Checkpoints、全历史检索与 AI Diff 批注
 
-1. 先执行 `hub_patrol` 获取报错、等待确认、空闲待派和跨引擎用户新插话。
-2. 对状态异常或需要确认细节的对话，调用 `hub_inspect`（先 `summary`，需要时再查 `recent_turns` 或 `errors`）。
-3. 发消息前遵守确认框保护：目标处于 `awaiting_approval` 时，默认不强发，避免误触发交互选项。
-4. 派发任务优先用 `hub_dispatch`，自动约定 `.reply.md` 并附带统一的 `rexkit hub tell` / `hub_send` 回报指令。
-5. 等待子对话完成时使用 `hub_wait_events`，避免死循环轮询。
+| 能力 | CLI | MCP 工具 |
+| --- | --- | --- |
+| Worktree 管理（支持 `.worktreeinclude` 与共享目录） | `rexkit hub wt create\|ls\|clean` | `hub_wt_create` / `hub_wt_list` / `hub_wt_clean` |
+| 主动进度检查点（todo/in-progress/in-review/completed） | `rexkit hub checkpoint [--comment ...] [--status ...]` | `hub_checkpoint_set` / `hub_checkpoint_get` |
+| 全引擎历史会话 FTS5 检索与一键 Resume | `rexkit hub search [query]`、`rexkit hub resume <session_id>` | `hub_history_search` / `hub_history_resume` |
+| AI Diff 审阅与行级批注批量回传 | `rexkit hub diff [target] [--base ref]`、`rexkit hub diff-note add\|resolve\|clear\|send` | `hub_diff_collect` / `hub_diff_review` / `hub_diff_annotate_add` / `hub_diff_annotate_resolve` / `hub_diff_annotate_clear` / `hub_diff_send_batch` |
+
+### 4. 基础巡视、投递与标签排版
+
+- `hub_list`、`hub_inspect`、`hub_patrol`、`hub_user_interventions`、`hub_send`、`hub_dispatch`、`hub_spawn`、`hub_restart`、`hub_close`、`hub_group`、`hub_ungroup`、`hub_sort_tabs`、`hub_wait_events`、`hub_focus`、`hub_dashboard`
+
+## 总控标准编排流程
+
+1. 创建命名空间：`hub_run_create`；拆分带依赖的任务图：`hub_task_create`（传入 `depends_on`）。
+2. 为 `ready` 任务派发隔离 Worker：`hub_worker_start`（`worktree_mode: "new"` 自动建 worktree 并注入标准回报 Preamble）。
+3. 消费进度与阻塞：`hub_mail_check`（FIFO 消费）+ `hub_gate_list` + `hub_patrol`；遇到阻塞提问时调用 `hub_gate_resolve` 解锁下游任务。
+4. Worker 完成后必须携带 `task_id` 与 `dispatch_id` 调 `hub_worker_done`（防旧重试错结新任务）；确认结果后调 `hub_worker_release` 归档输出并释放窗格，后续随时可 `hub_worker_read` 查阅。
+5. 审阅改动用 `hub_diff_review` 留行级批注，再 `hub_diff_send_batch` 一次性打包回传给目标 Agent 修订。
 
 ## 标准接入与自检
 
-- 预览安装计划（不修改系统）：`rexkit install`
-- 执行标准 4 步接入（软链 `~/.local/bin/rexkit`、安装 `~/.config/rex/rexkit/init.lua` 并 `rex config reload` 自动保活 `companion`、注册 Magpie MCP、安装 Skill，不装任何 LaunchAgent）：`rexkit install --apply`
-- 管理物理 `Cmd+Click` 伴侣：`rexkit companion --status|--ensure|--toggle|--stop`，或在 Rex 命令面板运行 `RexKit: Toggle Cmd+Click Helper`
+- 预览安装计划：`rexkit install`
+- 执行标准 4 步接入（软链 `~/.local/bin/rexkit`、安装 `~/.config/rex/rexkit/init.lua` + `rex config reload` 自动保活 `companion`、注册本地 Magpie MCP、安装 Skill，不装任何 LaunchAgent）：`rexkit install --apply`
 - 环境自检：`rexkit doctor --json`

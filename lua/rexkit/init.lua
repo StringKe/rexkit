@@ -1,5 +1,5 @@
 -- rexkit: Standard Rex init.lua plugin integration.
--- Uses only Rex native APIs (`rex.exec`, `rex.exec.start`, `rex.action`, `rex.bind`, `rex.ui.pick`, `rex.json`, `rex.log`).
+-- Uses only Rex native APIs (`rex.exec`, `rex.exec.start`, `rex.action`, `rex.bind`, `rex.ui.pick`, `rex.ui.input`, `rex.json`, `rex.log`).
 -- Usage in ~/.config/rex/init.lua:
 --   require("rexkit").setup({
 --     preview = { mode = "split" },
@@ -10,6 +10,8 @@
 --       mermaid_preview = "shift+cmd+m",
 --       hub_picker = "shift+cmd+k",
 --       hub_dashboard = "alt+shift+cmd+k",
+--       history_search = "shift+cmd+h",
+--       diff_review = "shift+cmd+d",
 --     },
 --   })
 
@@ -20,6 +22,15 @@ local DEFAULT_KEYS = {
   mermaid_preview = "shift+cmd+m",
   hub_picker = "shift+cmd+k",
   hub_dashboard = "alt+shift+cmd+k",
+  history_search = "shift+cmd+h",
+  diff_review = "shift+cmd+d",
+}
+
+local TRIAGE_LABELS = {
+  needs_you = "需我处理",
+  working = "运行中",
+  done = "已完成",
+  idle = "空闲",
 }
 
 local function resolve_bin(opts)
@@ -290,10 +301,15 @@ local function hub_picker(bin, opts, _ctx)
     local id = tostring(i)
     local label = c.label or c.window_label or c.block_label or c.block_id or "unknown"
     local engine = c.engine or "shell"
-    local state = c.state or "idle"
+    local triage = TRIAGE_LABELS[c.triage] or c.state or "idle"
     local detail = c.cwd or ""
     if c.git_branch and c.git_branch ~= "" then
-      detail = c.git_branch .. "  " .. detail
+      detail = "(" .. c.git_branch .. ") " .. detail
+    end
+    if type(c.checkpoint) == "table" and c.checkpoint.comment and c.checkpoint.comment ~= "" then
+      detail = c.checkpoint.comment .. " · " .. detail
+    elseif c.task_note and c.task_note ~= "" then
+      detail = c.task_note .. " · " .. detail
     end
     by_id[id] = {
       target = c.block_id or label,
@@ -302,7 +318,7 @@ local function hub_picker(bin, opts, _ctx)
     table.insert(choices, {
       id = id,
       title = label,
-      subtitle = string.format("%s · %s", engine, state),
+      subtitle = string.format("%s · %s", triage, engine),
       detail = detail,
     })
   end
@@ -310,7 +326,7 @@ local function hub_picker(bin, opts, _ctx)
   if type(rex) == "table" and type(rex.ui) == "table" and type(rex.ui.pick) == "function" then
     local selected = rex.ui.pick({
       title = "RexKit Hub: 切换对话",
-      placeholder = "按名称、引擎或状态搜索对话...",
+      placeholder = "按名称、引擎、分支或状态搜索...",
       items = choices,
     })
     local id = picked_id(selected)
@@ -332,6 +348,92 @@ local function hub_dashboard(bin, opts, ctx)
   for _, a in ipairs(preview_mode_args(opts)) do
     table.insert(args, a)
   end
+  for _, a in ipairs(scope) do
+    table.insert(args, a)
+  end
+  exec_detached(bin, args, opts)
+end
+
+local function history_search(bin, opts, ctx)
+  local query = ""
+  if type(rex) == "table" and type(rex.ui) == "table" and type(rex.ui.input) == "function" then
+    local res = rex.ui.input({
+      title = "RexKit Hub: 搜索历史对话",
+      placeholder = "输入全文检索关键词（留空浏览最近会话）...",
+    })
+    if res == nil then
+      return
+    end
+    if type(res) == "table" then
+      query = tostring(res.value or "")
+    else
+      query = tostring(res)
+    end
+  end
+
+  local search_args = { "hub", "search" }
+  if query ~= "" then
+    table.insert(search_args, query)
+  end
+  table.insert(search_args, "--limit")
+  table.insert(search_args, "30")
+  table.insert(search_args, "--json")
+
+  local raw = exec_capture(bin, search_args, opts)
+  local resp = decode_json(raw)
+  local results = type(resp) == "table" and resp.results or nil
+  if type(results) ~= "table" or #results == 0 then
+    log_msg("rexkit: 未找到匹配的历史会话")
+    return
+  end
+
+  local choices = {}
+  local by_id = {}
+  for i, item in ipairs(results) do
+    local id = tostring(i)
+    local prompt = (item.first_prompt and item.first_prompt ~= "") and item.first_prompt or item.session_id
+    prompt = tostring(prompt):gsub("[\r\n]+", " ")
+    if #prompt > 80 then
+      prompt = prompt:sub(1, 80) .. "..."
+    end
+    local subtitle = string.format("%s · %s", item.engine or "agent", item.updated_at or "")
+    local detail = item.cwd or ""
+    if item.branch and item.branch ~= "" then
+      detail = "(" .. item.branch .. ") " .. detail
+    end
+    by_id[id] = item.session_id
+    table.insert(choices, {
+      id = id,
+      title = prompt,
+      subtitle = subtitle,
+      detail = detail,
+    })
+  end
+
+  if type(rex) == "table" and type(rex.ui) == "table" and type(rex.ui.pick) == "function" then
+    local selected = rex.ui.pick({
+      title = "RexKit Hub: 选择历史会话一键恢复",
+      placeholder = "回车将在 Rex 中按原目录恢复该会话...",
+      items = choices,
+    })
+    local id = picked_id(selected)
+    local sid = id and by_id[id]
+    if sid and sid ~= "" then
+      local resume_args = { "hub", "resume", sid }
+      local session_id = (type(ctx) == "table" and (ctx.session_id or (ctx.session and ctx.session.id)))
+        or os.getenv("REX_SESSION")
+      if session_id and session_id ~= "" then
+        table.insert(resume_args, "--session")
+        table.insert(resume_args, tostring(session_id))
+      end
+      exec_detached(bin, resume_args, opts)
+    end
+  end
+end
+
+local function diff_review(bin, opts, ctx)
+  local scope = scope_args_list(ctx)
+  local args = { "hub", "diff" }
   for _, a in ipairs(scope) do
     table.insert(args, a)
   end
@@ -401,6 +503,20 @@ function M.setup(opts)
       end,
     })
     rex.action({
+      name = "rexkit_history_search",
+      title = "RexKit Hub: 搜索并恢复历史对话",
+      run = function(ctx)
+        history_search(bin, opts, ctx)
+      end,
+    })
+    rex.action({
+      name = "rexkit_diff_review",
+      title = "RexKit Hub: 审阅当前目录 Diff 并批注",
+      run = function(ctx)
+        diff_review(bin, opts, ctx)
+      end,
+    })
+    rex.action({
       name = "rexkit_companion_toggle",
       title = "RexKit: Toggle Cmd+Click Helper",
       run = function(_ctx)
@@ -421,6 +537,12 @@ function M.setup(opts)
     end
     if keys.hub_dashboard and keys.hub_dashboard ~= "" then
       rex.bind(keys.hub_dashboard, "rexkit_hub_dashboard")
+    end
+    if keys.history_search and keys.history_search ~= "" then
+      rex.bind(keys.history_search, "rexkit_history_search")
+    end
+    if keys.diff_review and keys.diff_review ~= "" then
+      rex.bind(keys.diff_review, "rexkit_diff_review")
     end
   end
 

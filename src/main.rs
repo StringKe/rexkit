@@ -1,15 +1,19 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::path::PathBuf;
 
 use rexkit::config::{Config, PreviewMode};
 use rexkit::hub::{
-    CloseRequest, DispatchRequest, FocusRequest, GroupRequest, HubService, InspectDepth,
-    InspectRequest, InterventionsRequest, ListFilter, PatrolRequest, RegroupRequest,
-    RestartRequest, SendRequest, SortTabsRequest, SpawnRequest, UngroupRequest, WaitEventsRequest,
+    AskRequest, CheckpointSetRequest, CloseRequest, DiffAnnotateAddRequest, DiffSendBatchRequest,
+    DispatchRequest, FocusRequest, GateCreateRequest, GateResolveRequest, GroupRequest,
+    HistoryResumeRequest, HistorySearchRequest, HubService, InspectDepth, InspectRequest,
+    InterventionsRequest, ListFilter, MailCheckRequest, MailSendRequest, PatrolRequest,
+    RegroupRequest, RestartRequest, RunCreateRequest, SendRequest, SortTabsRequest, SpawnRequest,
+    TaskCreateRequest, TaskUpdateRequest, UngroupRequest, WaitEventsRequest, WorkerDoneRequest,
+    WorkerStartRequest, WorktreeCleanRequest, WorktreeCreateRequest,
 };
 use rexkit::install::{InstallOptions, UninstallOptions};
 use rexkit::opener::{HitTarget, ResolveContext};
@@ -20,7 +24,7 @@ use rexkit::rex_client::RexClient;
 #[command(
     name = "rexkit",
     version,
-    about = "Rex 终端伴侣：智能路径打开、原生 Markdown/Mermaid 预览与跨引擎对话总控"
+    about = "Rex 终端伴侣：智能路径打开、双模 Markdown/Mermaid/Diff 预览与 Orca 级跨引擎对话编排"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -56,7 +60,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 原生窗口预览 Markdown 或 Mermaid 图表
+    /// 预览 Markdown 或 Mermaid 图表（默认 Rex 右侧分屏内嵌，支持 split|float|window）
     View {
         #[command(subcommand)]
         kind: ViewCommands,
@@ -87,7 +91,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 跨引擎 AI 对话发现、巡视、派活与排版编排
+    /// Orca 级跨引擎 AI 对话编排、Worktree、历史搜索、Diff 批注与看板
     Hub {
         #[command(subcommand)]
         action: HubCommands,
@@ -109,7 +113,7 @@ enum Commands {
         /// 可选：生成 ~/.config/rexkit/config.toml（默认推荐直接在 ~/.config/rex/init.lua 传参）
         #[arg(long)]
         config: bool,
-        /// 可选：生成 dev.rexkit.companion.plist（默认关闭，推荐用 Rex 命令面板启停）
+        /// 可选：生成 dev.rexkit.companion.plist（默认关闭，推荐用 Rex init.lua 自动保活）
         #[arg(long)]
         launch_agent: bool,
         /// 可选：配合 --launch-agent 立即加载 LaunchAgent
@@ -118,7 +122,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 卸载本地安装的链接、Lua 钩子与 LaunchAgent
+    /// 卸载本地安装的链接、Lua 钩子与技能文件
     Uninstall {
         #[arg(long)]
         apply: bool,
@@ -175,10 +179,23 @@ enum EmbedViewCommands {
         #[arg(long)]
         cleanup: bool,
     },
-    /// 在 Rex 窗格内嵌运行 Hub 实时态势看板 TUI
+    /// 在 Rex 窗格内嵌运行 Hub 四态分诊看板 / 历史检索 TUI
     Hub {
         #[arg(long, short = 's')]
         session: Option<String>,
+        /// 直接切入全引擎历史 FTS5 搜索与恢复视图
+        #[arg(long)]
+        history: bool,
+    },
+    /// 在 Rex 窗格内嵌运行彩色 Diff 查看器
+    Diff {
+        path: PathBuf,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, alias = "target-agent")]
+        target: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
     },
 }
 
@@ -256,8 +273,420 @@ impl From<CliInspectDepth> for InspectDepth {
 }
 
 #[derive(Debug, Subcommand)]
+enum RunCommands {
+    /// 创建编排 Run 命名空间
+    Create {
+        #[arg(long)]
+        objective: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出全部编排 Run
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看指定 Run 详情（含 Tasks / Dispatches / Open Gates）
+    Show {
+        run_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskCommands {
+    /// 创建任务（支持 --depends-on 声明 DAG 依赖）
+    Create {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        spec: String,
+        #[arg(long, value_delimiter = ',')]
+        depends_on: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出任务
+    Ls {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 更新任务注记、状态或产出
+    Update {
+        task_id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        result: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkerCommands {
+    /// 为指定 Task 启动隔离 Worker（自动注入标准 Preamble）
+    Start {
+        #[arg(long)]
+        task: String,
+        #[arg(long, default_value = "claude")]
+        agent: String,
+        /// Worktree 模式：new | current | <path>
+        #[arg(long)]
+        worktree: Option<String>,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        branch_from: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 权威回报任务完成（严格校验 dispatch_id 并自动解锁下游 DAG 任务）
+    Done {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        dispatch: String,
+        #[arg(long, default_value = "succeeded")]
+        outcome: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long, value_delimiter = ',')]
+        files: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看指定 Dispatch 详情
+    Show {
+        dispatch_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 读取 Worker 输出（活跃读实时屏，释放后读 SQLite 归档）
+    Read {
+        dispatch_id: String,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 归档输出到 SQLite 并关闭 Rex 窗格释放资源
+    Release {
+        dispatch_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 重试指定 Dispatch
+    Retry {
+        dispatch_id: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 停止运行中的 Worker
+    Stop {
+        dispatch_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MailCommands {
+    /// 发送结构化持久化邮件（支持 @all/@idle/@claude/@codex/@agy/@worktree:<p>/run:<id>/dispatch:<id>/block:<id>）
+    Send {
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value = "")]
+        subject: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long = "type")]
+        msg_type: Option<String>,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        dispatch: Option<String>,
+        #[arg(long)]
+        wake: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// FIFO 拉取邮件（默认标记已读，支持 --peek/--all/--wait）
+    Check {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        peek: bool,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GateCommands {
+    /// 创建显式决策门（阻塞指定任务）
+    Create {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        dispatch: Option<String>,
+        #[arg(long)]
+        question: String,
+        #[arg(long, value_delimiter = ',')]
+        options: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 决议并放行决策门（首次决议锁定，冲突返回 conflict）
+    Resolve {
+        gate_id: String,
+        #[arg(long)]
+        resolution: String,
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出决策门
+    Ls {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WtCommands {
+    /// 创建隔离 Git Worktree（支持 .worktreeinclude 与共享目录链接）
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        spawn: bool,
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 列出仓库 Worktree、脏文件数、活跃窗格与 Checkpoint
+    Ls {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 清理指定 Worktree
+    Clean {
+        path: PathBuf,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        delete_branch: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DiffNoteCommands {
+    /// 添加单行或范围 Diff 行级批注
+    Add {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        start: usize,
+        #[arg(long)]
+        end: Option<usize>,
+        #[arg(long)]
+        comment: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 标记批注已解决或重新打开
+    Resolve {
+        id: i64,
+        #[arg(long)]
+        reopen: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 清空仓库批注
+    Clear {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        resolved_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 打包全部未解决批注一次性发送给目标 Agent
+    Send {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        target: String,
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        #[arg(long)]
+        resolve_after_send: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum HubCommands {
-    /// 列出全部活跃对话状态表
+    /// 编排 Run 管理（create | ls | show）
+    Run {
+        #[command(subcommand)]
+        cmd: RunCommands,
+    },
+    /// 编排 Task DAG 管理（create | ls | update）
+    Task {
+        #[command(subcommand)]
+        cmd: TaskCommands,
+    },
+    /// 编排 Worker 生命周期与归档（start | done | show | read | release | retry | stop）
+    Worker {
+        #[command(subcommand)]
+        cmd: WorkerCommands,
+    },
+    /// 结构化持久化邮箱（send | check）
+    Mail {
+        #[command(subcommand)]
+        cmd: MailCommands,
+    },
+    /// Worker 发起阻塞提问（自动建 Gate，支持 --wait）
+    Ask {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        dispatch: Option<String>,
+        #[arg(long)]
+        question: String,
+        #[arg(long, value_delimiter = ',')]
+        options: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 显式决策门（create | resolve | ls）
+    Gate {
+        #[command(subcommand)]
+        cmd: GateCommands,
+    },
+    /// Git Worktree 隔离管理（create | ls | clean）
+    Wt {
+        #[command(subcommand)]
+        cmd: WtCommands,
+    },
+    /// 读取或设置当前 Worktree 的结构化 Checkpoint
+    Checkpoint {
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        comment: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 全引擎历史会话 SQLite FTS5 全文检索
+    Search {
+        query: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        no_refresh: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 在 Rex 中按原目录一键恢复任意历史对话
+    Resume {
+        session_id: String,
+        #[arg(long)]
+        in_split: bool,
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 打开 AI Diff 审阅视图或输出结构化 Diff JSON
+    Diff {
+        target: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, value_enum)]
+        mode: Option<CliPreviewMode>,
+        #[arg(long)]
+        target_agent: Option<String>,
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        #[arg(long, short = 'b')]
+        block: Option<String>,
+        #[arg(long)]
+        pin: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 管理与批量发送 AI Diff 行级批注（add | resolve | clear | send）
+    #[command(name = "diff-note")]
+    DiffNote {
+        #[command(subcommand)]
+        cmd: DiffNoteCommands,
+    },
+    /// 列出全部活跃对话状态表（含四态分诊与检查点）
     Ls {
         #[arg(long, short = 's')]
         session: Option<String>,
@@ -448,7 +877,7 @@ enum HubCommands {
         #[arg(long)]
         json: bool,
     },
-    /// 打开实时对话态势看板（默认 Rex 内嵌分屏，支持 --mode split|float|window）
+    /// 打开实时四态分诊对话态势看板（默认 Rex 内嵌分屏，支持 --mode split|float|window）
     Dashboard {
         #[arg(long, value_enum)]
         mode: Option<CliPreviewMode>,
@@ -461,7 +890,7 @@ enum HubCommands {
         #[arg(long)]
         json: bool,
     },
-    /// 运行 Hub 后台事件同步守护进程
+    /// 显式运行 Hub 事件同步守护进程
     Daemon {
         #[arg(long)]
         interval: Option<u64>,
@@ -516,6 +945,38 @@ fn build_resolve_context(
         return ResolveContext::from(ctx);
     }
     ResolveContext::from_cwd(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn resolve_diff_target_path(
+    target: Option<&str>,
+    session: Option<&str>,
+    block: Option<&str>,
+) -> PathBuf {
+    if let Some(t) = target {
+        let p = PathBuf::from(t);
+        if p.exists() {
+            return std::fs::canonicalize(&p).unwrap_or(p);
+        }
+    }
+    let rex = RexClient::new();
+    if let Ok((sid, bid)) = resolve_session_and_block(&rex, session, block)
+        && let Ok(ctx) = rex.resolve_block_context(&sid, &bid)
+        && let Some(cwd) = ctx.git_root.or(ctx.primary_cwd)
+    {
+        return cwd;
+    }
+    if let Ok(blocks) = rex.list_all_blocks() {
+        if let Some(b) = blocks
+            .iter()
+            .find(|b| b.is_active_window && b.is_focused)
+            .or_else(|| blocks.iter().find(|b| b.is_active_window))
+            && let Ok(ctx) = rex.resolve_block_context(&b.session_id, &b.block_id)
+            && let Some(cwd) = ctx.git_root.or(ctx.primary_cwd)
+        {
+            return cwd;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn read_all_stdin() -> Result<String> {
@@ -688,7 +1149,10 @@ fn main() -> Result<()> {
                 if as_json {
                     print_json(&res)?;
                 } else {
-                    println!("opened markdown preview (tab={}, mode={})", res.tab_id, res.mode);
+                    println!(
+                        "opened markdown preview (tab={}, mode={})",
+                        res.tab_id, res.mode
+                    );
                 }
             }
             ViewCommands::Mermaid {
@@ -740,7 +1204,10 @@ fn main() -> Result<()> {
                     if as_json {
                         print_json(&res)?;
                     } else {
-                        println!("opened mermaid preview (tab={}, mode={})", res.tab_id, res.mode);
+                        println!(
+                            "opened mermaid preview (tab={}, mode={})",
+                            res.tab_id, res.mode
+                        );
                     }
                 } else {
                     let code = if stdin || file.is_none() {
@@ -764,7 +1231,10 @@ fn main() -> Result<()> {
                     if as_json {
                         print_json(&res)?;
                     } else {
-                        println!("opened mermaid preview (tab={}, mode={})", res.tab_id, res.mode);
+                        println!(
+                            "opened mermaid preview (tab={}, mode={})",
+                            res.tab_id, res.mode
+                        );
                     }
                 }
             }
@@ -790,8 +1260,16 @@ fn main() -> Result<()> {
             } => {
                 rexkit::preview::run_embed_mermaid(file, title, cleanup, cfg)?;
             }
-            EmbedViewCommands::Hub { session } => {
-                rexkit::preview::run_embed_hub(session, cfg)?;
+            EmbedViewCommands::Hub { session, history } => {
+                rexkit::preview::run_embed_hub_with_view(session, history, cfg)?;
+            }
+            EmbedViewCommands::Diff {
+                path,
+                base,
+                target,
+                title,
+            } => {
+                rexkit::preview::run_embed_diff(path, base, target, title, cfg)?;
             }
         },
         Commands::Companion {
@@ -965,7 +1443,59 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             if as_json {
                 print_json(&res)?;
             } else {
-                println!("opened hub dashboard (tab={}, mode={})", res.tab_id, res.mode);
+                println!(
+                    "opened hub dashboard (tab={}, mode={})",
+                    res.tab_id, res.mode
+                );
+            }
+            return Ok(());
+        }
+        HubCommands::Diff {
+            target,
+            base,
+            mode,
+            target_agent,
+            session,
+            block,
+            pin,
+            json: as_json,
+        } => {
+            if as_json && mode.is_none() {
+                let svc = HubService::new(cfg)?;
+                let target_str = target.unwrap_or_else(|| {
+                    resolve_diff_target_path(None, session.as_deref(), block.as_deref())
+                        .display()
+                        .to_string()
+                });
+                let snap = svc.diff_collect(&target_str, base.as_deref())?;
+                print_json(&snap)?;
+                return Ok(());
+            }
+            let path =
+                resolve_diff_target_path(target.as_deref(), session.as_deref(), block.as_deref());
+            let title = path
+                .file_name()
+                .map(|n| format!("Diff: {}", n.to_string_lossy()));
+            let res = rexkit::preview::open_request(
+                PreviewRequest::DiffReview {
+                    path,
+                    base_ref: base,
+                    target_agent,
+                    title,
+                    pin: pin || cfg.preview.always_on_top,
+                    mode: mode.map(Into::into),
+                    session_id: session,
+                    block_id: block,
+                },
+                &cfg,
+            )?;
+            if as_json {
+                print_json(&res)?;
+            } else {
+                println!(
+                    "opened diff review (tab={}, mode={})",
+                    res.tab_id, res.mode
+                );
             }
             return Ok(());
         }
@@ -982,6 +1512,427 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
 
     let svc = HubService::new(cfg)?;
     match action {
+        HubCommands::Run { cmd } => match cmd {
+            RunCommands::Create {
+                objective,
+                json: as_json,
+            } => {
+                let res = svc.run_create(RunCreateRequest { objective })?;
+                if as_json {
+                    print_json(&res)?;
+                } else {
+                    println!("{} [{}] {}", res.id, res.status, res.summary);
+                    if let Some(next) = res.next_command {
+                        println!("next: {next}");
+                    }
+                }
+            }
+            RunCommands::Ls { json: _ } => {
+                print_json(&svc.run_list()?)?;
+            }
+            RunCommands::Show { run_id, json: _ } => {
+                print_json(&svc.run_show(&run_id)?)?;
+            }
+        },
+        HubCommands::Task { cmd } => match cmd {
+            TaskCommands::Create {
+                run,
+                title,
+                spec,
+                depends_on,
+                json: as_json,
+            } => {
+                let res = svc.task_create(TaskCreateRequest {
+                    run_id: run,
+                    title,
+                    spec,
+                    depends_on,
+                })?;
+                if as_json {
+                    print_json(&res)?;
+                } else {
+                    println!("{} [{}] {}", res.id, res.status, res.summary);
+                    if let Some(next) = res.next_command {
+                        println!("next: {next}");
+                    }
+                }
+            }
+            TaskCommands::Ls { run, json: _ } => {
+                print_json(&svc.task_list(run.as_deref())?)?;
+            }
+            TaskCommands::Update {
+                task_id,
+                note,
+                status,
+                result,
+                json: _,
+            } => {
+                let result_val = result.map(|raw| {
+                    serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw))
+                });
+                let res = svc.task_update(TaskUpdateRequest {
+                    task_id,
+                    note,
+                    status,
+                    result: result_val,
+                })?;
+                print_json(&res)?;
+            }
+        },
+        HubCommands::Worker { cmd } => match cmd {
+            WorkerCommands::Start {
+                task,
+                agent,
+                worktree,
+                repo,
+                branch_from,
+                model,
+                label,
+                session,
+                dry_run,
+                json: as_json,
+            } => {
+                let res = svc.worker_start(WorkerStartRequest {
+                    task_id: task,
+                    agent,
+                    worktree_mode: worktree,
+                    repo,
+                    branch_from,
+                    model,
+                    label,
+                    session,
+                    dry_run,
+                })?;
+                if as_json {
+                    print_json(&res)?;
+                } else {
+                    println!("{} [{}] {}", res.id, res.status, res.summary);
+                    if let Some(next) = res.next_command {
+                        println!("next: {next}");
+                    }
+                }
+            }
+            WorkerCommands::Done {
+                task,
+                dispatch,
+                outcome,
+                body,
+                files,
+                json: _,
+            } => {
+                let res = svc.worker_done(WorkerDoneRequest {
+                    task_id: task,
+                    dispatch_id: dispatch,
+                    outcome,
+                    body,
+                    files_modified: files,
+                })?;
+                print_json(&res)?;
+            }
+            WorkerCommands::Show {
+                dispatch_id,
+                json: _,
+            } => {
+                print_json(&svc.worker_show(&dispatch_id)?)?;
+            }
+            WorkerCommands::Read {
+                dispatch_id,
+                limit,
+                json: as_json,
+            } => {
+                let res = svc.worker_read(&dispatch_id, limit)?;
+                if as_json {
+                    print_json(&res)?;
+                } else {
+                    println!(
+                        "dispatch={} status={} source={}\n{}",
+                        res.dispatch_id, res.status, res.source, res.output
+                    );
+                }
+            }
+            WorkerCommands::Release {
+                dispatch_id,
+                json: _,
+            } => {
+                print_json(&svc.worker_release(&dispatch_id)?)?;
+            }
+            WorkerCommands::Retry {
+                dispatch_id,
+                agent,
+                json: _,
+            } => {
+                print_json(&svc.worker_retry(&dispatch_id, agent)?)?;
+            }
+            WorkerCommands::Stop {
+                dispatch_id,
+                json: _,
+            } => {
+                print_json(&svc.worker_stop(&dispatch_id)?)?;
+            }
+        },
+        HubCommands::Mail { cmd } => match cmd {
+            MailCommands::Send {
+                to,
+                subject,
+                body,
+                msg_type,
+                run,
+                from,
+                task,
+                dispatch,
+                wake,
+                json: _,
+            } => {
+                let res = svc.mail_send(MailSendRequest {
+                    to,
+                    subject,
+                    body,
+                    msg_type,
+                    run_id: run,
+                    from_addr: from,
+                    task_id: task,
+                    dispatch_id: dispatch,
+                    wake,
+                })?;
+                print_json(&res)?;
+            }
+            MailCommands::Check {
+                run,
+                to,
+                peek,
+                all,
+                wait,
+                json: _,
+            } => {
+                let res = svc.mail_check(MailCheckRequest {
+                    run_id: run,
+                    to_addr: to,
+                    peek,
+                    all,
+                    wait_secs: wait,
+                })?;
+                print_json(&res)?;
+            }
+        },
+        HubCommands::Ask {
+            run,
+            task,
+            dispatch,
+            question,
+            options,
+            wait,
+            json: _,
+        } => {
+            let res = svc.ask(AskRequest {
+                run_id: run,
+                task_id: task,
+                dispatch_id: dispatch,
+                question,
+                options,
+                wait_secs: wait,
+            })?;
+            print_json(&res)?;
+        }
+        HubCommands::Gate { cmd } => match cmd {
+            GateCommands::Create {
+                run,
+                task,
+                dispatch,
+                question,
+                options,
+                json: _,
+            } => {
+                let res = svc.gate_create(GateCreateRequest {
+                    run_id: run,
+                    task_id: task,
+                    dispatch_id: dispatch,
+                    question,
+                    options,
+                })?;
+                print_json(&res)?;
+            }
+            GateCommands::Resolve {
+                gate_id,
+                resolution,
+                by,
+                json: _,
+            } => {
+                let res = svc.gate_resolve(GateResolveRequest {
+                    gate_id,
+                    resolution,
+                    resolved_by: by,
+                })?;
+                print_json(&res)?;
+            }
+            GateCommands::Ls {
+                run,
+                all,
+                json: _,
+            } => {
+                print_json(&svc.gate_list(run.as_deref(), !all)?)?;
+            }
+        },
+        HubCommands::Wt { cmd } => match cmd {
+            WtCommands::Create {
+                name,
+                repo,
+                from,
+                agent,
+                spawn,
+                session,
+                prompt,
+                json: _,
+            } => {
+                let res = svc.wt_create(WorktreeCreateRequest {
+                    repo,
+                    name,
+                    from_ref: from,
+                    agent,
+                    spawn_in_rex: spawn,
+                    session,
+                    prompt,
+                })?;
+                print_json(&res)?;
+            }
+            WtCommands::Ls { repo, json: _ } => {
+                print_json(&svc.wt_list(repo.as_deref())?)?;
+            }
+            WtCommands::Clean {
+                path,
+                force,
+                delete_branch,
+                json: _,
+            } => {
+                let res = svc.wt_clean(WorktreeCleanRequest {
+                    path,
+                    force,
+                    delete_branch,
+                })?;
+                print_json(&res)?;
+            }
+        },
+        HubCommands::Checkpoint {
+            path,
+            comment,
+            status,
+            by,
+            json: _,
+        } => {
+            if let Some(comment) = comment {
+                let res = svc.checkpoint_set(CheckpointSetRequest {
+                    path,
+                    comment,
+                    card_status: status,
+                    updated_by: by,
+                })?;
+                print_json(&res)?;
+            } else {
+                let target = path.unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                });
+                let res = svc.checkpoint_get(&target)?;
+                print_json(&res)?;
+            }
+        }
+        HubCommands::Search {
+            query,
+            agent,
+            repo,
+            limit,
+            no_refresh,
+            json: as_json,
+        } => {
+            let res = svc.history_search(HistorySearchRequest {
+                query: query.unwrap_or_default(),
+                agent,
+                repo_filter: repo,
+                limit,
+                refresh: !no_refresh,
+            })?;
+            if as_json {
+                print_json(&res)?;
+            } else {
+                println!(
+                    "found {} sessions (indexed={}, refreshed={})",
+                    res.results.len(),
+                    res.indexed_total,
+                    res.refreshed_files
+                );
+                for item in &res.results {
+                    println!(
+                        "  [{}] {} ({}) {} - {}",
+                        item.engine,
+                        item.session_id,
+                        item.branch.as_deref().unwrap_or("-"),
+                        item.updated_at,
+                        item.first_prompt.lines().next().unwrap_or("")
+                    );
+                }
+            }
+        }
+        HubCommands::Resume {
+            session_id,
+            in_split,
+            session,
+            json: _,
+        } => {
+            let res = svc.history_resume(HistoryResumeRequest {
+                session_id,
+                in_split,
+                target_session: session,
+            })?;
+            print_json(&res)?;
+        }
+        HubCommands::DiffNote { cmd } => match cmd {
+            DiffNoteCommands::Add {
+                repo,
+                file,
+                start,
+                end,
+                comment,
+                json: _,
+            } => {
+                let res = svc.diff_annotate_add(DiffAnnotateAddRequest {
+                    repo_root: repo,
+                    file_path: file,
+                    start_line: start,
+                    end_line: end.unwrap_or(start),
+                    comment,
+                })?;
+                print_json(&res)?;
+            }
+            DiffNoteCommands::Resolve {
+                id,
+                reopen,
+                json: _,
+            } => {
+                let res = svc.diff_annotate_resolve(id, !reopen)?;
+                print_json(&res)?;
+            }
+            DiffNoteCommands::Clear {
+                repo,
+                resolved_only,
+                json: _,
+            } => {
+                let count = svc.diff_annotate_clear(&repo, resolved_only)?;
+                print_json(&json!({ "cleared": count }))?;
+            }
+            DiffNoteCommands::Send {
+                repo,
+                target,
+                session,
+                resolve_after_send,
+                json: _,
+            } => {
+                let res = svc.diff_send_batch(DiffSendBatchRequest {
+                    repo_root: repo,
+                    target_agent: target,
+                    session,
+                    resolve_after_send,
+                })?;
+                print_json(&res)?;
+            }
+        },
         HubCommands::Ls {
             session,
             engine,
@@ -998,10 +1949,14 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             if as_json {
                 print_json(&resp)?;
             } else {
-                println!("{:<28} {:<10} {:<18} {}", "LABEL", "ENGINE", "STATE", "CWD");
+                println!(
+                    "{:<11} {:<26} {:<9} {:<16} {}",
+                    "TRIAGE", "LABEL", "ENGINE", "STATE", "CWD"
+                );
                 for c in &resp.conversations {
                     println!(
-                        "{:<28} {:<10} {:<18} {}",
+                        "{:<11} {:<26} {:<9} {:<16} {}",
+                        c.triage.as_str(),
                         c.label,
                         c.engine,
                         c.state,
@@ -1015,7 +1970,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             session,
             depth,
             turns,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.inspect(InspectRequest {
                 target,
@@ -1023,28 +1978,20 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 depth: depth.into(),
                 turns,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Patrol {
             session,
             consumer,
             advance,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.patrol(PatrolRequest {
                 session,
                 consumer,
                 advance_cursor: advance,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Interventions {
             consumer,
@@ -1052,7 +1999,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             since,
             limit,
             advance,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.user_interventions(InterventionsRequest {
                 consumer,
@@ -1061,11 +2008,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 limit,
                 advance_cursor: advance,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Tell {
             target,
@@ -1074,7 +2017,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             wait_approval,
             force,
             timeout,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.send(SendRequest {
                 target,
@@ -1084,11 +2027,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 force,
                 timeout_secs: timeout,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Dispatch {
             target,
@@ -1099,7 +2038,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             swarm,
             reply_file,
             wait_approval,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.dispatch(DispatchRequest {
                 target,
@@ -1111,11 +2050,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 reply_file,
                 wait_approval_secs: wait_approval,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Spawn {
             label,
@@ -1125,7 +2060,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             prompt,
             task_file,
             focus,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.spawn(SpawnRequest {
                 label,
@@ -1136,11 +2071,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 task_file,
                 focus,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Restart {
             target,
@@ -1149,7 +2080,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             cwd,
             prompt,
             task_file,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.restart(RestartRequest {
                 target,
@@ -1159,86 +2090,62 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 prompt,
                 task_file,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Close {
             target,
             session,
             force,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.close(CloseRequest {
                 target,
                 session,
                 force,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Group {
             targets,
             label,
             session,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.group(GroupRequest {
                 targets,
                 label,
                 session,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Ungroup {
             target,
             session,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.ungroup(UngroupRequest { target, session })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Regroup {
             targets,
             label,
             session,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.regroup(RegroupRequest {
                 targets,
                 label,
                 session,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Sort {
             order,
             session,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.sort_tabs(SortTabsRequest { order, session })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Wait {
             targets,
@@ -1246,7 +2153,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             interventions,
             consumer,
             timeout,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.wait_events(WaitEventsRequest {
                 targets,
@@ -1255,25 +2162,19 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 consumer,
                 timeout_secs: timeout,
             })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
         HubCommands::Focus {
             target,
             session,
-            json: as_json,
+            json: _,
         } => {
             let resp = svc.focus(FocusRequest { target, session })?;
-            if as_json {
-                print_json(&resp)?;
-            } else {
-                print_json(&resp)?;
-            }
+            print_json(&resp)?;
         }
-        HubCommands::Dashboard { .. } | HubCommands::Daemon { .. } => unreachable!(),
+        HubCommands::Dashboard { .. } | HubCommands::Diff { .. } | HubCommands::Daemon { .. } => {
+            unreachable!()
+        }
     }
 
     Ok(())

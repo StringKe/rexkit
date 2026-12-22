@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 fn sample_summary(block_id: &str, label: &str, engine: Engine, state: ConversationState) -> ConversationSummary {
-    ConversationSummary {
+    let mut s = ConversationSummary {
         session_id: "session:demo".to_string(),
         session_label: "demo".to_string(),
         window_id: "window:1".to_string(),
@@ -35,6 +35,7 @@ fn sample_summary(block_id: &str, label: &str, engine: Engine, state: Conversati
         engine,
         state,
         state_reason: "test".to_string(),
+        triage: rexkit::hub::TriageBucket::Idle,
         pid: Some(12345),
         candidate_pids: vec![12345],
         process_name: Some(engine.as_str().to_string()),
@@ -49,7 +50,16 @@ fn sample_summary(block_id: &str, label: &str, engine: Engine, state: Conversati
         last_assistant_summary: None,
         last_activity_at: None,
         screen_tail_hint: None,
-    }
+        checkpoint: None,
+        active_task_id: None,
+        active_task_title: None,
+        task_note: None,
+        open_gates_count: 0,
+        unread_mail_count: 0,
+        has_new_intervention: false,
+    };
+    s.triage = rexkit::hub::classify_triage(&s);
+    s
 }
 
 // ---------------------------------------------------------------------------
@@ -690,4 +700,645 @@ fn git_metadata_and_utf8_truncation_and_error_depth() {
         assert_eq!(meta.dirty_count, 1);
         assert!(!meta.is_worktree);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Orca v2 Phase 1: Run / Task DAG / Dispatch Authority / Archive / Gate / Mailbox
+// ---------------------------------------------------------------------------
+
+#[test]
+fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
+    use rexkit::config::Config;
+    use rexkit::hub::{
+        AskRequest, GateResolveRequest, HubService, MailCheckRequest, MailSendRequest,
+        RunCreateRequest, TaskCreateRequest, TaskUpdateRequest, WorkerDoneRequest,
+        WorkerStartRequest,
+    };
+    use rexkit::hub::sessions::EngineLogRoots;
+    use rexkit::rex_client::RexClient;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("hub.db");
+    let svc = HubService::with_overrides(
+        RexClient::new(),
+        Config::default(),
+        db_path,
+        EngineLogRoots {
+            claude_projects_dir: dir.path().join("claude"),
+            agy_root_dir: dir.path().join("agy"),
+            codex_sessions_dir: dir.path().join("codex"),
+        },
+    )
+    .unwrap();
+
+    // 1. Create Run + 3-node DAG: T1 -> T3, T2 -> T3
+    let run = svc
+        .run_create(RunCreateRequest {
+            objective: "Ship Orca orchestration engine".to_string(),
+        })
+        .unwrap();
+    assert!(run.ok);
+    let run_id = run.id.clone();
+
+    let t1 = svc
+        .task_create(TaskCreateRequest {
+            run_id: run_id.clone(),
+            title: "Build schema".to_string(),
+            spec: "Create SQLite tables".to_string(),
+            depends_on: vec![],
+        })
+        .unwrap();
+    assert_eq!(t1.status, "ready");
+
+    let t2 = svc
+        .task_create(TaskCreateRequest {
+            run_id: run_id.clone(),
+            title: "Build parser".to_string(),
+            spec: "Parse diffs".to_string(),
+            depends_on: vec![],
+        })
+        .unwrap();
+    assert_eq!(t2.status, "ready");
+
+    let t3 = svc
+        .task_create(TaskCreateRequest {
+            run_id: run_id.clone(),
+            title: "Final integration".to_string(),
+            spec: "Wire schema + parser".to_string(),
+            depends_on: vec![t1.id.clone(), t2.id.clone()],
+        })
+        .unwrap();
+    assert_eq!(t3.status, "pending");
+
+    // Cannot start pending task T3 yet
+    assert!(
+        svc.worker_start(WorkerStartRequest {
+            task_id: t3.id.clone(),
+            agent: "claude".to_string(),
+            worktree_mode: Some("current".to_string()),
+            repo: Some(dir.path().to_path_buf()),
+            branch_from: None,
+            model: None,
+            label: None,
+            session: None,
+            dry_run: true,
+        })
+        .is_err()
+    );
+
+    // 2. Start T1 (dry_run), then retry -> old dispatch d1_old must be rejected by completion authority!
+    let d1_old = svc
+        .worker_start(WorkerStartRequest {
+            task_id: t1.id.clone(),
+            agent: "claude".to_string(),
+            worktree_mode: Some("current".to_string()),
+            repo: Some(dir.path().to_path_buf()),
+            branch_from: None,
+            model: None,
+            label: Some("t1-worker".to_string()),
+            session: None,
+            dry_run: true,
+        })
+        .unwrap();
+    let d1_new = svc
+        .worker_retry(&d1_old.id, Some("codex".to_string()))
+        .unwrap();
+    assert_ne!(d1_old.id, d1_new.id);
+
+    // Stale dispatch_id rejected!
+    let stale_err = svc.worker_done(WorkerDoneRequest {
+        task_id: t1.id.clone(),
+        dispatch_id: d1_old.id.clone(),
+        outcome: "succeeded".to_string(),
+        body: "stale completion".to_string(),
+        files_modified: vec![],
+    });
+    assert!(stale_err.is_err(), "stale dispatch_id must be rejected");
+
+    // 3. Progress note + Ask/Gate blocking + First-resolution lock conflict check
+    let updated_t1 = svc
+        .task_update(TaskUpdateRequest {
+            task_id: t1.id.clone(),
+            note: Some("schema drafted".to_string()),
+            status: None,
+            result: None,
+        })
+        .unwrap();
+    assert_eq!(updated_t1.note.as_deref(), Some("schema drafted"));
+
+    let ask_resp = svc
+        .ask(AskRequest {
+            run_id: Some(run_id.clone()),
+            task_id: Some(t1.id.clone()),
+            dispatch_id: Some(d1_new.id.clone()),
+            question: "Use FTS5 unicode61 tokenizer?".to_string(),
+            options: vec!["yes".to_string(), "no".to_string()],
+            wait_secs: 0,
+        })
+        .unwrap();
+    assert!(!ask_resp.resolved);
+    assert_eq!(ask_resp.gate.status, "open");
+
+    // First resolution succeeds and unlocks task back to dispatched
+    let r1 = svc
+        .gate_resolve(GateResolveRequest {
+            gate_id: ask_resp.gate.id.clone(),
+            resolution: "yes".to_string(),
+            resolved_by: Some("coordinator".to_string()),
+        })
+        .unwrap();
+    assert_eq!(r1.status, "resolved");
+    assert!(!r1.conflict);
+
+    // Idempotent same answer -> already_resolved (no conflict)
+    let r2 = svc
+        .gate_resolve(GateResolveRequest {
+            gate_id: ask_resp.gate.id.clone(),
+            resolution: "yes".to_string(),
+            resolved_by: Some("coordinator".to_string()),
+        })
+        .unwrap();
+    assert_eq!(r2.status, "already_resolved");
+    assert!(!r2.conflict);
+
+    // Conflicting different answer -> answer_conflict, preserves original "yes"
+    let r3 = svc
+        .gate_resolve(GateResolveRequest {
+            gate_id: ask_resp.gate.id.clone(),
+            resolution: "no".to_string(),
+            resolved_by: Some("other".to_string()),
+        })
+        .unwrap();
+    assert_eq!(r3.status, "answer_conflict");
+    assert!(r3.conflict);
+    assert_eq!(r3.gate.resolution.as_deref(), Some("yes"));
+
+    // 4. Complete T1 -> T3 stays pending because T2 is not done yet
+    let done1 = svc
+        .worker_done(WorkerDoneRequest {
+            task_id: t1.id.clone(),
+            dispatch_id: d1_new.id.clone(),
+            outcome: "succeeded".to_string(),
+            body: "SQLite schema ready".to_string(),
+            files_modified: vec!["src/hub/store.rs".to_string()],
+        })
+        .unwrap();
+    assert_eq!(done1.status, "completed");
+    let tasks_mid = svc.task_list(Some(&run_id)).unwrap();
+    assert_eq!(
+        tasks_mid.iter().find(|t| t.id == t3.id).unwrap().status,
+        "pending"
+    );
+
+    // Release d1_new and verify worker_read still returns archived output!
+    let rel = svc.worker_release(&d1_new.id).unwrap();
+    assert_eq!(rel.status, "released");
+    let read_arch = svc.worker_read(&d1_new.id, Some(50)).unwrap();
+    assert_eq!(read_arch.source, "archive");
+    assert!(read_arch.output.contains("SQLite schema ready"));
+
+    // 5. Start & complete T2 -> T3 MUST auto-unlock to `ready`!
+    let d2 = svc
+        .worker_start(WorkerStartRequest {
+            task_id: t2.id.clone(),
+            agent: "agy".to_string(),
+            worktree_mode: Some("current".to_string()),
+            repo: Some(dir.path().to_path_buf()),
+            branch_from: None,
+            model: None,
+            label: None,
+            session: None,
+            dry_run: true,
+        })
+        .unwrap();
+    let done2 = svc
+        .worker_done(WorkerDoneRequest {
+            task_id: t2.id.clone(),
+            dispatch_id: d2.id.clone(),
+            outcome: "succeeded".to_string(),
+            body: "Diff parser done".to_string(),
+            files_modified: vec!["src/hub/diff.rs".to_string()],
+        })
+        .unwrap();
+    let unlocked = done2.data.as_ref().unwrap()["unlocked_tasks"]
+        .as_array()
+        .unwrap();
+    assert_eq!(unlocked.len(), 1);
+    assert_eq!(unlocked[0].as_str(), Some(t3.id.as_str()));
+
+    let tasks_after = svc.task_list(Some(&run_id)).unwrap();
+    assert_eq!(
+        tasks_after.iter().find(|t| t.id == t3.id).unwrap().status,
+        "ready"
+    );
+
+    // 6. Mailbox FIFO check with peek vs consume + direct mail_send
+    let sent = svc
+        .mail_send(MailSendRequest {
+            to: format!("run:{run_id}"),
+            subject: "Ready check".to_string(),
+            body: "All upstream tasks complete".to_string(),
+            msg_type: Some("status".to_string()),
+            run_id: Some(run_id.clone()),
+            from_addr: Some("tester".to_string()),
+            task_id: None,
+            dispatch_id: None,
+            wake: false,
+        })
+        .unwrap();
+    assert_eq!(sent.delivered_ids.len(), 1);
+
+    let peeked = svc
+        .mail_check(MailCheckRequest {
+            run_id: Some(run_id.clone()),
+            to_addr: Some(format!("run:{run_id}")),
+            peek: true,
+            all: false,
+            wait_secs: 0,
+        })
+        .unwrap();
+    assert!(peeked.count >= 3); // question + 2 worker_done + status
+
+    // Consume FIFO -> subsequent check returns 0 unread
+    let consumed = svc
+        .mail_check(MailCheckRequest {
+            run_id: Some(run_id.clone()),
+            to_addr: Some(format!("run:{run_id}")),
+            peek: false,
+            all: false,
+            wait_secs: 0,
+        })
+        .unwrap();
+    assert_eq!(consumed.count, peeked.count);
+
+    let after_ack = svc
+        .mail_check(MailCheckRequest {
+            run_id: Some(run_id.clone()),
+            to_addr: Some(format!("run:{run_id}")),
+            peek: false,
+            all: false,
+            wait_secs: 0,
+        })
+        .unwrap();
+    assert_eq!(after_ack.count, 0);
+
+    // `--all` still shows historical messages
+    let all_msgs = svc
+        .mail_check(MailCheckRequest {
+            run_id: Some(run_id.clone()),
+            to_addr: Some(format!("run:{run_id}")),
+            peek: true,
+            all: true,
+            wait_secs: 0,
+        })
+        .unwrap();
+    assert_eq!(all_msgs.count, consumed.count);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Orca v2 Phase 2: Worktree + .worktreeinclude + sharedDirectories + Checkpoints
+// ---------------------------------------------------------------------------
+
+#[test]
+fn worktree_include_shared_dirs_and_checkpoints() {
+    use rexkit::config::Config;
+    use rexkit::hub::sessions::EngineLogRoots;
+    use rexkit::hub::{
+        CheckpointSetRequest, HubService, WorktreeCleanRequest, WorktreeCreateRequest,
+    };
+    use rexkit::rex_client::RexClient;
+    use std::process::Command;
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let git_ok = Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(&repo)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !git_ok {
+        return;
+    }
+    let _ = Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(&repo)
+        .status();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Test User"])
+        .current_dir(&repo)
+        .status();
+
+    fs::write(repo.join(".gitignore"), ".env\n*.local\nshared-cache/\n.worktrees/\n").unwrap();
+    fs::write(repo.join(".worktreeinclude"), ".env\n*.local\n").unwrap();
+    fs::write(
+        repo.join("orca.yaml"),
+        "worktree:\n  sharedDirectories:\n    - shared-cache\n",
+    )
+    .unwrap();
+    fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+    // Ignored local files & shared cache dir
+    fs::write(repo.join(".env"), "SECRET_KEY=demo-123\n").unwrap();
+    fs::write(repo.join("dev.local"), "local-override=1\n").unwrap();
+    fs::create_dir_all(repo.join("shared-cache")).unwrap();
+    fs::write(repo.join("shared-cache").join("data.bin"), "cached").unwrap();
+
+    let _ = Command::new("git")
+        .args(["add", ".gitignore", ".worktreeinclude", "orca.yaml", "README.md"])
+        .current_dir(&repo)
+        .status();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "initial commit"])
+        .current_dir(&repo)
+        .status();
+
+    let svc = HubService::with_overrides(
+        RexClient::new(),
+        Config::default(),
+        dir.path().join("hub.db"),
+        EngineLogRoots {
+            claude_projects_dir: dir.path().join("claude"),
+            agy_root_dir: dir.path().join("agy"),
+            codex_sessions_dir: dir.path().join("codex"),
+        },
+    )
+    .unwrap();
+
+    let created = svc
+        .wt_create(WorktreeCreateRequest {
+            repo: Some(repo.clone()),
+            name: "feat-auth".to_string(),
+            from_ref: Some("main".to_string()),
+            agent: None,
+            spawn_in_rex: false,
+            session: None,
+            prompt: None,
+        })
+        .unwrap();
+
+    assert!(created.worktree_path.is_dir());
+    assert_eq!(created.branch, "wt/feat-auth");
+    assert!(created.copied_includes.contains(&".env".to_string()));
+    assert!(created.copied_includes.contains(&"dev.local".to_string()));
+    assert_eq!(
+        fs::read_to_string(created.worktree_path.join(".env")).unwrap(),
+        "SECRET_KEY=demo-123\n"
+    );
+    assert!(created.linked_shared.contains(&"shared-cache".to_string()));
+    assert!(
+        created
+            .worktree_path
+            .join("shared-cache")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Checkpoint set & get
+    let cp = svc
+        .checkpoint_set(CheckpointSetRequest {
+            path: Some(created.worktree_path.clone()),
+            comment: "Implemented OAuth callback; next add unit tests".to_string(),
+            card_status: Some("in-review".to_string()),
+            updated_by: Some("worker-1".to_string()),
+        })
+        .unwrap();
+    assert_eq!(cp.card_status, "in-review");
+
+    let fetched = svc
+        .checkpoint_get(&created.worktree_path)
+        .unwrap()
+        .expect("checkpoint should exist");
+    assert_eq!(fetched.comment, "Implemented OAuth callback; next add unit tests");
+
+    // Clean worktree + delete branch
+    let cleaned = svc
+        .wt_clean(WorktreeCleanRequest {
+            path: created.worktree_path.clone(),
+            force: true,
+            delete_branch: true,
+        })
+        .unwrap();
+    assert!(cleaned.ok);
+    assert_eq!(cleaned.deleted_branch.as_deref(), Some("wt/feat-auth"));
+    assert!(svc.checkpoint_get(&created.worktree_path).unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 10. Orca v2 Phase 2: Cross-Engine History FTS5 Indexing & Search
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cross_engine_history_fts5_incremental_search() {
+    use rexkit::config::Config;
+    use rexkit::hub::sessions::EngineLogRoots;
+    use rexkit::hub::{HistorySearchRequest, HubService};
+    use rexkit::rex_client::RexClient;
+
+    let dir = TempDir::new().unwrap();
+    let claude_proj = dir.path().join("claude").join("-tmp-app");
+    let agy_log = dir
+        .path()
+        .join("agy")
+        .join("brain")
+        .join("33333333-3333-4333-8333-333333333333")
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let codex_day = dir.path().join("codex").join("2026").join("05").join("02");
+    fs::create_dir_all(&claude_proj).unwrap();
+    fs::create_dir_all(agy_log.parent().unwrap()).unwrap();
+    fs::create_dir_all(&codex_day).unwrap();
+
+    fs::write(
+        claude_proj.join("claude-hist-1.jsonl"),
+        [
+            r#"{"type":"user","isMeta":false,"timestamp":"2026-05-02T10:00:00Z","sessionId":"claude-hist-1","cwd":"/tmp/payment-service","message":{"role":"user","content":"Investigate stripe webhook signature mismatch"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-05-02T10:01:00Z","message":{"model":"claude-opus-4-6","content":[{"type":"text","text":"Fixed HMAC raw body middleware ordering."}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    fs::write(
+        &agy_log,
+        [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-05-02T11:00:00Z","content":"<USER_REQUEST>给预览窗口加上行级批注功能</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-05-02T11:05:00Z","model":"gemini-4-neon-high","response":"已完成 WKWebView Diff 行级批注实现。"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    fs::write(
+        codex_day.join("rollout-2026-05-02T12-00-00-cdx1.jsonl"),
+        [
+            r#"{"timestamp":"2026-05-02T12:00:00Z","type":"session_meta","payload":{"id":"codex-hist-1","cwd":"/tmp/search-engine","model":"gpt-5.3-codex"}}"#,
+            r#"{"timestamp":"2026-05-02T12:00:05Z","type":"event_msg","payload":{"type":"user_message","message":"Benchmark SQLite FTS5 unicode61 query latency"}}"#,
+            r#"{"timestamp":"2026-05-02T12:01:00Z","type":"event_msg","payload":{"type":"agent_message","message":"Median FTS5 latency is 0.8ms across 500 sessions."}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let svc = HubService::with_overrides(
+        RexClient::new(),
+        Config::default(),
+        dir.path().join("hub.db"),
+        EngineLogRoots {
+            claude_projects_dir: dir.path().join("claude"),
+            agy_root_dir: dir.path().join("agy"),
+            codex_sessions_dir: dir.path().join("codex"),
+        },
+    )
+    .unwrap();
+
+    // First search indexes all 3 engines
+    let res1 = svc
+        .history_search(HistorySearchRequest {
+            query: "stripe webhook".to_string(),
+            agent: None,
+            repo_filter: None,
+            limit: Some(10),
+            refresh: true,
+        })
+        .unwrap();
+    assert_eq!(res1.indexed_total, 3);
+    assert_eq!(res1.refreshed_files, 3);
+    assert_eq!(res1.results.len(), 1);
+    assert_eq!(res1.results[0].session_id, "claude-hist-1");
+    assert_eq!(res1.results[0].resume_command, "claude --resume claude-hist-1");
+
+    // Second search with unchanged files refreshes 0 files (incremental!)
+    let res2 = svc
+        .history_search(HistorySearchRequest {
+            query: "FTS5".to_string(),
+            agent: Some("codex".to_string()),
+            repo_filter: None,
+            limit: Some(10),
+            refresh: true,
+        })
+        .unwrap();
+    assert_eq!(res2.refreshed_files, 0);
+    assert_eq!(res2.results.len(), 1);
+    assert_eq!(res2.results[0].session_id, "codex-hist-1");
+    assert_eq!(res2.results[0].resume_command, "codex resume codex-hist-1");
+
+    // Chinese query hits AGY transcript
+    let res3 = svc
+        .history_search(HistorySearchRequest {
+            query: "行级批注".to_string(),
+            agent: Some("agy".to_string()),
+            repo_filter: None,
+            limit: Some(10),
+            refresh: false,
+        })
+        .unwrap();
+    assert_eq!(res3.results.len(), 1);
+    assert!(res3.results[0].first_prompt.contains("行级批注"));
+}
+
+// ---------------------------------------------------------------------------
+// 11. Orca v2 Phase 3: Diff Parsing, Annotations, Batch Prompt & 4-Bucket Triage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn diff_parsing_annotations_batch_prompt_and_triage_buckets() {
+    use rexkit::config::Config;
+    use rexkit::hub::sessions::EngineLogRoots;
+    use rexkit::hub::{
+        DiffAnnotateAddRequest, HubService, TriageBucket, WorktreeCheckpoint, classify_triage,
+        format_batch_annotations_prompt, parse_unified_diff,
+    };
+    use rexkit::rex_client::RexClient;
+
+    let sample_diff = "\
+diff --git a/src/auth.rs b/src/auth.rs
+index 1111111..2222222 100644
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -10,4 +10,5 @@ fn verify() {
+     let ok = check();
+-    if !ok { return false; }
++    if !ok {
++        return Err(AuthError::Denied);
++    }
+     true
+";
+    let parsed = parse_unified_diff(sample_diff);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].path, "src/auth.rs");
+    assert_eq!(parsed[0].status, "modified");
+    assert_eq!(parsed[0].additions, 3);
+    assert_eq!(parsed[0].deletions, 1);
+    assert_eq!(parsed[0].hunks.len(), 1);
+    assert_eq!(parsed[0].hunks[0].new_start, 10);
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo-diff");
+    fs::create_dir_all(&repo).unwrap();
+    let svc = HubService::with_overrides(
+        RexClient::new(),
+        Config::default(),
+        dir.path().join("hub.db"),
+        EngineLogRoots {
+            claude_projects_dir: dir.path().join("claude"),
+            agy_root_dir: dir.path().join("agy"),
+            codex_sessions_dir: dir.path().join("codex"),
+        },
+    )
+    .unwrap();
+
+    let a1 = svc
+        .diff_annotate_add(DiffAnnotateAddRequest {
+            repo_root: repo.clone(),
+            file_path: "src/auth.rs".to_string(),
+            start_line: 11,
+            end_line: 13,
+            comment: "Log denied reason before returning".to_string(),
+        })
+        .unwrap();
+    let a2 = svc
+        .diff_annotate_add(DiffAnnotateAddRequest {
+            repo_root: repo.clone(),
+            file_path: "src/auth.rs".to_string(),
+            start_line: 20,
+            end_line: 20,
+            comment: "Add unit test".to_string(),
+        })
+        .unwrap();
+
+    let prompt = format_batch_annotations_prompt("/tmp/repo", &[a1.clone(), a2.clone()]);
+    assert!(prompt.contains("`src/auth.rs:11-13`"));
+    assert!(prompt.contains("`src/auth.rs:20`"));
+    assert!(prompt.contains("Log denied reason"));
+
+    let resolved = svc.diff_annotate_resolve(a1.id, true).unwrap();
+    assert!(resolved.resolved);
+    let cleared = svc.diff_annotate_clear(&repo, true).unwrap();
+    assert_eq!(cleared, 1);
+
+    // Verify 4-bucket triage rules
+    let mut conv_gate = sample_summary("block:g", "worker-g", Engine::Claude, ConversationState::Working);
+    conv_gate.open_gates_count = 1;
+    assert_eq!(classify_triage(&conv_gate), TriageBucket::NeedsYou);
+
+    let conv_work = sample_summary("block:w", "worker-w", Engine::Agy, ConversationState::Working);
+    assert_eq!(classify_triage(&conv_work), TriageBucket::Working);
+
+    let mut conv_done = sample_summary("block:d", "worker-d", Engine::Codex, ConversationState::Idle);
+    conv_done.checkpoint = Some(WorktreeCheckpoint {
+        worktree_path: "/tmp/wt".to_string(),
+        comment: "done".to_string(),
+        card_status: "in-review".to_string(),
+        updated_by: None,
+        updated_at: "2026-05-02T12:00:00Z".to_string(),
+    });
+    assert_eq!(classify_triage(&conv_done), TriageBucket::Done);
+
+    let conv_idle = sample_summary("block:i", "worker-i", Engine::Claude, ConversationState::Idle);
+    assert_eq!(classify_triage(&conv_idle), TriageBucket::Idle);
 }

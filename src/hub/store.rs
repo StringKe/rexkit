@@ -46,6 +46,14 @@ impl HubStore {
         Ok(store)
     }
 
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
             "
@@ -95,6 +103,135 @@ impl HubStore {
                 timestamp TEXT NOT NULL,
                 PRIMARY KEY (consumer, intervention_id)
             );
+
+            -- Phase 1: Orca-grade orchestration tables
+            CREATE TABLE IF NOT EXISTS orch_runs (
+                id TEXT PRIMARY KEY,
+                objective TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS orch_tasks (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                spec TEXT NOT NULL,
+                status TEXT NOT NULL,
+                depends_on_json TEXT NOT NULL DEFAULT '[]',
+                note TEXT,
+                result_json TEXT,
+                active_dispatch_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_orch_tasks_run ON orch_tasks(run_id);
+
+            CREATE TABLE IF NOT EXISTS orch_dispatches (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                model TEXT,
+                label TEXT NOT NULL,
+                session_id TEXT,
+                block_id TEXT,
+                worktree_path TEXT,
+                branch TEXT,
+                status TEXT NOT NULL,
+                preamble TEXT NOT NULL,
+                outcome TEXT,
+                result_body TEXT,
+                files_modified_json TEXT NOT NULL DEFAULT '[]',
+                archive_output TEXT,
+                created_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_orch_dispatches_task ON orch_dispatches(task_id);
+            CREATE INDEX IF NOT EXISTS idx_orch_dispatches_run ON orch_dispatches(run_id);
+
+            CREATE TABLE IF NOT EXISTS orch_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT,
+                msg_type TEXT NOT NULL,
+                from_addr TEXT NOT NULL,
+                to_addr TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                task_id TEXT,
+                dispatch_id TEXT,
+                created_at TEXT NOT NULL,
+                acked_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_orch_messages_to ON orch_messages(to_addr, acked_at);
+            CREATE INDEX IF NOT EXISTS idx_orch_messages_run ON orch_messages(run_id, acked_at);
+
+            CREATE TABLE IF NOT EXISTS orch_gates (
+                id TEXT PRIMARY KEY,
+                run_id TEXT,
+                task_id TEXT,
+                dispatch_id TEXT,
+                question TEXT NOT NULL,
+                options_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL,
+                resolution TEXT,
+                resolved_by TEXT,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_orch_gates_run ON orch_gates(run_id, status);
+            CREATE INDEX IF NOT EXISTS idx_orch_gates_task ON orch_gates(task_id, status);
+
+            -- Phase 2: Worktree checkpoints
+            CREATE TABLE IF NOT EXISTS worktree_checkpoints (
+                worktree_path TEXT PRIMARY KEY,
+                comment TEXT NOT NULL,
+                card_status TEXT NOT NULL,
+                updated_by TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            -- Phase 2: Cross-engine session history + FTS5 index
+            CREATE TABLE IF NOT EXISTS session_history (
+                session_id TEXT PRIMARY KEY,
+                engine TEXT NOT NULL,
+                file_path TEXT NOT NULL UNIQUE,
+                file_mtime INTEGER NOT NULL,
+                file_size INTEGER NOT NULL,
+                cwd TEXT,
+                branch TEXT,
+                model TEXT,
+                first_prompt TEXT NOT NULL,
+                body_text TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                resume_command TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_history_updated ON session_history(updated_at DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS session_history_fts USING fts5(
+                session_id UNINDEXED,
+                engine,
+                cwd,
+                branch,
+                first_prompt,
+                body_text,
+                tokenize='unicode61'
+            );
+
+            -- Phase 3: AI Diff line-level annotations
+            CREATE TABLE IF NOT EXISTS diff_annotations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_root TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                comment TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_diff_annotations_repo ON diff_annotations(repo_root, resolved);
             ",
         )?;
         Ok(())

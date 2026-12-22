@@ -191,6 +191,32 @@ pub fn render_request_standalone_html(req: &PreviewRequest) -> Result<String> {
                 "snapshot": { "conversations": [] },
             }),
         ),
+        PreviewRequest::DiffReview {
+            path,
+            base_ref,
+            target_agent,
+            title,
+            ..
+        } => {
+            let resolved_title = title.clone().unwrap_or_else(|| {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Diff");
+                format!("Diff · {name}")
+            });
+            (
+                resolved_title.clone(),
+                json!({
+                    "id": "standalone-diff",
+                    "mode": "diff_review",
+                    "title": resolved_title,
+                    "path": path.to_string_lossy(),
+                    "base_ref": base_ref,
+                    "target_agent": target_agent,
+                }),
+            )
+        }
         PreviewRequest::Focus => (
             "RexKit Preview".to_string(),
             json!({

@@ -1,10 +1,13 @@
 use crate::config::{Config, PreviewMode};
 use crate::hub::{
-    ConversationState, ConversationSummary, DashboardSnapshot, Engine, HubService, InspectDepth,
-    InspectRequest, InspectResponse,
+    ConversationState, ConversationSummary, DashboardSnapshot, Engine, HistoryEntry,
+    HistoryResumeRequest, HistorySearchRequest, HistorySearchResponse, HubService, InspectDepth,
+    InspectRequest, InspectResponse, TriageBucket,
 };
 use crate::preview::tui_md::truncate_display;
-use crate::preview::{PreviewOpenOptions, open_hub_dashboard_with_opts};
+use crate::preview::{
+    PreviewOpenOptions, open_diff_review_with_opts, open_hub_dashboard_with_opts,
+};
 use crate::rex_client::RexClient;
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -20,49 +23,26 @@ use crossterm::style::{
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HubFilterMode {
-    All,
-    Attention,
-    Working,
-    Idle,
+enum ActiveView {
+    Triage,
+    History,
 }
 
-impl HubFilterMode {
-    pub fn next(self) -> Self {
-        match self {
-            Self::All => Self::Attention,
-            Self::Attention => Self::Working,
-            Self::Working => Self::Idle,
-            Self::Idle => Self::All,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部",
-            Self::Attention => "需关注",
-            Self::Working => "运行中",
-            Self::Idle => "空闲",
-        }
-    }
-
-    pub fn matches(self, state: ConversationState) -> bool {
-        match self {
-            Self::All => true,
-            Self::Attention => matches!(
-                state,
-                ConversationState::AwaitingApproval | ConversationState::Error
-            ),
-            Self::Working => state == ConversationState::Working,
-            Self::Idle => matches!(state, ConversationState::Idle | ConversationState::Unknown),
-        }
-    }
+#[derive(Debug, Clone)]
+pub enum TriageRow<'a> {
+    Header {
+        bucket: TriageBucket,
+        count: usize,
+        collapsed: bool,
+    },
+    Item(&'a ConversationSummary),
 }
 
 enum BgUpdate {
@@ -71,6 +51,7 @@ enum BgUpdate {
         block_id: String,
         result: Result<InspectResponse>,
     },
+    History(Result<HistorySearchResponse>),
 }
 
 struct TerminalGuard;
@@ -92,29 +73,65 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Interactive embedded Rex Hub live dashboard (`rexkit embed-view hub`).
+/// Interactive embedded Orca 4-state triage Hub TUI (`rexkit embed-view hub`).
 pub fn run_embed_hub(session: Option<String>, cfg: Config) -> Result<()> {
+    run_embed_hub_with_view(session, false, cfg)
+}
+
+/// Interactive embedded Hub TUI with option to start directly in FTS5 History Search mode.
+pub fn run_embed_hub_with_view(
+    session: Option<String>,
+    start_history: bool,
+    cfg: Config,
+) -> Result<()> {
     let _term = TerminalGuard::enter()?;
-    let (mut cols, mut rows) = terminal::size().unwrap_or((110, 32));
+    let (mut cols, mut rows) = terminal::size().unwrap_or((110, 34));
 
     let (tx, rx) = mpsc::channel::<BgUpdate>();
+    let mut view = if start_history {
+        ActiveView::History
+    } else {
+        ActiveView::Triage
+    };
+
+    // Triage state
     let mut snapshot: Option<DashboardSnapshot> = None;
     let mut details: HashMap<String, InspectResponse> = HashMap::new();
     let mut loading_details: HashSet<String> = HashSet::new();
-    let mut selected: usize = 0;
-    let mut filter = HubFilterMode::All;
-    let mut status_msg = "正在拉取 Rex 对话态势...".to_string();
+    let mut selected_item_idx: usize = 0;
+    let mut show_idle = false; // Orca rule: Idle collapsed by default; toggle with `i`
+    let mut status_msg = if start_history {
+        "正在索引历史会话...".to_string()
+    } else {
+        "正在拉取 Orca 四态态势...".to_string()
+    };
     let mut last_refresh = Instant::now();
     let refresh_interval = Duration::from_secs(cfg.hub.poll_interval_secs.max(5));
 
-    spawn_snapshot_fetch(cfg.clone(), tx.clone());
+    // History FTS5 search state
+    let mut history_query = String::new();
+    let mut history_editing = start_history;
+    let mut history_results: Vec<HistoryEntry> = Vec::new();
+    let mut history_indexed_total: usize = 0;
+    let mut history_selected: usize = 0;
 
-    draw_hub_screen(
+    spawn_snapshot_fetch(cfg.clone(), tx.clone());
+    if start_history {
+        spawn_history_search(cfg.clone(), String::new(), true, tx.clone());
+    }
+
+    draw_current_view(
+        view,
         snapshot.as_ref(),
         session.as_deref(),
-        filter,
-        selected,
+        show_idle,
+        selected_item_idx,
         &details,
+        &history_query,
+        history_editing,
+        &history_results,
+        history_indexed_total,
+        history_selected,
         &status_msg,
         cols,
         rows,
@@ -123,26 +140,34 @@ pub fn run_embed_hub(session: Option<String>, cfg: Config) -> Result<()> {
     loop {
         let mut dirty = false;
 
-        // Drain async snapshot / detail updates
         while let Ok(msg) = rx.try_recv() {
             dirty = true;
             match msg {
                 BgUpdate::Snapshot(Ok(snap)) => {
                     status_msg = format!(
-                        "已更新 {} · 共 {} 个对话",
+                        "已更新 {} · 需处理:{} 运行:{} 完成:{} 空闲:{}",
                         Local::now().format("%H:%M:%S"),
-                        snap.total
+                        snap.triage_counts.needs_you,
+                        snap.triage_counts.working,
+                        snap.triage_counts.done,
+                        snap.triage_counts.idle
                     );
                     snapshot = Some(snap);
                     last_refresh = Instant::now();
-                    let visible = filtered_conversations(snapshot.as_ref(), session.as_deref(), filter);
+                    let visible = visible_triage_items(snapshot.as_ref(), session.as_deref(), show_idle);
                     if !visible.is_empty() {
-                        selected = selected.min(visible.len() - 1);
-                        let bid = visible[selected].block_id.clone();
-                        let sid = visible[selected].session_id.clone();
-                        maybe_fetch_detail(&cfg, &sid, &bid, &details, &mut loading_details, &tx);
+                        selected_item_idx = selected_item_idx.min(visible.len() - 1);
+                        let item = visible[selected_item_idx];
+                        maybe_fetch_detail(
+                            &cfg,
+                            &item.session_id,
+                            &item.block_id,
+                            &details,
+                            &mut loading_details,
+                            &tx,
+                        );
                     } else {
-                        selected = 0;
+                        selected_item_idx = 0;
                     }
                 }
                 BgUpdate::Snapshot(Err(err)) => {
@@ -155,22 +180,40 @@ pub fn run_embed_hub(session: Option<String>, cfg: Config) -> Result<()> {
                         details.insert(block_id, resp);
                     }
                 }
+                BgUpdate::History(Ok(resp)) => {
+                    history_indexed_total = resp.indexed_total;
+                    history_results = resp.results;
+                    history_selected = history_selected.min(history_results.len().saturating_sub(1));
+                    status_msg = format!(
+                        "历史检索命中 {} 条（共索引 {} 条）",
+                        history_results.len(),
+                        history_indexed_total
+                    );
+                }
+                BgUpdate::History(Err(err)) => {
+                    status_msg = format!("历史检索失败: {err}");
+                }
             }
         }
 
-        // Periodic auto-refresh
-        if last_refresh.elapsed() >= refresh_interval {
+        if view == ActiveView::Triage && last_refresh.elapsed() >= refresh_interval {
             last_refresh = Instant::now();
             spawn_snapshot_fetch(cfg.clone(), tx.clone());
         }
 
         if dirty {
-            draw_hub_screen(
+            draw_current_view(
+                view,
                 snapshot.as_ref(),
                 session.as_deref(),
-                filter,
-                selected,
+                show_idle,
+                selected_item_idx,
                 &details,
+                &history_query,
+                history_editing,
+                &history_results,
+                history_indexed_total,
+                history_selected,
                 &status_msg,
                 cols,
                 rows,
@@ -181,20 +224,18 @@ pub fn run_embed_hub(session: Option<String>, cfg: Config) -> Result<()> {
             continue;
         }
 
-        let visible_len = filtered_conversations(snapshot.as_ref(), session.as_deref(), filter).len();
-
         match event::read()? {
             Event::Resize(nc, nr) => {
                 cols = nc;
                 rows = nr;
             }
-            Event::Mouse(me) => match me.kind {
-                MouseEventKind::ScrollDown if visible_len > 0 => {
-                    selected = (selected + 1).min(visible_len - 1);
-                    if let Some(item) =
-                        filtered_conversations(snapshot.as_ref(), session.as_deref(), filter)
-                            .get(selected)
-                    {
+            Event::Mouse(me) => match (view, me.kind) {
+                (ActiveView::Triage, MouseEventKind::ScrollDown) => {
+                    let visible =
+                        visible_triage_items(snapshot.as_ref(), session.as_deref(), show_idle);
+                    if !visible.is_empty() {
+                        selected_item_idx = (selected_item_idx + 1).min(visible.len() - 1);
+                        let item = visible[selected_item_idx];
                         maybe_fetch_detail(
                             &cfg,
                             &item.session_id,
@@ -205,12 +246,12 @@ pub fn run_embed_hub(session: Option<String>, cfg: Config) -> Result<()> {
                         );
                     }
                 }
-                MouseEventKind::ScrollUp if visible_len > 0 => {
-                    selected = selected.saturating_sub(1);
-                    if let Some(item) =
-                        filtered_conversations(snapshot.as_ref(), session.as_deref(), filter)
-                            .get(selected)
-                    {
+                (ActiveView::Triage, MouseEventKind::ScrollUp) => {
+                    let visible =
+                        visible_triage_items(snapshot.as_ref(), session.as_deref(), show_idle);
+                    if !visible.is_empty() {
+                        selected_item_idx = selected_item_idx.saturating_sub(1);
+                        let item = visible[selected_item_idx];
                         maybe_fetch_detail(
                             &cfg,
                             &item.session_id,
@@ -220,6 +261,12 @@ pub fn run_embed_hub(session: Option<String>, cfg: Config) -> Result<()> {
                             &tx,
                         );
                     }
+                }
+                (ActiveView::History, MouseEventKind::ScrollDown) if !history_results.is_empty() => {
+                    history_selected = (history_selected + 1).min(history_results.len() - 1);
+                }
+                (ActiveView::History, MouseEventKind::ScrollUp) if !history_results.is_empty() => {
+                    history_selected = history_selected.saturating_sub(1);
                 }
                 _ => continue,
             },
@@ -232,107 +279,212 @@ pub fn run_embed_hub(session: Option<String>, cfg: Config) -> Result<()> {
                 if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
                     break;
                 }
-                match code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        if visible_len > 0 {
-                            selected = (selected + 1).min(visible_len - 1);
-                            if let Some(item) = filtered_conversations(
-                                snapshot.as_ref(),
-                                session.as_deref(),
-                                filter,
-                            )
-                            .get(selected)
-                            {
-                                maybe_fetch_detail(
-                                    &cfg,
-                                    &item.session_id,
-                                    &item.block_id,
-                                    &details,
-                                    &mut loading_details,
-                                    &tx,
-                                );
-                            }
+
+                if view == ActiveView::History && history_editing {
+                    match code {
+                        KeyCode::Esc => {
+                            history_editing = false;
                         }
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        if visible_len > 0 {
-                            selected = selected.saturating_sub(1);
-                            if let Some(item) = filtered_conversations(
-                                snapshot.as_ref(),
-                                session.as_deref(),
-                                filter,
-                            )
-                            .get(selected)
-                            {
-                                maybe_fetch_detail(
-                                    &cfg,
-                                    &item.session_id,
-                                    &item.block_id,
-                                    &details,
-                                    &mut loading_details,
-                                    &tx,
-                                );
-                            }
-                        }
-                    }
-                    KeyCode::Char('f') => {
-                        filter = filter.next();
-                        selected = 0;
-                        if let Some(item) =
-                            filtered_conversations(snapshot.as_ref(), session.as_deref(), filter)
-                                .first()
-                        {
-                            maybe_fetch_detail(
-                                &cfg,
-                                &item.session_id,
-                                &item.block_id,
-                                &details,
-                                &mut loading_details,
-                                &tx,
+                        KeyCode::Enter => {
+                            history_editing = false;
+                            status_msg = format!("正在检索 \"{}\"...", history_query);
+                            spawn_history_search(
+                                cfg.clone(),
+                                history_query.clone(),
+                                false,
+                                tx.clone(),
                             );
                         }
+                        KeyCode::Backspace => {
+                            history_query.pop();
+                        }
+                        KeyCode::Char(c) => {
+                            history_query.push(c);
+                        }
+                        _ => continue,
                     }
-                    KeyCode::Char('r') => {
-                        details.clear();
-                        loading_details.clear();
-                        status_msg = "正在刷新...".into();
-                        last_refresh = Instant::now();
-                        spawn_snapshot_fetch(cfg.clone(), tx.clone());
-                    }
-                    KeyCode::Enter => {
-                        if let Some(item) =
-                            filtered_conversations(snapshot.as_ref(), session.as_deref(), filter)
-                                .get(selected)
-                        {
-                            match RexClient::new().focus_block(&item.session_id, &item.block_id) {
-                                Ok(()) => status_msg = format!("已跳转到 {}", item.label),
-                                Err(err) => status_msg = format!("跳转失败: {err}"),
+                } else if view == ActiveView::History {
+                    match code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Esc | KeyCode::Char('h') => {
+                            if start_history && code == KeyCode::Esc {
+                                break;
+                            }
+                            view = ActiveView::Triage;
+                        }
+                        KeyCode::Char('/') => {
+                            history_editing = true;
+                        }
+                        KeyCode::Char('j') | KeyCode::Down if !history_results.is_empty() => {
+                            history_selected = (history_selected + 1).min(history_results.len() - 1);
+                        }
+                        KeyCode::Char('k') | KeyCode::Up if !history_results.is_empty() => {
+                            history_selected = history_selected.saturating_sub(1);
+                        }
+                        KeyCode::Char('r') | KeyCode::Char('R') => {
+                            status_msg = "正在刷新全引擎历史 FTS5 索引...".into();
+                            spawn_history_search(
+                                cfg.clone(),
+                                history_query.clone(),
+                                true,
+                                tx.clone(),
+                            );
+                        }
+                        KeyCode::Enter | KeyCode::Char('S') => {
+                            if let Some(entry) = history_results.get(history_selected) {
+                                let in_split = code == KeyCode::Char('S');
+                                match HubService::new(cfg.clone()).and_then(|svc| {
+                                    svc.history_resume(HistoryResumeRequest {
+                                        session_id: entry.session_id.clone(),
+                                        in_split,
+                                        target_session: session.clone(),
+                                    })
+                                }) {
+                                    Ok(_) => {
+                                        status_msg = format!(
+                                            "已在 Rex 恢复 {} 会话 {}",
+                                            entry.engine,
+                                            truncate_display(&entry.session_id, 16)
+                                        );
+                                    }
+                                    Err(err) => status_msg = format!("恢复失败: {err}"),
+                                }
                             }
                         }
+                        _ => continue,
                     }
-                    KeyCode::Char('w') => {
-                        let opts = PreviewOpenOptions {
-                            mode: Some(PreviewMode::Window),
-                            ..Default::default()
-                        };
-                        match open_hub_dashboard_with_opts(opts, &cfg) {
-                            Ok(_) => status_msg = "已在独立 WKWebView 窗口打开看板".into(),
-                            Err(err) => status_msg = format!("独立窗口打开失败: {err}"),
+                } else {
+                    // ActiveView::Triage
+                    let visible =
+                        visible_triage_items(snapshot.as_ref(), session.as_deref(), show_idle);
+                    match code {
+                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            if !visible.is_empty() {
+                                selected_item_idx = (selected_item_idx + 1).min(visible.len() - 1);
+                                let item = visible[selected_item_idx];
+                                maybe_fetch_detail(
+                                    &cfg,
+                                    &item.session_id,
+                                    &item.block_id,
+                                    &details,
+                                    &mut loading_details,
+                                    &tx,
+                                );
+                            }
                         }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            if !visible.is_empty() {
+                                selected_item_idx = selected_item_idx.saturating_sub(1);
+                                let item = visible[selected_item_idx];
+                                maybe_fetch_detail(
+                                    &cfg,
+                                    &item.session_id,
+                                    &item.block_id,
+                                    &details,
+                                    &mut loading_details,
+                                    &tx,
+                                );
+                            }
+                        }
+                        KeyCode::Char('i') => {
+                            show_idle = !show_idle;
+                            let next_vis = visible_triage_items(
+                                snapshot.as_ref(),
+                                session.as_deref(),
+                                show_idle,
+                            );
+                            selected_item_idx =
+                                selected_item_idx.min(next_vis.len().saturating_sub(1));
+                            status_msg = if show_idle {
+                                "已展开空闲 (Idle) 对话".into()
+                            } else {
+                                "已折叠空闲 (Idle) 对话".into()
+                            };
+                        }
+                        KeyCode::Char('h') => {
+                            view = ActiveView::History;
+                            if history_results.is_empty() {
+                                status_msg = "正在检索全引擎历史会话...".into();
+                                spawn_history_search(
+                                    cfg.clone(),
+                                    history_query.clone(),
+                                    true,
+                                    tx.clone(),
+                                );
+                            }
+                        }
+                        KeyCode::Char('d') => {
+                            if let Some(item) = visible.get(selected_item_idx) {
+                                if let Some(ref cwd) = item.cwd {
+                                    let opts = PreviewOpenOptions {
+                                        mode: Some(PreviewMode::Window),
+                                        session_id: Some(item.session_id.clone()),
+                                        block_id: Some(item.block_id.clone()),
+                                        ..Default::default()
+                                    };
+                                    match open_diff_review_with_opts(
+                                        &PathBuf::from(cwd),
+                                        None,
+                                        Some(&item.label),
+                                        opts,
+                                        &cfg,
+                                    ) {
+                                        Ok(_) => {
+                                            status_msg = format!("已打开 {} 的 Diff 审阅视图", item.label);
+                                        }
+                                        Err(err) => status_msg = format!("打开 Diff 失败: {err}"),
+                                    }
+                                } else {
+                                    status_msg = "当前对话无有效工作目录".into();
+                                }
+                            }
+                        }
+                        KeyCode::Char('r') => {
+                            details.clear();
+                            loading_details.clear();
+                            status_msg = "正在刷新...".into();
+                            last_refresh = Instant::now();
+                            spawn_snapshot_fetch(cfg.clone(), tx.clone());
+                        }
+                        KeyCode::Enter => {
+                            if let Some(item) = visible.get(selected_item_idx) {
+                                match RexClient::new().focus_block(&item.session_id, &item.block_id)
+                                {
+                                    Ok(()) => status_msg = format!("已跳转到 {}", item.label),
+                                    Err(err) => status_msg = format!("跳转失败: {err}"),
+                                }
+                            }
+                        }
+                        KeyCode::Char('w') => {
+                            let opts = PreviewOpenOptions {
+                                mode: Some(PreviewMode::Window),
+                                ..Default::default()
+                            };
+                            match open_hub_dashboard_with_opts(opts, &cfg) {
+                                Ok(_) => status_msg = "已在独立 WKWebView 窗口打开看板".into(),
+                                Err(err) => status_msg = format!("独立窗口打开失败: {err}"),
+                            }
+                        }
+                        _ => continue,
                     }
-                    _ => continue,
                 }
             }
             _ => continue,
         }
 
-        draw_hub_screen(
+        draw_current_view(
+            view,
             snapshot.as_ref(),
             session.as_deref(),
-            filter,
-            selected,
+            show_idle,
+            selected_item_idx,
             &details,
+            &history_query,
+            history_editing,
+            &history_results,
+            history_indexed_total,
+            history_selected,
             &status_msg,
             cols,
             rows,
@@ -346,6 +498,26 @@ fn spawn_snapshot_fetch(cfg: Config, tx: mpsc::Sender<BgUpdate>) {
     thread::spawn(move || {
         let res = HubService::new(cfg).and_then(|svc| svc.dashboard_snapshot());
         let _ = tx.send(BgUpdate::Snapshot(res));
+    });
+}
+
+fn spawn_history_search(
+    cfg: Config,
+    query: String,
+    refresh: bool,
+    tx: mpsc::Sender<BgUpdate>,
+) {
+    thread::spawn(move || {
+        let res = HubService::new(cfg).and_then(|svc| {
+            svc.history_search(HistorySearchRequest {
+                query,
+                agent: None,
+                repo_filter: None,
+                limit: Some(50),
+                refresh,
+            })
+        });
+        let _ = tx.send(BgUpdate::History(res));
     });
 }
 
@@ -381,20 +553,66 @@ fn maybe_fetch_detail(
     });
 }
 
-pub fn filtered_conversations<'a>(
+/// Build the grouped Orca 4-state triage row sequence (`NeedsYou -> Working -> Done -> Idle`),
+/// collapsing `Idle` items behind their header unless `show_idle` is true.
+pub fn build_triage_rows<'a>(
+    conversations: &'a [ConversationSummary],
+    session_filter: Option<&str>,
+    show_idle: bool,
+) -> Vec<TriageRow<'a>> {
+    let filtered: Vec<&ConversationSummary> = conversations
+        .iter()
+        .filter(|c| match session_filter {
+            Some(sf) if !sf.is_empty() => c.session_id == sf || c.session_label == sf,
+            _ => true,
+        })
+        .collect();
+
+    let buckets = [
+        TriageBucket::NeedsYou,
+        TriageBucket::Working,
+        TriageBucket::Done,
+        TriageBucket::Idle,
+    ];
+
+    let mut rows = Vec::new();
+    for bucket in buckets {
+        let items: Vec<&ConversationSummary> = filtered
+            .iter()
+            .copied()
+            .filter(|c| c.triage == bucket)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        let collapsed = bucket == TriageBucket::Idle && !show_idle;
+        rows.push(TriageRow::Header {
+            bucket,
+            count: items.len(),
+            collapsed,
+        });
+        if !collapsed {
+            for item in items {
+                rows.push(TriageRow::Item(item));
+            }
+        }
+    }
+    rows
+}
+
+pub fn visible_triage_items<'a>(
     snapshot: Option<&'a DashboardSnapshot>,
     session_filter: Option<&str>,
-    filter: HubFilterMode,
+    show_idle: bool,
 ) -> Vec<&'a ConversationSummary> {
     let Some(snap) = snapshot else {
         return Vec::new();
     };
-    snap.conversations
-        .iter()
-        .filter(|c| filter.matches(c.state))
-        .filter(|c| match session_filter {
-            Some(sf) if !sf.is_empty() => c.session_id == sf || c.session_label == sf,
-            _ => true,
+    build_triage_rows(&snap.conversations, session_filter, show_idle)
+        .into_iter()
+        .filter_map(|r| match r {
+            TriageRow::Item(c) => Some(c),
+            TriageRow::Header { .. } => None,
         })
         .collect()
 }
@@ -409,11 +627,52 @@ pub fn short_block_suffix(block_id: &str) -> &str {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_hub_screen(
+fn draw_current_view(
+    view: ActiveView,
     snapshot: Option<&DashboardSnapshot>,
     session_filter: Option<&str>,
-    filter: HubFilterMode,
-    selected: usize,
+    show_idle: bool,
+    selected_item_idx: usize,
+    details: &HashMap<String, InspectResponse>,
+    history_query: &str,
+    history_editing: bool,
+    history_results: &[HistoryEntry],
+    history_indexed_total: usize,
+    history_selected: usize,
+    status_msg: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<()> {
+    match view {
+        ActiveView::Triage => draw_triage_screen(
+            snapshot,
+            session_filter,
+            show_idle,
+            selected_item_idx,
+            details,
+            status_msg,
+            cols,
+            rows,
+        ),
+        ActiveView::History => draw_history_screen(
+            history_query,
+            history_editing,
+            history_results,
+            history_indexed_total,
+            history_selected,
+            status_msg,
+            cols,
+            rows,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_triage_screen(
+    snapshot: Option<&DashboardSnapshot>,
+    session_filter: Option<&str>,
+    show_idle: bool,
+    selected_item_idx: usize,
     details: &HashMap<String, InspectResponse>,
     status_msg: &str,
     cols: u16,
@@ -433,49 +692,48 @@ fn draw_hub_screen(
         SetAttribute(Attribute::Bold)
     )?;
     let counts_str = if let Some(s) = snapshot {
+        let idle_flag = if show_idle { "展开" } else { "折叠" };
         format!(
-            " ◎ Rex Hub 态势  [筛选: {}]  全部:{}  确认:{}  报错:{}  运行:{}  空闲:{} ",
-            filter.label(),
-            s.total,
-            s.counts.awaiting_approval,
-            s.counts.error,
-            s.counts.working,
-            s.counts.idle
+            " ◎ Rex Hub 四态分诊  需我处理:{}  运行中:{}  已完成:{}  空闲:{}({})  Runs:{}  Gates:{} ",
+            s.triage_counts.needs_you,
+            s.triage_counts.working,
+            s.triage_counts.done,
+            s.triage_counts.idle,
+            idle_flag,
+            s.runs_summary.len(),
+            s.open_gates.len()
         )
     } else {
-        format!(" ◎ Rex Hub 态势  [筛选: {}]  加载中... ", filter.label())
+        " ◎ Rex Hub 四态分诊  加载中... ".into()
     };
-    let h_line = pad_right(&counts_str, cols_u);
-    write!(out, "{h_line}")?;
+    write!(out, "{}", pad_right(&counts_str, cols_u))?;
     execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
 
-    let items = filtered_conversations(snapshot, session_filter, filter);
-    let selected_item = items.get(selected).copied();
-    let unread_blocks: HashSet<&str> = snapshot
-        .map(|s| {
-            s.recent_interventions
-                .iter()
-                .filter_map(|u| u.block_id.as_deref())
-                .collect()
-        })
+    let triage_rows = snapshot
+        .map(|s| build_triage_rows(&s.conversations, session_filter, show_idle))
         .unwrap_or_default();
+    let visible_items: Vec<&ConversationSummary> = triage_rows
+        .iter()
+        .filter_map(|r| match r {
+            TriageRow::Item(c) => Some(*c),
+            TriageRow::Header { .. } => None,
+        })
+        .collect();
+    let selected_item = visible_items.get(selected_item_idx).copied();
 
-    // Clear body
     for r in 0..body_rows {
         execute!(out, MoveTo(0, (r + 1) as u16), Clear(ClearType::CurrentLine))?;
     }
 
-    if cols >= 92 {
-        // Side-by-side split layout: Left list (46%), Right detail (54%)
-        let left_w = ((cols_u * 46) / 100).clamp(36, 58);
+    if cols >= 94 {
+        let left_w = ((cols_u * 48) / 100).clamp(38, 62);
         let right_x = left_w + 1;
         let right_w = cols_u.saturating_sub(right_x + 1);
 
-        draw_list_pane(
+        draw_triage_list(
             &mut out,
-            &items,
-            selected,
-            &unread_blocks,
+            &triage_rows,
+            selected_item.map(|c| c.block_id.as_str()),
             0,
             1,
             left_w,
@@ -492,6 +750,7 @@ fn draw_hub_screen(
         }
         draw_detail_pane(
             &mut out,
+            snapshot,
             selected_item,
             selected_item.and_then(|it| details.get(&it.block_id)),
             right_x,
@@ -500,12 +759,19 @@ fn draw_hub_screen(
             body_rows,
         )?;
     } else {
-        // Stacked layout for narrow split panes
-        let list_h = (body_rows / 2).max(5);
+        let list_h = (body_rows / 2).max(6);
         let detail_y = 1 + list_h + 1;
         let detail_h = body_rows.saturating_sub(list_h + 1);
 
-        draw_list_pane(&mut out, &items, selected, &unread_blocks, 0, 1, cols_u, list_h)?;
+        draw_triage_list(
+            &mut out,
+            &triage_rows,
+            selected_item.map(|c| c.block_id.as_str()),
+            0,
+            1,
+            cols_u,
+            list_h,
+        )?;
         execute!(
             out,
             MoveTo(0, (1 + list_h) as u16),
@@ -515,6 +781,7 @@ fn draw_hub_screen(
         execute!(out, ResetColor)?;
         draw_detail_pane(
             &mut out,
+            snapshot,
             selected_item,
             selected_item.and_then(|it| details.get(&it.block_id)),
             1,
@@ -528,10 +795,11 @@ fn draw_hub_screen(
     execute!(
         out,
         MoveTo(0, rows.saturating_sub(1)),
+        Clear(ClearType::CurrentLine),
         SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
         SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
     )?;
-    let keys = " [j/k] 选择  [Enter] 跳转Rex  [f] 筛选  [r] 刷新  [w] 独立窗口  [q] 关闭";
+    let keys = " [j/k] 选  [Enter] 跳Rex  [i] 空闲折叠  [h] 历史搜索  [d] Diff  [r] 刷新  [w] 窗口  [q] 关";
     let right_f = format!(" {status_msg} ");
     let fill_f = cols_u.saturating_sub(
         UnicodeWidthStr::width(keys) + UnicodeWidthStr::width(right_f.as_str()),
@@ -549,132 +817,188 @@ fn draw_hub_screen(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_list_pane<W: Write>(
+fn draw_triage_list<W: Write>(
     out: &mut W,
-    items: &[&ConversationSummary],
-    selected: usize,
-    unread_blocks: &HashSet<&str>,
+    triage_rows: &[TriageRow<'_>],
+    selected_block_id: Option<&str>,
     x: usize,
     y: usize,
     width: usize,
     height: usize,
 ) -> Result<()> {
-    if items.is_empty() {
+    if triage_rows.is_empty() {
         execute!(
             out,
             MoveTo((x + 1) as u16, (y + 1) as u16),
             SetForegroundColor(Color::Rgb { r: 130, g: 136, b: 155 })
         )?;
-        write!(out, "暂无匹配对话")?;
+        write!(out, "暂无活跃对话（按 h 搜索历史会话）")?;
         execute!(out, ResetColor)?;
         return Ok(());
     }
 
-    let scroll = if selected >= height {
-        selected + 1 - height
+    let sel_row_idx = selected_block_id
+        .and_then(|sid| {
+            triage_rows.iter().position(|r| match r {
+                TriageRow::Item(c) => c.block_id == sid,
+                TriageRow::Header { .. } => false,
+            })
+        })
+        .unwrap_or(0);
+
+    let scroll = if sel_row_idx >= height {
+        sel_row_idx + 1 - height
     } else {
         0
     };
 
-    for (row_idx, item) in items.iter().skip(scroll).take(height).enumerate() {
-        let abs_idx = scroll + row_idx;
-        let is_sel = abs_idx == selected;
+    for (row_idx, row) in triage_rows.iter().skip(scroll).take(height).enumerate() {
         execute!(out, MoveTo(x as u16, (y + row_idx) as u16))?;
-
-        if is_sel {
-            execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
-        }
-
-        let marker = if is_sel { "▸" } else { " " };
-        let (lamp_color, _) = state_style(item.state);
-        let (eng_tag, eng_color) = engine_badge(item.engine);
-        let branch_str = item
-            .git
-            .as_ref()
-            .and_then(|g| g.branch.as_deref())
-            .map(|b| format!(" ({b})"))
-            .unwrap_or_default();
-        let unread_tag = if unread_blocks.contains(item.block_id.as_str()) {
-            " [新插话]"
-        } else {
-            ""
-        };
-
-        execute!(out, SetForegroundColor(Color::Rgb { r: 137, g: 180, b: 250 }))?;
-        write!(out, "{marker}")?;
-        execute!(out, SetForegroundColor(lamp_color))?;
-        write!(out, "● ")?;
-        execute!(out, SetForegroundColor(eng_color), SetAttribute(Attribute::Bold))?;
-        write!(out, "{eng_tag:<6} ")?;
-        execute!(out, SetAttribute(Attribute::Reset))?;
-
-        let used = 10; // marker(1) + dot(2) + engine(6) + space(1)
-        let rem = width.saturating_sub(used);
-        let unread_w = UnicodeWidthStr::width(unread_tag);
-        let show_unread = !unread_tag.is_empty() && rem >= unread_w + 6;
-        let text_budget = if show_unread {
-            rem.saturating_sub(unread_w)
-        } else {
-            rem
-        };
-
-        let label_clipped = truncate_display(&item.label, text_budget);
-        let label_w = UnicodeWidthStr::width(label_clipped.as_str());
-        let branch_budget = text_budget.saturating_sub(label_w);
-        let branch_clipped = if !branch_str.is_empty() && branch_budget >= 4 {
-            truncate_display(&branch_str, branch_budget)
-        } else {
-            String::new()
-        };
-        let branch_w = UnicodeWidthStr::width(branch_clipped.as_str());
-        let written_w = label_w + branch_w + if show_unread { unread_w } else { 0 };
-        let trailing_pad = rem.saturating_sub(written_w);
-
-        if is_sel {
-            execute!(
-                out,
-                SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }),
-                SetForegroundColor(Color::Rgb { r: 245, g: 247, b: 255 }),
-                SetAttribute(Attribute::Bold)
-            )?;
-        } else {
-            execute!(out, SetForegroundColor(Color::Rgb { r: 220, g: 224, b: 238 }))?;
-        }
-        write!(out, "{label_clipped}")?;
-
-        if !branch_clipped.is_empty() {
-            execute!(out, SetAttribute(Attribute::Reset))?;
-            if is_sel {
-                execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+        match row {
+            TriageRow::Header {
+                bucket,
+                count,
+                collapsed,
+            } => {
+                let (label, color) = triage_bucket_style(*bucket);
+                let arrow = if *collapsed { "▸" } else { "▾" };
+                let hint = if *collapsed { "  (按 i 展开)" } else { "" };
+                let text = format!(" {arrow} {label} ({count}){hint}");
+                execute!(
+                    out,
+                    SetBackgroundColor(Color::Rgb { r: 22, g: 24, b: 32 }),
+                    SetForegroundColor(color),
+                    SetAttribute(Attribute::Bold)
+                )?;
+                write!(out, "{}", pad_right(&text, width))?;
+                execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
             }
-            execute!(out, SetForegroundColor(Color::Rgb { r: 120, g: 130, b: 152 }))?;
-            write!(out, "{branch_clipped}")?;
-        }
+            TriageRow::Item(item) => {
+                let is_sel = selected_block_id == Some(item.block_id.as_str());
+                if is_sel {
+                    execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+                }
 
-        if show_unread {
-            execute!(out, SetAttribute(Attribute::Reset))?;
-            if is_sel {
-                execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
-            }
-            execute!(out, SetForegroundColor(Color::Rgb { r: 240, g: 160, b: 60 }))?;
-            write!(out, "{unread_tag}")?;
-        }
+                let marker = if is_sel { "▸" } else { " " };
+                let (lamp_color, _) = state_style(item.state);
+                let (eng_tag, eng_color) = engine_badge(item.engine);
+                let branch_str = item
+                    .git
+                    .as_ref()
+                    .and_then(|g| g.branch.as_deref())
+                    .map(|b| format!(" ({b})"))
+                    .unwrap_or_default();
 
-        if trailing_pad > 0 {
-            if is_sel {
-                execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+                let badges = build_item_badges(item);
+                let badge_w: usize = badges
+                    .iter()
+                    .map(|(txt, _)| UnicodeWidthStr::width(txt.as_str()) + 1)
+                    .sum();
+
+                execute!(out, SetForegroundColor(Color::Rgb { r: 137, g: 180, b: 250 }))?;
+                write!(out, "{marker}")?;
+                execute!(out, SetForegroundColor(lamp_color))?;
+                write!(out, "● ")?;
+                execute!(out, SetForegroundColor(eng_color), SetAttribute(Attribute::Bold))?;
+                write!(out, "{eng_tag:<6} ")?;
+                execute!(out, SetAttribute(Attribute::Reset))?;
+
+                let used = 10;
+                let rem = width.saturating_sub(used);
+                let show_badges = badge_w > 0 && rem >= badge_w + 6;
+                let text_budget = if show_badges {
+                    rem.saturating_sub(badge_w)
+                } else {
+                    rem
+                };
+
+                let label_clipped = truncate_display(&item.label, text_budget);
+                let label_w = UnicodeWidthStr::width(label_clipped.as_str());
+                let branch_budget = text_budget.saturating_sub(label_w);
+                let branch_clipped = if !branch_str.is_empty() && branch_budget >= 4 {
+                    truncate_display(&branch_str, branch_budget)
+                } else {
+                    String::new()
+                };
+                let branch_w = UnicodeWidthStr::width(branch_clipped.as_str());
+                let written_w = label_w + branch_w + if show_badges { badge_w } else { 0 };
+                let trailing_pad = rem.saturating_sub(written_w);
+
+                if is_sel {
+                    execute!(
+                        out,
+                        SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }),
+                        SetForegroundColor(Color::Rgb { r: 245, g: 247, b: 255 }),
+                        SetAttribute(Attribute::Bold)
+                    )?;
+                } else {
+                    execute!(out, SetForegroundColor(Color::Rgb { r: 220, g: 224, b: 238 }))?;
+                }
+                write!(out, "{label_clipped}")?;
+
+                if !branch_clipped.is_empty() {
+                    execute!(out, SetAttribute(Attribute::Reset))?;
+                    if is_sel {
+                        execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+                    }
+                    execute!(out, SetForegroundColor(Color::Rgb { r: 120, g: 130, b: 152 }))?;
+                    write!(out, "{branch_clipped}")?;
+                }
+
+                if show_badges {
+                    for (txt, col) in &badges {
+                        execute!(out, SetAttribute(Attribute::Reset))?;
+                        if is_sel {
+                            execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+                        }
+                        execute!(out, SetForegroundColor(*col))?;
+                        write!(out, " {txt}")?;
+                    }
+                }
+
+                if trailing_pad > 0 {
+                    if is_sel {
+                        execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+                    }
+                    write!(out, "{}", " ".repeat(trailing_pad))?;
+                }
+                execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
             }
-            write!(out, "{}", " ".repeat(trailing_pad))?;
         }
-        execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
     }
 
     Ok(())
 }
 
+fn build_item_badges(item: &ConversationSummary) -> Vec<(String, Color)> {
+    let mut out = Vec::new();
+    if item.state == ConversationState::AwaitingApproval {
+        out.push(("[待审批]".into(), Color::Rgb { r: 240, g: 160, b: 32 }));
+    } else if item.state == ConversationState::Error {
+        out.push(("[报错]".into(), Color::Rgb { r: 248, g: 81, b: 73 }));
+    }
+    if item.open_gates_count > 0 {
+        out.push((
+            format!("[Gate {}]", item.open_gates_count),
+            Color::Rgb { r: 196, g: 167, b: 255 },
+        ));
+    }
+    if item.has_new_intervention {
+        out.push(("[新插话]".into(), Color::Rgb { r: 250, g: 179, b: 135 }));
+    }
+    if item.unread_mail_count > 0 {
+        out.push((
+            format!("[邮{}]", item.unread_mail_count),
+            Color::Rgb { r: 100, g: 196, b: 255 },
+        ));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_detail_pane<W: Write>(
     out: &mut W,
+    snapshot: Option<&DashboardSnapshot>,
     item: Option<&ConversationSummary>,
     detail: Option<&InspectResponse>,
     x: usize,
@@ -691,6 +1015,7 @@ fn draw_detail_pane<W: Write>(
 
     let mut lines: Vec<(Color, bool, String)> = Vec::new();
     let (state_color, state_label) = state_style(conv.state);
+    let (triage_label, _) = triage_bucket_style(conv.triage);
 
     lines.push((
         Color::Rgb { r: 240, g: 244, b: 255 },
@@ -701,11 +1026,11 @@ fn draw_detail_pane<W: Write>(
         state_color,
         true,
         format!(
-            "● {} · {} · {} ({})",
+            "● {} · {} · {} · {}",
+            triage_label,
             state_label,
             conv.engine.as_str(),
-            conv.session_label,
-            conv.state_reason
+            conv.session_label
         ),
     ));
 
@@ -734,14 +1059,51 @@ fn draw_detail_pane<W: Write>(
         ));
     }
 
-    if let Some(ref osc) = conv.osc_status {
-        let msg = osc.msg.as_deref().or(osc.title.as_deref()).unwrap_or("");
-        if !msg.is_empty() {
-            lines.push((
-                Color::Rgb { r: 196, g: 167, b: 255 },
-                false,
-                format!("OSC:  [{}] {}", osc.state, msg),
-            ));
+    // Orca Task / Checkpoint / Gates
+    if conv.active_task_title.is_some() || conv.task_note.is_some() {
+        let title = conv.active_task_title.as_deref().unwrap_or("");
+        let tid = conv.active_task_id.as_deref().unwrap_or("");
+        lines.push((
+            Color::Rgb { r: 196, g: 167, b: 255 },
+            true,
+            format!("编排任务: {title} ({tid})"),
+        ));
+        if let Some(ref note) = conv.task_note {
+            for wl in wrap_plain(note, width.saturating_sub(2)).into_iter().take(2) {
+                lines.push((Color::Rgb { r: 215, g: 205, b: 245 }, false, format!("  注记: {wl}")));
+            }
+        }
+    }
+
+    if let Some(ref cp) = conv.checkpoint {
+        lines.push((
+            Color::Rgb { r: 100, g: 210, b: 160 },
+            true,
+            format!("Checkpoint [{}]:", cp.card_status),
+        ));
+        for wl in wrap_plain(&cp.comment, width.saturating_sub(2)).into_iter().take(2) {
+            lines.push((Color::Rgb { r: 190, g: 235, b: 210 }, false, format!("  {wl}")));
+        }
+    }
+
+    if let Some(snap) = snapshot {
+        let related_gates: Vec<_> = snap
+            .open_gates
+            .iter()
+            .filter(|g| {
+                conv.active_task_id.as_deref().is_some()
+                    && g.task_id.as_deref() == conv.active_task_id.as_deref()
+            })
+            .collect();
+        if !related_gates.is_empty() {
+            lines.push((Color::Rgb { r: 240, g: 160, b: 32 }, true, "待决议 Gate:".into()));
+            for g in related_gates.into_iter().take(2) {
+                lines.push((
+                    Color::Rgb { r: 250, g: 200, b: 120 },
+                    false,
+                    format!("  ? [{}] {}", g.id, g.question),
+                ));
+            }
         }
     }
 
@@ -803,6 +1165,205 @@ fn draw_detail_pane<W: Write>(
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_history_screen(
+    query: &str,
+    editing: bool,
+    results: &[HistoryEntry],
+    indexed_total: usize,
+    selected: usize,
+    status_msg: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let cols_u = cols as usize;
+    let body_rows = rows.saturating_sub(3) as usize;
+
+    // Header
+    execute!(
+        out,
+        MoveTo(0, 0),
+        SetBackgroundColor(Color::Rgb { r: 28, g: 31, b: 42 }),
+        SetForegroundColor(Color::Rgb { r: 235, g: 240, b: 255 }),
+        SetAttribute(Attribute::Bold)
+    )?;
+    let head = format!(
+        " ⌕ 全引擎历史会话 FTS5 检索  命中:{}  索引总量:{} ",
+        results.len(),
+        indexed_total
+    );
+    write!(out, "{}", pad_right(&head, cols_u))?;
+    execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+
+    // Search input row
+    execute!(
+        out,
+        MoveTo(0, 1),
+        Clear(ClearType::CurrentLine),
+        SetBackgroundColor(if editing {
+            Color::Rgb { r: 38, g: 52, b: 78 }
+        } else {
+            Color::Rgb { r: 24, g: 26, b: 36 }
+        }),
+        SetForegroundColor(Color::Rgb { r: 240, g: 244, b: 255 })
+    )?;
+    let cursor_str = if editing { "▏" } else { "" };
+    let prompt = format!(
+        " 搜索词 (按 / 编辑, Enter 检索): {query}{cursor_str}"
+    );
+    write!(out, "{}", pad_right(&prompt, cols_u))?;
+    execute!(out, ResetColor)?;
+
+    for r in 0..body_rows {
+        execute!(out, MoveTo(0, (r + 2) as u16), Clear(ClearType::CurrentLine))?;
+    }
+
+    if results.is_empty() {
+        execute!(
+            out,
+            MoveTo(2, 3),
+            SetForegroundColor(Color::Rgb { r: 140, g: 148, b: 168 })
+        )?;
+        write!(out, "未找到匹配的历史会话（按 / 输入关键词，或按 R 刷新索引）")?;
+        execute!(out, ResetColor)?;
+    } else {
+        let left_w = if cols >= 94 {
+            ((cols_u * 46) / 100).clamp(36, 56)
+        } else {
+            cols_u
+        };
+        let scroll = if selected >= body_rows {
+            selected + 1 - body_rows
+        } else {
+            0
+        };
+
+        for (i, entry) in results.iter().skip(scroll).take(body_rows).enumerate() {
+            let abs = scroll + i;
+            let is_sel = abs == selected;
+            execute!(out, MoveTo(0, (i + 2) as u16))?;
+            if is_sel {
+                execute!(out, SetBackgroundColor(Color::Rgb { r: 42, g: 56, b: 84 }))?;
+            }
+            let marker = if is_sel { "▸" } else { " " };
+            let eng_upper = entry.engine.to_ascii_uppercase();
+            let date_short = entry.updated_at.get(..10).unwrap_or(&entry.updated_at);
+            let first_line = entry.first_prompt.lines().next().unwrap_or("(无首轮提示)");
+            let row_txt = format!("{marker} {eng_upper:<6} {date_short}  {first_line}");
+            execute!(
+                out,
+                SetForegroundColor(if is_sel {
+                    Color::Rgb { r: 245, g: 247, b: 255 }
+                } else {
+                    Color::Rgb { r: 215, g: 220, b: 235 }
+                })
+            )?;
+            write!(out, "{}", pad_right(&row_txt, left_w))?;
+            execute!(out, ResetColor)?;
+        }
+
+        if cols >= 94
+            && let Some(cur) = results.get(selected)
+        {
+            for r in 0..body_rows {
+                execute!(
+                    out,
+                    MoveTo(left_w as u16, (r + 2) as u16),
+                    SetForegroundColor(Color::Rgb { r: 65, g: 70, b: 86 })
+                )?;
+                write!(out, "│")?;
+                execute!(out, ResetColor)?;
+            }
+            let right_x = left_w + 2;
+            let right_w = cols_u.saturating_sub(right_x + 1);
+            let mut dlines: Vec<(Color, bool, String)> = vec![
+                (
+                    Color::Rgb { r: 240, g: 244, b: 255 },
+                    true,
+                    format!("[{}] {}", cur.engine.to_ascii_uppercase(), cur.session_id),
+                ),
+                (
+                    Color::Rgb { r: 140, g: 148, b: 168 },
+                    false,
+                    format!(
+                        "目录: {}",
+                        cur.cwd.as_deref().map(shorten_home).unwrap_or_else(|| "-".into())
+                    ),
+                ),
+                (
+                    Color::Rgb { r: 137, g: 180, b: 250 },
+                    false,
+                    format!(
+                        "分支: {}  ·  消息数: {}  ·  更新: {}",
+                        cur.branch.as_deref().unwrap_or("-"),
+                        cur.message_count,
+                        cur.updated_at
+                    ),
+                ),
+                (
+                    Color::Rgb { r: 166, g: 227, b: 161 },
+                    false,
+                    format!("恢复命令: {}", cur.resume_command),
+                ),
+                (Color::Rgb { r: 70, g: 75, b: 92 }, false, "─".repeat(right_w.min(60))),
+                (Color::Rgb { r: 250, g: 179, b: 135 }, true, "完整首轮需求 (First Prompt):".into()),
+            ];
+            for wl in wrap_plain(&cur.first_prompt, right_w).into_iter().take(8) {
+                dlines.push((Color::Rgb { r: 230, g: 234, b: 245 }, false, format!("  {wl}")));
+            }
+            if !cur.snippet.is_empty() {
+                dlines.push((Color::Rgb { r: 196, g: 167, b: 255 }, true, "命中片段:".into()));
+                for wl in wrap_plain(&cur.snippet, right_w).into_iter().take(6) {
+                    dlines.push((Color::Rgb { r: 205, g: 210, b: 228 }, false, format!("  {wl}")));
+                }
+            }
+            for (idx, (col, bold, txt)) in dlines.into_iter().take(body_rows).enumerate() {
+                execute!(out, MoveTo(right_x as u16, (idx + 2) as u16), SetForegroundColor(col))?;
+                if bold {
+                    execute!(out, SetAttribute(Attribute::Bold))?;
+                }
+                write!(out, "{}", truncate_display(&txt, right_w))?;
+                execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+            }
+        }
+    }
+
+    // Footer
+    execute!(
+        out,
+        MoveTo(0, rows.saturating_sub(1)),
+        Clear(ClearType::CurrentLine),
+        SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
+        SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
+    )?;
+    let keys = " [/] 搜索  [j/k] 选  [Enter] 新标签恢复  [S] 分屏恢复  [R] 重建索引  [h] 返回看板  [q] 关";
+    let right_f = format!(" {status_msg} ");
+    let fill_f = cols_u.saturating_sub(
+        UnicodeWidthStr::width(keys) + UnicodeWidthStr::width(right_f.as_str()),
+    );
+    write!(
+        out,
+        "{}{}{}",
+        truncate_display(keys, cols_u),
+        " ".repeat(fill_f),
+        truncate_display(&right_f, cols_u.saturating_sub(UnicodeWidthStr::width(keys)))
+    )?;
+    execute!(out, ResetColor)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn triage_bucket_style(bucket: TriageBucket) -> (&'static str, Color) {
+    match bucket {
+        TriageBucket::NeedsYou => ("需我处理 (Needs You)", Color::Rgb { r: 240, g: 160, b: 32 }),
+        TriageBucket::Working => ("运行中 (Working)", Color::Rgb { r: 64, g: 156, b: 255 }),
+        TriageBucket::Done => ("已完成 (Done)", Color::Rgb { r: 63, g: 185, b: 80 }),
+        TriageBucket::Idle => ("空闲 (Idle)", Color::Rgb { r: 130, g: 136, b: 155 }),
+    }
 }
 
 fn state_style(state: ConversationState) -> (Color, &'static str) {
@@ -868,6 +1429,46 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn dummy_conv(id: &str, triage: TriageBucket, state: ConversationState) -> ConversationSummary {
+        ConversationSummary {
+            session_id: "s1".into(),
+            session_label: "main".into(),
+            window_id: "w1".into(),
+            window_label: id.into(),
+            block_id: format!("block:{id}"),
+            label: id.into(),
+            flavor: "com.superlogical.terminal.shell".into(),
+            is_grouped: false,
+            is_active_window: false,
+            is_focused: false,
+            engine: Engine::Claude,
+            state,
+            state_reason: "test".into(),
+            pid: None,
+            candidate_pids: Vec::new(),
+            process_name: None,
+            cwd: None,
+            terminal_title: None,
+            osc_status: None,
+            resume_session_id: None,
+            session_file: None,
+            git: None,
+            model: None,
+            last_user_message: None,
+            last_assistant_summary: None,
+            last_activity_at: None,
+            screen_tail_hint: None,
+            triage,
+            checkpoint: None,
+            active_task_id: None,
+            active_task_title: None,
+            task_note: None,
+            open_gates_count: 0,
+            unread_mail_count: 0,
+            has_new_intervention: false,
+        }
+    }
+
     #[test]
     fn short_block_suffix_extracts_unique_tail() {
         assert_eq!(
@@ -878,16 +1479,41 @@ mod tests {
     }
 
     #[test]
-    fn hub_filter_mode_cycles_and_matches_states() {
-        assert_eq!(HubFilterMode::All.next(), HubFilterMode::Attention);
-        assert_eq!(HubFilterMode::Attention.next(), HubFilterMode::Working);
-        assert_eq!(HubFilterMode::Working.next(), HubFilterMode::Idle);
-        assert_eq!(HubFilterMode::Idle.next(), HubFilterMode::All);
+    fn triage_rows_order_and_collapse_idle_by_default() {
+        let convs = vec![
+            dummy_conv("idle-1", TriageBucket::Idle, ConversationState::Idle),
+            dummy_conv("work-1", TriageBucket::Working, ConversationState::Working),
+            dummy_conv("need-1", TriageBucket::NeedsYou, ConversationState::AwaitingApproval),
+            dummy_conv("done-1", TriageBucket::Done, ConversationState::Idle),
+        ];
 
-        assert!(HubFilterMode::Attention.matches(ConversationState::AwaitingApproval));
-        assert!(HubFilterMode::Attention.matches(ConversationState::Error));
-        assert!(!HubFilterMode::Attention.matches(ConversationState::Working));
-        assert!(HubFilterMode::Working.matches(ConversationState::Working));
-        assert!(HubFilterMode::Idle.matches(ConversationState::Idle));
+        let collapsed = build_triage_rows(&convs, None, false);
+        let item_ids: Vec<&str> = collapsed
+            .iter()
+            .filter_map(|r| match r {
+                TriageRow::Item(c) => Some(c.label.as_str()),
+                _ => None,
+            })
+            .collect();
+        // Idle is collapsed behind its header, order is NeedsYou -> Working -> Done
+        assert_eq!(item_ids, vec!["need-1", "work-1", "done-1"]);
+        assert!(collapsed.iter().any(|r| matches!(
+            r,
+            TriageRow::Header {
+                bucket: TriageBucket::Idle,
+                count: 1,
+                collapsed: true
+            }
+        )));
+
+        let expanded = build_triage_rows(&convs, None, true);
+        let all_ids: Vec<&str> = expanded
+            .iter()
+            .filter_map(|r| match r {
+                TriageRow::Item(c) => Some(c.label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(all_ids, vec!["need-1", "work-1", "done-1", "idle-1"]);
     }
 }

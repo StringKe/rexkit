@@ -279,11 +279,44 @@ fn build_embed_command(
         PreviewRequest::HubDashboard { session_id, .. } => {
             let mut cmd = vec![exe.to_string(), "embed-view".into(), "hub".into()];
             if let Some(sid) = session_id.as_deref().filter(|s| !s.is_empty()) {
-                // Only filter if caller explicitly narrowed to a session? Keep all sessions by default
                 let _ = sid;
             }
             let _ = &mut cmd;
             Ok(("hub-dashboard".into(), cmd, None))
+        }
+        PreviewRequest::DiffReview {
+            path,
+            base_ref,
+            target_agent,
+            title,
+            ..
+        } => {
+            let abs = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let resolved_title = title.clone().unwrap_or_else(|| {
+                let name = abs
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Diff");
+                format!("Diff · {name}")
+            });
+            let mut cmd = vec![
+                exe.to_string(),
+                "embed-view".into(),
+                "diff".into(),
+                abs.to_string_lossy().into_owned(),
+                "--title".into(),
+                resolved_title.clone(),
+            ];
+            if let Some(base) = base_ref.as_deref().filter(|s| !s.is_empty()) {
+                cmd.push("--base".into());
+                cmd.push(base.to_string());
+            }
+            if let Some(target) = target_agent.as_deref().filter(|s| !s.is_empty()) {
+                cmd.push("--target-agent".into());
+                cmd.push(target.to_string());
+            }
+            let cwd = Some(abs.to_string_lossy().into_owned());
+            Ok((format!("diff:{resolved_title}"), cmd, cwd))
         }
         PreviewRequest::Focus => Err(anyhow!("Focus request is window-only")),
     }

@@ -309,7 +309,7 @@
 
     const tab = {
       id: payload.id,
-      mode: payload.mode, // "markdown_file" | "markdown_content" | "mermaid" | "hub_dashboard"
+      mode: payload.mode, // "markdown_file" | "markdown_content" | "mermaid" | "hub_dashboard" | "diff_review"
       title: payload.title || "Preview",
       path: payload.path || null,
       anchor: payload.anchor || null,
@@ -323,11 +323,22 @@
       showSource: false,
       lastSvg: "",
       lastError: null,
-      // Hub state
+      // Hub state (Orca 4-state triage + FTS5 History)
       hubSnapshot: payload.snapshot || null,
       hubError: null,
-      hubFilter: "all",
+      hubSubView: "triage", // "triage" | "history"
+      hubShowIdle: false,
       hubQuery: "",
+      hubHistory: null,
+      hubHistoryQuery: "",
+      hubHistoryAgent: "all",
+      // Diff Review state
+      baseRef: payload.base_ref || null,
+      diffTargetAgent: payload.target_agent || "",
+      diffSnapshot: payload.diff_snapshot || null,
+      diffError: null,
+      diffSelectedFile: 0,
+      diffComposer: null, // { filePath, startLine, endLine, comment }
       // Scroll state
       scrollTop: 0,
     };
@@ -339,6 +350,8 @@
     if (tab.mode === "hub_dashboard") {
       requestHubRefresh(tab.id);
       ensureHubAutoRefresh(tab.id);
+    } else if (tab.mode === "diff_review" && !tab.diffSnapshot && tab.path) {
+      requestDiffRefresh(tab);
     } else if (tab.anchor) {
       setTimeout(() => scrollToAnchor(tab, tab.anchor), 80);
     }
@@ -391,6 +404,16 @@
     postIpc({ type: "hub_refresh", tab_id: tabId });
   }
 
+  function requestDiffRefresh(tab) {
+    if (!tab || !tab.path) return;
+    postIpc({
+      type: "diff_refresh",
+      tab_id: tab.id,
+      path: tab.path,
+      base_ref: tab.baseRef || null,
+    });
+  }
+
   // --- Rendering Shell ---
   function renderAll() {
     renderTabbar();
@@ -423,6 +446,9 @@
       } else if (tab.mode === "hub_dashboard") {
         badge.className = "tab-badge hub";
         badge.textContent = "◎";
+      } else if (tab.mode === "diff_review") {
+        badge.className = "tab-badge diff";
+        badge.textContent = "±";
       } else {
         badge.className = "tab-badge md";
         badge.textContent = "M";
@@ -463,9 +489,10 @@
 
   function makeBtn(label, onClick, opts = {}) {
     const btn = document.createElement("button");
-    btn.className = `tb-btn${opts.active ? " active" : ""}${opts.iconOnly ? " icon-only" : ""}`;
+    btn.className = `tb-btn${opts.active ? " active" : ""}${opts.primary ? " primary" : ""}${opts.iconOnly ? " icon-only" : ""}`;
     btn.textContent = label;
     if (opts.title) btn.title = opts.title;
+    if (opts.disabled) btn.disabled = true;
     btn.addEventListener("click", onClick);
     return btn;
   }
@@ -532,16 +559,159 @@
       els.toolbarRight.appendChild(makeBtn("导出 SVG", () => exportMermaidSvg(tab)));
       els.toolbarRight.appendChild(makeBtn("导出 PNG", () => exportMermaidPng(tab)));
     } else if (tab.mode === "hub_dashboard") {
+      const subtabs = document.createElement("div");
+      subtabs.className = "hub-subtabs";
+      const triageBtn = document.createElement("button");
+      triageBtn.className = `hub-subtab${tab.hubSubView === "triage" ? " active" : ""}`;
+      triageBtn.textContent = "四态分诊";
+      triageBtn.addEventListener("click", () => {
+        tab.hubSubView = "triage";
+        renderToolbar();
+        renderHubView(tab);
+      });
+      const histBtn = document.createElement("button");
+      histBtn.className = `hub-subtab${tab.hubSubView === "history" ? " active" : ""}`;
+      histBtn.textContent = "历史会话检索";
+      histBtn.addEventListener("click", () => {
+        tab.hubSubView = "history";
+        renderToolbar();
+        renderHubView(tab);
+        if (!tab.hubHistory) {
+          postIpc({
+            type: "hub_search_history",
+            tab_id: tab.id,
+            query: tab.hubHistoryQuery || "",
+            agent: tab.hubHistoryAgent === "all" ? null : tab.hubHistoryAgent,
+            refresh: true,
+          });
+        }
+      });
+      subtabs.appendChild(triageBtn);
+      subtabs.appendChild(histBtn);
+      els.toolbarLeft.appendChild(subtabs);
+
       els.toolbarLeft.appendChild(
         makeBtn("刷新", () => {
-          requestHubRefresh(tab.id);
-          showToast("正在刷新对话态势...");
+          if (tab.hubSubView === "history") {
+            postIpc({
+              type: "hub_search_history",
+              tab_id: tab.id,
+              query: tab.hubHistoryQuery || "",
+              agent: tab.hubHistoryAgent === "all" ? null : tab.hubHistoryAgent,
+              refresh: true,
+            });
+            showToast("正在重建全引擎历史索引...");
+          } else {
+            requestHubRefresh(tab.id);
+            showToast("正在刷新对话态势...");
+          }
         }, { title: "手动刷新 (⌘R)" })
       );
+
+      if (tab.hubSubView === "triage") {
+        els.toolbarLeft.appendChild(
+          makeBtn(tab.hubShowIdle ? "隐藏空闲" : "显示空闲", () => {
+            tab.hubShowIdle = !tab.hubShowIdle;
+            renderToolbar();
+            renderHubView(tab);
+          }, { active: tab.hubShowIdle, title: "折叠/展开 Idle 空闲对话" })
+        );
+      }
+
       const pill = document.createElement("span");
       pill.className = "tb-status-pill";
       pill.textContent = tab.updatedAt ? `更新于 ${tab.updatedAt} · 每 15s 自动刷新` : "加载中...";
       els.toolbarCenter.appendChild(pill);
+    } else if (tab.mode === "diff_review") {
+      els.toolbarLeft.appendChild(
+        makeBtn("刷新 Diff", () => {
+          requestDiffRefresh(tab);
+          showToast("正在刷新 Git Diff...");
+        }, { title: "重新扫描 Git 差异与批注" })
+      );
+
+      const snap = tab.diffSnapshot;
+      if (snap) {
+        const pill = document.createElement("span");
+        pill.className = "tb-status-pill";
+        pill.textContent = `${snap.branch || "HEAD"} vs ${snap.base_ref} · +${snap.total_additions} -${snap.total_deletions}`;
+        els.toolbarCenter.appendChild(pill);
+
+        const openAnns = (snap.annotations || []).filter((a) => !a.resolved);
+        const agents = snap.active_agents || [];
+
+        if (!state.standalone) {
+          const sel = document.createElement("select");
+          sel.className = "history-select";
+          sel.style.height = "26px";
+          sel.title = "选择接收批量批注的目标 Agent";
+
+          const optsList = [];
+          for (const ag of agents) {
+            optsList.push({ value: ag.block_id || ag.label, label: `${ag.label} (${ag.engine})` });
+          }
+          if (tab.diffTargetAgent && !optsList.some((o) => o.value === tab.diffTargetAgent)) {
+            optsList.unshift({ value: tab.diffTargetAgent, label: tab.diffTargetAgent });
+          }
+          if (!optsList.length) {
+            optsList.push({ value: "", label: "无同目录活跃 Agent" });
+          }
+          if (!tab.diffTargetAgent && optsList[0].value) {
+            tab.diffTargetAgent = optsList[0].value;
+          }
+          for (const opt of optsList) {
+            const el = document.createElement("option");
+            el.value = opt.value;
+            el.textContent = opt.label;
+            if (opt.value === tab.diffTargetAgent) el.selected = true;
+            sel.appendChild(el);
+          }
+          sel.addEventListener("change", () => {
+            tab.diffTargetAgent = sel.value;
+          });
+          els.toolbarRight.appendChild(sel);
+
+          els.toolbarRight.appendChild(
+            makeBtn(
+              `批量发给 Agent (${openAnns.length})`,
+              () => {
+                if (!openAnns.length) {
+                  showToast("当前没有未解决的批注", "error");
+                  return;
+                }
+                const target = tab.diffTargetAgent || (agents[0] && (agents[0].block_id || agents[0].label)) || "";
+                if (!target) {
+                  showToast("请先指定同目录运行中的目标 Agent", "error");
+                  return;
+                }
+                postIpc({
+                  type: "diff_send_batch",
+                  tab_id: tab.id,
+                  repo_root: snap.repo_root,
+                  target_agent: target,
+                  resolve_after_send: true,
+                  base_ref: tab.baseRef || null,
+                });
+              },
+              { primary: true, disabled: openAnns.length === 0 }
+            )
+          );
+
+          if ((snap.annotations || []).some((a) => a.resolved)) {
+            els.toolbarRight.appendChild(
+              makeBtn("清理已解决", () => {
+                postIpc({
+                  type: "diff_annotate_clear",
+                  tab_id: tab.id,
+                  repo_root: snap.repo_root,
+                  resolved_only: true,
+                  base_ref: tab.baseRef || null,
+                });
+              })
+            );
+          }
+        }
+      }
     }
 
     const div = document.createElement("div");
@@ -581,6 +751,8 @@
       renderMermaidView(tab);
     } else if (tab.mode === "hub_dashboard") {
       renderHubView(tab);
+    } else if (tab.mode === "diff_review") {
+      renderDiffView(tab);
     }
   }
 
@@ -1209,7 +1381,17 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  // --- Hub Dashboard View ---
+  // --- Hub Dashboard View (Orca 4-State Triage + FTS5 History) ---
+  function inferTriage(raw, stateVal) {
+    if (raw.triage) return String(raw.triage).toLowerCase();
+    if (stateVal === "awaiting_approval" || stateVal === "error" || (raw.open_gates_count || 0) > 0) {
+      return "needs_you";
+    }
+    if (stateVal === "working") return "working";
+    if (raw.has_new_intervention) return "done";
+    return "idle";
+  }
+
   function normalizeHubItems(snapshot) {
     if (!snapshot) return [];
     const list =
@@ -1220,6 +1402,7 @@
       (Array.isArray(snapshot) ? snapshot : []);
     return list.map((raw) => {
       const stateVal = String(raw.state || raw.status || "idle").toLowerCase();
+      const triage = inferTriage(raw, stateVal);
       const engine = String(raw.engine || raw.app || raw.program || "shell").toLowerCase();
       const title =
         raw.label ||
@@ -1246,14 +1429,7 @@
         ((stateVal === "awaiting_approval" || stateVal === "error")
           ? (raw.screen_tail_hint || statusMsg || raw.state_reason || "")
           : "");
-      const lastUser =
-        raw.last_user_message ||
-        raw.latest_user_input ||
-        (Array.isArray(raw.recent_user_turns) && raw.recent_user_turns.length
-          ? (typeof raw.recent_user_turns[raw.recent_user_turns.length - 1] === "string"
-              ? raw.recent_user_turns[raw.recent_user_turns.length - 1]
-              : raw.recent_user_turns[raw.recent_user_turns.length - 1].text || "")
-          : "");
+      const lastUser = raw.last_user_message || raw.latest_user_input || "";
       const lastAssistant = raw.last_assistant_summary || raw.summary || "";
       const model = raw.model || "";
       return {
@@ -1265,6 +1441,7 @@
         windowLabel,
         engine,
         state: stateVal,
+        triage,
         branch,
         dirty,
         cwd,
@@ -1273,16 +1450,16 @@
         lastUser,
         lastAssistant,
         model,
+        checkpoint: raw.checkpoint || null,
+        activeTaskId: raw.active_task_id || null,
+        activeTaskTitle: raw.active_task_title || null,
+        taskNote: raw.task_note || null,
+        openGatesCount: raw.open_gates_count || 0,
+        unreadMailCount: raw.unread_mail_count || 0,
+        hasNewIntervention: Boolean(raw.has_new_intervention),
         updatedAt: raw.last_activity_at || raw.updated_at || (osc && osc.updated_at) || "",
       };
     });
-  }
-
-  function hubStateOrder(s) {
-    if (s === "awaiting_approval") return 0;
-    if (s === "error") return 1;
-    if (s === "working") return 2;
-    return 3;
   }
 
   function hubStateLabel(s) {
@@ -1302,6 +1479,12 @@
     const container = document.createElement("div");
     container.className = "hub-layout";
 
+    if (tab.hubSubView === "history") {
+      renderHubHistorySubView(container, tab);
+      els.workspace.appendChild(container);
+      return;
+    }
+
     if (tab.hubError) {
       container.innerHTML = `
         <div class="empty-state">
@@ -1314,13 +1497,14 @@
     }
 
     const items = normalizeHubItems(tab.hubSnapshot);
-    items.sort((a, b) => hubStateOrder(a.state) - hubStateOrder(b.state) || a.title.localeCompare(b.title));
+    const openGates = (tab.hubSnapshot && tab.hubSnapshot.open_gates) || [];
+    const runs = (tab.hubSnapshot && tab.hubSnapshot.runs_summary) || [];
 
-    const counts = {
-      all: items.length,
-      attention: items.filter((i) => i.state === "awaiting_approval" || i.state === "error").length,
-      working: items.filter((i) => i.state === "working").length,
-      idle: items.filter((i) => i.state !== "awaiting_approval" && i.state !== "error" && i.state !== "working").length,
+    const buckets = {
+      needs_you: items.filter((i) => i.triage === "needs_you"),
+      working: items.filter((i) => i.triage === "working"),
+      done: items.filter((i) => i.triage === "done"),
+      idle: items.filter((i) => i.triage === "idle"),
     };
 
     const headerBar = document.createElement("div");
@@ -1328,142 +1512,714 @@
 
     const stats = document.createElement("div");
     stats.className = "hub-stats";
-
-    const filters = [
-      { key: "all", label: `全部 ${counts.all}` },
-      { key: "attention", label: `需关注 ${counts.attention}` },
-      { key: "working", label: `运行中 ${counts.working}` },
-      { key: "idle", label: `空闲 ${counts.idle}` },
+    const summaryChips = [
+      { label: `需我处理 ${buckets.needs_you.length}`, cls: buckets.needs_you.length ? "active" : "" },
+      { label: `运行中 ${buckets.working.length}`, cls: "" },
+      { label: `已完成 ${buckets.done.length}`, cls: "" },
+      { label: `空闲 ${buckets.idle.length} (${tab.hubShowIdle ? "已展开" : "已折叠"})`, cls: "", toggleIdle: true },
     ];
-
-    for (const f of filters) {
+    if (runs.length) {
+      summaryChips.push({ label: `Runs ${runs.length}`, cls: "" });
+    }
+    for (const c of summaryChips) {
       const chip = document.createElement("button");
-      chip.className = `hub-stat-chip${tab.hubFilter === f.key ? " active" : ""}`;
-      chip.textContent = f.label;
-      chip.addEventListener("click", () => {
-        tab.hubFilter = f.key;
-        renderHubView(tab);
-      });
+      chip.className = `hub-stat-chip${c.cls ? " " + c.cls : ""}`;
+      chip.textContent = c.label;
+      if (c.toggleIdle) {
+        chip.addEventListener("click", () => {
+          tab.hubShowIdle = !tab.hubShowIdle;
+          renderToolbar();
+          renderHubView(tab);
+        });
+      }
       stats.appendChild(chip);
     }
 
     const search = document.createElement("input");
     search.className = "hub-search";
     search.type = "search";
-    search.placeholder = "筛选标签 / 分支 / 引擎...";
+    search.placeholder = "筛选标签 / 分支 / 引擎 / 任务...";
     search.value = tab.hubQuery || "";
     search.addEventListener("input", () => {
       tab.hubQuery = search.value;
-      renderHubGrid(grid, items, tab);
+      renderTriageSections(sectionsHost, items, tab);
     });
 
     headerBar.appendChild(stats);
     headerBar.appendChild(search);
     container.appendChild(headerBar);
 
-    const grid = document.createElement("div");
-    grid.className = "hub-grid";
-    renderHubGrid(grid, items, tab);
-    container.appendChild(grid);
+    // Open Gates action banner
+    if (openGates.length > 0 && !state.standalone) {
+      const banner = document.createElement("div");
+      banner.className = "hub-gate-banner";
+      const title = document.createElement("div");
+      title.style.fontWeight = "650";
+      title.style.color = "var(--amber)";
+      title.textContent = `待决议决策门 (${openGates.length})`;
+      banner.appendChild(title);
+
+      for (const gate of openGates) {
+        const row = document.createElement("div");
+        row.className = "hub-gate-item";
+        const q = document.createElement("div");
+        q.innerHTML = `<strong>${escapeHtml(gate.id)}</strong> · ${escapeHtml(gate.question)}`;
+        row.appendChild(q);
+
+        const acts = document.createElement("div");
+        acts.className = "hub-gate-actions";
+        const opts = Array.isArray(gate.options) && gate.options.length ? gate.options : ["approve", "reject"];
+        for (const opt of opts.slice(0, 4)) {
+          const btn = document.createElement("button");
+          btn.className = "hub-link-btn";
+          btn.textContent = opt;
+          btn.addEventListener("click", () => {
+            postIpc({
+              type: "hub_resolve_gate",
+              tab_id: tab.id,
+              gate_id: gate.id,
+              resolution: opt,
+            });
+          });
+          acts.appendChild(btn);
+        }
+        row.appendChild(acts);
+        banner.appendChild(row);
+      }
+      container.appendChild(banner);
+    }
+
+    const sectionsHost = document.createElement("div");
+    renderTriageSections(sectionsHost, items, tab);
+    container.appendChild(sectionsHost);
 
     els.workspace.appendChild(container);
   }
 
-  function renderHubGrid(grid, items, tab) {
-    grid.innerHTML = "";
+  function renderTriageSections(host, items, tab) {
+    host.innerHTML = "";
     const q = (tab.hubQuery || "").trim().toLowerCase();
     const filtered = items.filter((item) => {
-      if (tab.hubFilter === "attention" && item.state !== "awaiting_approval" && item.state !== "error") return false;
-      if (tab.hubFilter === "working" && item.state !== "working") return false;
-      if (tab.hubFilter === "idle" && (item.state === "awaiting_approval" || item.state === "error" || item.state === "working")) return false;
-      if (q) {
-        const hay = `${item.title} ${item.session} ${item.engine} ${item.branch} ${item.cwd} ${item.lastUser} ${item.blocker}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+      if (!q) return true;
+      const hay = `${item.title} ${item.session} ${item.engine} ${item.branch} ${item.cwd} ${item.lastUser} ${item.blocker} ${item.taskNote || ""} ${(item.checkpoint && item.checkpoint.comment) || ""}`.toLowerCase();
+      return hay.includes(q);
     });
 
     if (!filtered.length) {
-      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1"><div class="empty-sub">${tab.hubSnapshot ? "没有匹配的活跃对话" : "正在拉取 Rex 对话态势..."}</div></div>`;
+      host.innerHTML = `<div class="empty-state"><div class="empty-sub">${tab.hubSnapshot ? "没有匹配的活跃对话" : "正在拉取 Rex 四态态势..."}</div></div>`;
       return;
     }
 
-    for (const item of filtered) {
-      const card = document.createElement("div");
-      card.className = `hub-card state-${item.state}`;
-      card.title = "点击跳转到对应 Rex 标签";
+    const defs = [
+      { key: "needs_you", title: "需我处理 (Needs You)" },
+      { key: "working", title: "运行中 (Working)" },
+      { key: "done", title: "已完成 (Done)" },
+      { key: "idle", title: "空闲 (Idle)", collapsible: true },
+    ];
 
-      card.addEventListener("click", () => {
-        if (item.session_id && item.block_id) {
-          postIpc({ type: "hub_focus", session_id: item.session_id, block_id: item.block_id });
-          showToast(`已跳转到 ${item.title}`);
+    for (const def of defs) {
+      const group = filtered.filter((i) => i.triage === def.key);
+      if (!group.length) continue;
+
+      const section = document.createElement("section");
+      section.className = "triage-section";
+
+      const collapsed = Boolean(def.collapsible && !tab.hubShowIdle);
+      const head = document.createElement("div");
+      head.className = `triage-section-head ${def.key}${def.collapsible ? " clickable" : ""}`;
+      head.innerHTML = `<span>${collapsed ? "▸" : "▾"} ${def.title} (${group.length})</span>${def.collapsible ? `<span style="font-weight:400;font-size:11.5px">${collapsed ? "点击展开" : "点击折叠"}</span>` : ""}`;
+      if (def.collapsible) {
+        head.addEventListener("click", () => {
+          tab.hubShowIdle = !tab.hubShowIdle;
+          renderToolbar();
+          renderTriageSections(host, items, tab);
+        });
+      }
+      section.appendChild(head);
+
+      if (!collapsed) {
+        const grid = document.createElement("div");
+        grid.className = "hub-grid";
+        for (const item of group) {
+          grid.appendChild(buildHubCard(item));
         }
-      });
+        section.appendChild(grid);
+      }
 
-      const top = document.createElement("div");
-      top.className = "hub-card-top";
-      top.innerHTML = `
-        <div>
-          <div class="hub-card-title">${escapeHtml(item.title)}</div>
-          <div class="hub-card-session">${escapeHtml([item.session, item.windowLabel !== item.title ? item.windowLabel : ""].filter(Boolean).join(" / "))}</div>
-        </div>
+      host.appendChild(section);
+    }
+  }
+
+  function buildHubCard(item) {
+    const card = document.createElement("div");
+    card.className = `hub-card triage-${item.triage} state-${item.state}`;
+    card.title = "点击跳转到对应 Rex 标签";
+
+    card.addEventListener("click", () => {
+      if (item.session_id && item.block_id) {
+        postIpc({ type: "hub_focus", session_id: item.session_id, block_id: item.block_id });
+        showToast(`已跳转到 ${item.title}`);
+      }
+    });
+
+    const top = document.createElement("div");
+    top.className = "hub-card-top";
+    top.innerHTML = `
+      <div>
+        <div class="hub-card-title">${escapeHtml(item.title)}</div>
+        <div class="hub-card-session">${escapeHtml([item.session, item.windowLabel !== item.title ? item.windowLabel : ""].filter(Boolean).join(" / "))}</div>
+      </div>
+      <div class="hub-badges">
+        <span class="engine-pill ${escapeHtml(item.engine)}">${escapeHtml(item.engine)}</span>
+        <span class="status-pill ${escapeHtml(item.state)}"><span class="status-dot"></span>${hubStateLabel(item.state)}</span>
+      </div>
+    `;
+    card.appendChild(top);
+
+    // Meta line without garbled glyphs
+    if (item.branch || item.cwd) {
+      const meta = document.createElement("div");
+      meta.className = "hub-card-meta";
+      const parts = [];
+      if (item.branch) {
+        parts.push(`<span>(${escapeHtml(item.branch)}${item.dirty > 0 ? ` *${item.dirty}` : ""})</span>`);
+      }
+      if (item.cwd) {
+        parts.push(`<span>${escapeHtml(shortenCwd(item.cwd))}</span>`);
+      }
+      meta.innerHTML = parts.join("");
+      card.appendChild(meta);
+    }
+
+    // Orca action badges
+    const tags = [];
+    if (item.state === "awaiting_approval") tags.push(`<span class="hub-mini-tag warn">待审批</span>`);
+    if (item.openGatesCount > 0) tags.push(`<span class="hub-mini-tag gate">Gate ${item.openGatesCount}</span>`);
+    if (item.hasNewIntervention) tags.push(`<span class="hub-mini-tag warn">新插话</span>`);
+    if (item.unreadMailCount > 0) tags.push(`<span class="hub-mini-tag info">未读邮件 ${item.unreadMailCount}</span>`);
+    if (item.checkpoint && item.checkpoint.card_status) {
+      tags.push(`<span class="hub-mini-tag ok">Checkpoint: ${escapeHtml(item.checkpoint.card_status)}</span>`);
+    }
+    if (tags.length) {
+      const row = document.createElement("div");
+      row.className = "hub-tag-row";
+      row.innerHTML = tags.join("");
+      card.appendChild(row);
+    }
+
+    if (item.blocker || item.state === "awaiting_approval" || item.state === "error") {
+      const text = item.blocker || item.statusMsg || (item.state === "awaiting_approval" ? "检测到确认框，等待人工确认" : "检测到异常或拦截");
+      const box = document.createElement("div");
+      box.className = `hub-blocker${item.state === "error" ? " is-error" : ""}`;
+      box.textContent = text;
+      card.appendChild(box);
+    }
+
+    if (item.activeTaskTitle || item.taskNote) {
+      const box = document.createElement("div");
+      box.className = "hub-snippet";
+      box.innerHTML = `<div class="hub-snippet-label">编排任务 ${escapeHtml(item.activeTaskId || "")}</div>${escapeHtml([item.activeTaskTitle, item.taskNote].filter(Boolean).join(" — "))}`;
+      card.appendChild(box);
+    }
+
+    if (item.checkpoint && item.checkpoint.comment) {
+      const box = document.createElement("div");
+      box.className = "hub-snippet";
+      box.innerHTML = `<div class="hub-snippet-label">最新 Checkpoint</div>${escapeHtml(item.checkpoint.comment.slice(0, 180))}`;
+      card.appendChild(box);
+    }
+
+    if (item.lastUser) {
+      const box = document.createElement("div");
+      box.className = "hub-snippet";
+      box.innerHTML = `<div class="hub-snippet-label">最近用户插话</div>${escapeHtml(item.lastUser.slice(0, 180))}`;
+      card.appendChild(box);
+    }
+
+    if (item.lastAssistant) {
+      const box = document.createElement("div");
+      box.className = "hub-snippet";
+      box.innerHTML = `<div class="hub-snippet-label">最新结论</div>${escapeHtml(item.lastAssistant.slice(0, 180))}`;
+      card.appendChild(box);
+    }
+
+    const foot = document.createElement("div");
+    foot.className = "hub-card-foot";
+    const shortBlockId = item.block_id.replace(/^block:/, "").slice(-8);
+    const footLeft = [item.model, shortBlockId].filter(Boolean).join(" · ");
+    const leftSpan = document.createElement("span");
+    leftSpan.textContent = footLeft;
+    foot.appendChild(leftSpan);
+
+    const acts = document.createElement("div");
+    acts.className = "hub-card-foot-actions";
+    if (item.cwd && !state.standalone) {
+      const diffBtn = document.createElement("button");
+      diffBtn.className = "hub-link-btn";
+      diffBtn.textContent = "审阅 Diff";
+      diffBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        postIpc({
+          type: "open_diff_tab",
+          path: item.cwd,
+          target_agent: item.block_id || item.title,
+        });
+      });
+      acts.appendChild(diffBtn);
+    }
+    const jumpSpan = document.createElement("span");
+    jumpSpan.textContent = "跳转 Rex →";
+    acts.appendChild(jumpSpan);
+    foot.appendChild(acts);
+
+    card.appendChild(foot);
+    return card;
+  }
+
+  function renderHubHistorySubView(container, tab) {
+    const controls = document.createElement("div");
+    controls.className = "history-controls";
+
+    const input = document.createElement("input");
+    input.className = "history-search-input";
+    input.type = "search";
+    input.placeholder = "全文检索全部历史对话（Claude / AGY / Codex / OpenCode），按 Enter 搜索...";
+    input.value = tab.hubHistoryQuery || "";
+
+    const triggerSearch = (refresh = false) => {
+      tab.hubHistoryQuery = input.value;
+      postIpc({
+        type: "hub_search_history",
+        tab_id: tab.id,
+        query: tab.hubHistoryQuery,
+        agent: tab.hubHistoryAgent === "all" ? null : tab.hubHistoryAgent,
+        refresh,
+      });
+    };
+
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") triggerSearch(false);
+    });
+
+    const agentSel = document.createElement("select");
+    agentSel.className = "history-select";
+    for (const [val, label] of [
+      ["all", "全部引擎"],
+      ["claude", "Claude"],
+      ["agy", "Antigravity"],
+      ["codex", "Codex"],
+      ["opencode", "OpenCode"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      if (val === tab.hubHistoryAgent) opt.selected = true;
+      agentSel.appendChild(opt);
+    }
+    agentSel.addEventListener("change", () => {
+      tab.hubHistoryAgent = agentSel.value;
+      triggerSearch(false);
+    });
+
+    const searchBtn = makeBtn("检索", () => triggerSearch(false), { primary: true });
+    searchBtn.style.height = "32px";
+    const rebuildBtn = makeBtn("增量刷新索引", () => triggerSearch(true));
+    rebuildBtn.style.height = "32px";
+
+    controls.appendChild(input);
+    controls.appendChild(agentSel);
+    controls.appendChild(searchBtn);
+    controls.appendChild(rebuildBtn);
+    container.appendChild(controls);
+
+    const data = tab.hubHistory;
+    if (!data) {
+      const loading = document.createElement("div");
+      loading.className = "empty-state";
+      loading.innerHTML = `<div class="empty-sub">正在扫描全引擎历史会话并建立 FTS5 索引...</div>`;
+      container.appendChild(loading);
+      return;
+    }
+
+    const meta = document.createElement("div");
+    meta.style.fontSize = "12px";
+    meta.style.color = "var(--text-muted)";
+    meta.style.marginBottom = "10px";
+    meta.textContent = `命中 ${(data.results || []).length} 条 · 已索引总计 ${data.indexed_total || 0} 条历史会话`;
+    container.appendChild(meta);
+
+    const list = document.createElement("div");
+    list.className = "history-list";
+    for (const entry of data.results || []) {
+      const card = document.createElement("div");
+      card.className = "history-card";
+
+      const head = document.createElement("div");
+      head.className = "history-card-head";
+      head.innerHTML = `
         <div class="hub-badges">
-          <span class="engine-pill ${escapeHtml(item.engine)}">${escapeHtml(item.engine)}</span>
-          <span class="status-pill ${escapeHtml(item.state)}"><span class="status-dot"></span>${hubStateLabel(item.state)}</span>
+          <span class="engine-pill ${escapeHtml(entry.engine)}">${escapeHtml(entry.engine)}</span>
+          <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted)">${escapeHtml(entry.session_id.slice(0, 18))}</span>
+          ${entry.branch ? `<span style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted)">(${escapeHtml(entry.branch)})</span>` : ""}
+          <span style="font-size:11.5px;color:var(--text-muted)">${escapeHtml(shortenCwd(entry.cwd || ""))}</span>
+        </div>
+        <div class="hub-card-foot-actions">
+          <span style="font-size:11px;color:var(--text-muted)">${escapeHtml((entry.updated_at || "").slice(0, 16).replace("T", " "))} · ${entry.message_count || 0} 条</span>
         </div>
       `;
-      card.appendChild(top);
 
-      if (item.branch || item.cwd) {
-        const meta = document.createElement("div");
-        meta.className = "hub-card-meta";
-        const parts = [];
-        if (item.branch) {
-          parts.push(`<span>⎇ ${escapeHtml(item.branch)}${item.dirty > 0 ? ` *${item.dirty}` : ""}</span>`);
-        }
-        if (item.cwd) {
-          parts.push(`<span>${escapeHtml(shortenCwd(item.cwd))}</span>`);
-        }
-        meta.innerHTML = parts.join("");
-        card.appendChild(meta);
+      const acts = head.querySelector(".hub-card-foot-actions");
+      if (!state.standalone) {
+        const resumeTabBtn = document.createElement("button");
+        resumeTabBtn.className = "hub-link-btn";
+        resumeTabBtn.textContent = "新标签恢复";
+        resumeTabBtn.addEventListener("click", () => {
+          postIpc({ type: "hub_resume_history", session_id: entry.session_id, in_split: false });
+        });
+        const resumeSplitBtn = document.createElement("button");
+        resumeSplitBtn.className = "hub-link-btn";
+        resumeSplitBtn.textContent = "分屏恢复";
+        resumeSplitBtn.addEventListener("click", () => {
+          postIpc({ type: "hub_resume_history", session_id: entry.session_id, in_split: true });
+        });
+        acts.appendChild(resumeTabBtn);
+        acts.appendChild(resumeSplitBtn);
+      }
+      card.appendChild(head);
+
+      const prompt = document.createElement("div");
+      prompt.className = "history-prompt";
+      prompt.textContent = entry.first_prompt || "(无首轮提示)";
+      card.appendChild(prompt);
+
+      if (entry.snippet && entry.snippet !== entry.first_prompt) {
+        const snip = document.createElement("div");
+        snip.className = "history-snippet";
+        snip.textContent = entry.snippet;
+        card.appendChild(snip);
       }
 
-      if (item.blocker || item.state === "awaiting_approval" || item.state === "error") {
-        const text = item.blocker || item.statusMsg || (item.state === "awaiting_approval" ? "检测到确认框，等待人工确认" : "检测到异常或拦截");
-        const box = document.createElement("div");
-        box.className = `hub-blocker${item.state === "error" ? " is-error" : ""}`;
-        box.textContent = text;
-        card.appendChild(box);
-      } else if (item.statusMsg) {
-        const box = document.createElement("div");
-        box.className = "hub-snippet";
-        box.innerHTML = `<div class="hub-snippet-label">当前状态</div>${escapeHtml(item.statusMsg)}`;
-        card.appendChild(box);
-      }
-
-      if (item.lastUser) {
-        const box = document.createElement("div");
-        box.className = "hub-snippet";
-        box.innerHTML = `<div class="hub-snippet-label">最近用户插话</div>${escapeHtml(item.lastUser.slice(0, 180))}`;
-        card.appendChild(box);
-      }
-
-      if (item.lastAssistant) {
-        const box = document.createElement("div");
-        box.className = "hub-snippet";
-        box.innerHTML = `<div class="hub-snippet-label">最新结论</div>${escapeHtml(item.lastAssistant.slice(0, 180))}`;
-        card.appendChild(box);
-      }
-
-      const foot = document.createElement("div");
-      foot.className = "hub-card-foot";
-      const shortBlockId = item.block_id.replace(/^block:/, "").slice(-8);
-      const footLeft = [item.model, shortBlockId].filter(Boolean).join(" · ");
-      foot.innerHTML = `<span>${escapeHtml(footLeft)}</span><span>点击跳转 Rex →</span>`;
-      card.appendChild(foot);
-
-      grid.appendChild(card);
+      list.appendChild(card);
     }
+
+    if (!(data.results || []).length) {
+      list.innerHTML = `<div class="empty-state"><div class="empty-sub">没有匹配的历史会话</div></div>`;
+    }
+    container.appendChild(list);
+  }
+
+  // --- AI Diff Review & Line Annotation View ---
+  function renderDiffView(tab) {
+    els.workspace.innerHTML = "";
+
+    if (tab.diffError) {
+      els.workspace.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-title">无法加载 Git Diff</div>
+          <div class="empty-sub">${escapeHtml(tab.diffError)}</div>
+        </div>
+      `;
+      return;
+    }
+
+    const snap = tab.diffSnapshot;
+    if (!snap) {
+      els.workspace.innerHTML = `<div class="empty-state"><div class="empty-sub">正在分析仓库变更与已有批注...</div></div>`;
+      return;
+    }
+
+    const files = snap.files || [];
+    const annotations = snap.annotations || [];
+    if (!files.length) {
+      els.workspace.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-title">工作区干净</div>
+          <div class="empty-sub">${escapeHtml(snap.repo_root)} 相对 ${escapeHtml(snap.base_ref)} 暂无差异文件</div>
+        </div>
+      `;
+      return;
+    }
+
+    tab.diffSelectedFile = Math.min(tab.diffSelectedFile || 0, files.length - 1);
+    const curFile = files[tab.diffSelectedFile];
+
+    const layout = document.createElement("div");
+    layout.className = "diff-layout";
+
+    // Sidebar: changed files
+    const sidebar = document.createElement("aside");
+    sidebar.className = "diff-sidebar";
+    const sbHead = document.createElement("div");
+    sbHead.className = "diff-sidebar-head";
+    sbHead.textContent = `变更文件 (${files.length})`;
+    sidebar.appendChild(sbHead);
+
+    files.forEach((f, idx) => {
+      const openCnt = annotations.filter((a) => a.file_path === f.path && !a.resolved).length;
+      const item = document.createElement("div");
+      item.className = `diff-file-item${idx === tab.diffSelectedFile ? " active" : ""}`;
+      item.title = f.path;
+      item.innerHTML = `
+        <span class="diff-file-name">${escapeHtml(f.path)}</span>
+        <span class="diff-file-stats">
+          <span class="diff-stat-add">+${f.additions}</span>
+          <span class="diff-stat-del">-${f.deletions}</span>
+          ${openCnt > 0 ? `<span class="hub-mini-tag warn">${openCnt}</span>` : ""}
+        </span>
+      `;
+      item.addEventListener("click", () => {
+        tab.diffSelectedFile = idx;
+        tab.diffComposer = null;
+        renderDiffView(tab);
+      });
+      sidebar.appendChild(item);
+    });
+
+    // Main Diff Hunk Pane
+    const main = document.createElement("div");
+    main.className = "diff-main";
+
+    const fHead = document.createElement("div");
+    fHead.className = "diff-file-header";
+    fHead.innerHTML = `
+      <span>${escapeHtml(curFile.path)}</span>
+      <span class="diff-file-stats">
+        <span class="diff-stat-add">+${curFile.additions}</span>
+        <span class="diff-stat-del">-${curFile.deletions}</span>
+      </span>
+    `;
+    main.appendChild(fHead);
+
+    const fileAnns = annotations.filter((a) => a.file_path === curFile.path);
+
+    if (curFile.is_binary) {
+      const msg = document.createElement("div");
+      msg.className = "empty-state";
+      msg.innerHTML = `<div class="empty-sub">二进制文件变更</div>`;
+      main.appendChild(msg);
+    } else {
+      for (const hunk of curFile.hunks || []) {
+        const hh = document.createElement("div");
+        hh.className = "diff-hunk-head";
+        hh.textContent = hunk.header;
+        main.appendChild(hh);
+
+        const tbl = document.createElement("table");
+        tbl.className = "diff-table";
+        const tbody = document.createElement("tbody");
+
+        for (const line of hunk.lines || []) {
+          const kind = String(line.kind || "context").toLowerCase();
+          const isAdd = kind === "add" || kind === "added" || kind === "+";
+          const isDel = kind === "del" || kind === "delete" || kind === "deleted" || kind === "-";
+          const prefix = isAdd ? "+" : isDel ? "-" : " ";
+          const anchorLine = line.new_line || line.old_line || 1;
+
+          const tr = document.createElement("tr");
+          tr.className = `diff-line-row${isAdd ? " add" : isDel ? " del" : ""}`;
+
+          const addTd = document.createElement("td");
+          addTd.className = "diff-add-col";
+          if (!state.standalone && line.new_line) {
+            const btn = document.createElement("button");
+            btn.className = "diff-add-btn";
+            btn.textContent = "+";
+            btn.title = `在第 ${line.new_line} 行添加批注`;
+            btn.addEventListener("click", () => {
+              tab.diffComposer = {
+                filePath: curFile.path,
+                startLine: line.new_line,
+                endLine: line.new_line,
+                comment: "",
+              };
+              renderDiffView(tab);
+            });
+            addTd.appendChild(btn);
+          }
+
+          const oldTd = document.createElement("td");
+          oldTd.className = "diff-gutter";
+          oldTd.textContent = line.old_line != null ? String(line.old_line) : "";
+
+          const newTd = document.createElement("td");
+          newTd.className = "diff-gutter";
+          newTd.textContent = line.new_line != null ? String(line.new_line) : "";
+
+          const codeTd = document.createElement("td");
+          codeTd.className = "diff-code-cell";
+          codeTd.textContent = `${prefix} ${line.content || ""}`;
+
+          tr.appendChild(addTd);
+          tr.appendChild(oldTd);
+          tr.appendChild(newTd);
+          tr.appendChild(codeTd);
+          tbody.appendChild(tr);
+
+          // Render inline composer if anchored to this line
+          if (
+            tab.diffComposer &&
+            tab.diffComposer.filePath === curFile.path &&
+            tab.diffComposer.endLine === line.new_line
+          ) {
+            tbody.appendChild(buildDiffComposerRow(tab, snap));
+          }
+
+          // Render annotations ending at this line
+          if (line.new_line != null) {
+            const matched = fileAnns.filter((a) => a.end_line === line.new_line);
+            for (const ann of matched) {
+              tbody.appendChild(buildDiffAnnotationRow(tab, snap, ann));
+            }
+          }
+          void anchorLine;
+        }
+
+        tbl.appendChild(tbody);
+        main.appendChild(tbl);
+      }
+    }
+
+    layout.appendChild(sidebar);
+    layout.appendChild(main);
+    els.workspace.appendChild(layout);
+  }
+
+  function buildDiffComposerRow(tab, snap) {
+    const tr = document.createElement("tr");
+    tr.className = "diff-ann-row";
+    const td = document.createElement("td");
+    td.colSpan = 4;
+
+    const comp = tab.diffComposer;
+    const box = document.createElement("div");
+    box.className = "diff-composer";
+
+    const row = document.createElement("div");
+    row.className = "diff-composer-row";
+    row.innerHTML = `<span>批注范围：<strong>${escapeHtml(comp.filePath)}</strong> 行</span>`;
+
+    const startInput = document.createElement("input");
+    startInput.type = "number";
+    startInput.min = "1";
+    startInput.className = "diff-line-input";
+    startInput.value = String(comp.startLine);
+    startInput.addEventListener("input", () => {
+      comp.startLine = Math.max(1, Number(startInput.value) || comp.startLine);
+    });
+
+    const dash = document.createElement("span");
+    dash.textContent = "—";
+
+    const endInput = document.createElement("input");
+    endInput.type = "number";
+    endInput.min = "1";
+    endInput.className = "diff-line-input";
+    endInput.value = String(comp.endLine);
+    endInput.addEventListener("input", () => {
+      comp.endLine = Math.max(1, Number(endInput.value) || comp.endLine);
+    });
+
+    row.appendChild(startInput);
+    row.appendChild(dash);
+    row.appendChild(endInput);
+    box.appendChild(row);
+
+    const ta = document.createElement("textarea");
+    ta.placeholder = "输入修订意见（支持 ⌘Enter 保存，稍后可一键批量发给 Agent）...";
+    ta.value = comp.comment || "";
+    ta.addEventListener("input", () => {
+      comp.comment = ta.value;
+    });
+
+    const submit = () => {
+      const comment = (ta.value || "").trim();
+      if (!comment) {
+        showToast("请输入批注内容", "error");
+        return;
+      }
+      const sLine = Math.min(comp.startLine, comp.endLine);
+      const eLine = Math.max(comp.startLine, comp.endLine);
+      postIpc({
+        type: "diff_annotate_add",
+        tab_id: tab.id,
+        repo_root: snap.repo_root,
+        file_path: comp.filePath,
+        start_line: sLine,
+        end_line: eLine,
+        comment,
+        base_ref: tab.baseRef || null,
+      });
+      tab.diffComposer = null;
+    };
+
+    ta.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        submit();
+      } else if (e.key === "Escape") {
+        tab.diffComposer = null;
+        renderDiffView(tab);
+      }
+    });
+    box.appendChild(ta);
+
+    const actions = document.createElement("div");
+    actions.className = "diff-composer-row";
+    actions.appendChild(makeBtn("保存批注 (⌘Enter)", submit, { primary: true }));
+    actions.appendChild(
+      makeBtn("取消", () => {
+        tab.diffComposer = null;
+        renderDiffView(tab);
+      })
+    );
+    box.appendChild(actions);
+
+    td.appendChild(box);
+    tr.appendChild(td);
+    setTimeout(() => ta.focus(), 10);
+    return tr;
+  }
+
+  function buildDiffAnnotationRow(tab, snap, ann) {
+    const tr = document.createElement("tr");
+    tr.className = "diff-ann-row";
+    const td = document.createElement("td");
+    td.colSpan = 4;
+
+    const card = document.createElement("div");
+    card.className = `diff-ann-card${ann.resolved ? " resolved" : ""}`;
+    const range = ann.start_line === ann.end_line ? `L${ann.start_line}` : `L${ann.start_line}-L${ann.end_line}`;
+
+    const head = document.createElement("div");
+    head.className = "diff-ann-head";
+    head.innerHTML = `<span>#${ann.id} · ${escapeHtml(range)} · ${ann.resolved ? "已解决" : "待处理"}</span>`;
+
+    if (!state.standalone) {
+      const btn = document.createElement("button");
+      btn.className = "hub-link-btn";
+      btn.textContent = ann.resolved ? "重新打开" : "标记已解决";
+      btn.addEventListener("click", () => {
+        postIpc({
+          type: "diff_annotate_resolve",
+          tab_id: tab.id,
+          id: ann.id,
+          resolved: !ann.resolved,
+          repo_root: snap.repo_root,
+          base_ref: tab.baseRef || null,
+        });
+      });
+      head.appendChild(btn);
+    }
+
+    const body = document.createElement("div");
+    body.className = "diff-ann-body";
+    body.textContent = ann.comment;
+
+    card.appendChild(head);
+    card.appendChild(body);
+    td.appendChild(card);
+    tr.appendChild(td);
+    return tr;
   }
 
   // --- Receive from Rust ---
@@ -1516,6 +2272,37 @@
         tab.hubError = msg.error || "未知错误";
         if (state.activeTabId === tab.id) {
           renderHubView(tab);
+        }
+        break;
+      }
+      case "hub_history": {
+        const tab = state.tabs.find((t) => t.id === msg.tab_id);
+        if (!tab) return;
+        tab.hubHistory = msg.data;
+        if (state.activeTabId === tab.id && tab.hubSubView === "history") {
+          renderHubView(tab);
+        }
+        break;
+      }
+      case "diff_snapshot": {
+        const tab = state.tabs.find((t) => t.id === msg.tab_id);
+        if (!tab) return;
+        tab.diffSnapshot = msg.snapshot;
+        tab.diffError = null;
+        tab.updatedAt = nowClock();
+        if (state.activeTabId === tab.id) {
+          renderToolbar();
+          renderDiffView(tab);
+        }
+        break;
+      }
+      case "diff_error": {
+        const tab = state.tabs.find((t) => t.id === msg.tab_id);
+        if (!tab) return;
+        tab.diffError = msg.error || "无法加载 Diff";
+        if (state.activeTabId === tab.id) {
+          renderToolbar();
+          renderDiffView(tab);
         }
         break;
       }

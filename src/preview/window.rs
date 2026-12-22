@@ -1,7 +1,12 @@
-use crate::config::{Config, MarkdownAction};
-use crate::hub::HubService;
+use crate::config::{Config, MarkdownAction, PreviewMode};
+use crate::hub::{
+    DiffAnnotateAddRequest, DiffSendBatchRequest, GateResolveRequest, HistoryResumeRequest,
+    HistorySearchRequest, HubService,
+};
 use crate::opener::{HitTarget, ResolveContext, TargetKind, dispatch_target, resolve_input};
-use crate::preview::ipc::{BindOutcome, PreviewRequest, PreviewResult, bind_ipc_listener, spawn_ipc_server};
+use crate::preview::ipc::{
+    BindOutcome, PreviewRequest, PreviewResult, bind_ipc_listener, spawn_ipc_server,
+};
 use crate::preview::render::{decode_base64, lookup_asset, read_local_media};
 use crate::preview::watcher::FileWatcher;
 use crate::rex_client::RexClient;
@@ -43,6 +48,18 @@ enum UserEvent {
         tab_id: String,
         error: String,
     },
+    HubHistoryReady {
+        tab_id: String,
+        data: Value,
+    },
+    DiffSnapshotReady {
+        tab_id: String,
+        snapshot: Value,
+    },
+    DiffSnapshotError {
+        tab_id: String,
+        error: String,
+    },
     Toast {
         message: String,
         kind: String,
@@ -76,12 +93,78 @@ enum FrontendMessage {
         code: String,
         title: String,
     },
+    OpenDiffTab {
+        path: String,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default)]
+        target_agent: Option<String>,
+    },
     HubRefresh {
         tab_id: String,
     },
     HubFocus {
         session_id: String,
         block_id: String,
+    },
+    HubSearchHistory {
+        tab_id: String,
+        query: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        refresh: bool,
+    },
+    HubResumeHistory {
+        session_id: String,
+        #[serde(default)]
+        in_split: bool,
+    },
+    HubResolveGate {
+        tab_id: String,
+        gate_id: String,
+        resolution: String,
+    },
+    DiffRefresh {
+        tab_id: String,
+        path: String,
+        #[serde(default)]
+        base_ref: Option<String>,
+    },
+    DiffAnnotateAdd {
+        tab_id: String,
+        repo_root: String,
+        file_path: String,
+        start_line: usize,
+        end_line: usize,
+        comment: String,
+        #[serde(default)]
+        base_ref: Option<String>,
+    },
+    DiffAnnotateResolve {
+        tab_id: String,
+        id: i64,
+        resolved: bool,
+        repo_root: String,
+        #[serde(default)]
+        base_ref: Option<String>,
+    },
+    DiffAnnotateClear {
+        tab_id: String,
+        repo_root: String,
+        #[serde(default)]
+        resolved_only: bool,
+        #[serde(default)]
+        base_ref: Option<String>,
+    },
+    DiffSendBatch {
+        tab_id: String,
+        repo_root: String,
+        target_agent: String,
+        #[serde(default)]
+        resolve_after_send: bool,
+        #[serde(default)]
+        base_ref: Option<String>,
     },
     ExportFile {
         filename: String,
@@ -172,7 +255,6 @@ impl WindowState {
                     window.set_always_on_top(true);
                 }
 
-                // Reuse existing tab if the same file is already open
                 let existing_id = self
                     .tabs
                     .values()
@@ -331,7 +413,7 @@ impl WindowState {
                         "tab": {
                             "id": tab_id,
                             "mode": "hub_dashboard",
-                            "title": "Rex Hub 实时态势",
+                            "title": "Rex Hub 四态态势",
                         }
                     }),
                 );
@@ -346,6 +428,71 @@ impl WindowState {
                     message: None,
                 }
             }
+            PreviewRequest::DiffReview {
+                path,
+                base_ref,
+                target_agent,
+                title,
+                pin,
+                ..
+            } => {
+                if pin {
+                    self.pinned = true;
+                    window.set_always_on_top(true);
+                }
+                let canon = canonicalize_or_self(&path);
+                let existing_id = self
+                    .tabs
+                    .values()
+                    .find(|t| t.id.starts_with("diff-") && t.canonical_path.as_ref() == Some(&canon))
+                    .map(|t| t.id.clone());
+                let tab_id = existing_id.unwrap_or_else(|| format!("diff-{}", short_id()));
+                self.tabs.entry(tab_id.clone()).or_insert_with(|| TabRecord {
+                    id: tab_id.clone(),
+                    canonical_path: Some(canon.clone()),
+                    watched: false,
+                });
+
+                let resolved_title = title.unwrap_or_else(|| {
+                    let name = canon
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Diff");
+                    format!("Diff · {name}")
+                });
+
+                self.push_js(
+                    webview,
+                    &json!({
+                        "type": "open_tab",
+                        "pin": self.pinned,
+                        "tab": {
+                            "id": tab_id,
+                            "mode": "diff_review",
+                            "title": resolved_title,
+                            "path": canon.to_string_lossy(),
+                            "base_ref": base_ref,
+                            "target_agent": target_agent,
+                        }
+                    }),
+                );
+
+                spawn_diff_refresh(
+                    self.cfg.clone(),
+                    tab_id.clone(),
+                    canon.to_string_lossy().into_owned(),
+                    base_ref,
+                    self.proxy.clone(),
+                );
+
+                PreviewResult {
+                    ok: true,
+                    tab_id,
+                    mode: "diff_review".into(),
+                    url: Some(START_URL.into()),
+                    message: None,
+                }
+            }
         }
     }
 
@@ -354,7 +501,7 @@ impl WindowState {
         let matching_tabs: Vec<String> = self
             .tabs
             .values()
-            .filter(|t| t.canonical_path.as_ref() == Some(&canon))
+            .filter(|t| t.watched && t.canonical_path.as_ref() == Some(&canon))
             .map(|t| t.id.clone())
             .collect();
         if matching_tabs.is_empty() {
@@ -419,7 +566,7 @@ impl WindowState {
                 thread::spawn(move || {
                     #[cfg(target_os = "macos")]
                     {
-                        let _ = Command::new("open")
+                        let _ = Command::new("/usr/bin/open")
                             .arg("-R")
                             .arg(&path)
                             .stdin(Stdio::null())
@@ -455,7 +602,9 @@ impl WindowState {
                         .as_deref()
                         .filter(|s| !s.is_empty())
                         .map(PathBuf::from)
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                        .unwrap_or_else(|| {
+                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                        });
                     let ctx = ResolveContext::from_cwd(cwd);
                     match resolve_input(&href, &ctx) {
                         Some(HitTarget::Path(target)) => {
@@ -470,7 +619,7 @@ impl WindowState {
                                         title: None,
                                         watch: cfg.preview.watch_files,
                                         pin: false,
-                                        mode: Some(crate::config::PreviewMode::Window),
+                                        mode: Some(PreviewMode::Window),
                                         session_id: None,
                                         block_id: None,
                                     },
@@ -491,7 +640,7 @@ impl WindowState {
                                     code,
                                     title: title.unwrap_or_else(|| "Mermaid 图表".into()),
                                     pin: false,
-                                    mode: Some(crate::config::PreviewMode::Window),
+                                    mode: Some(PreviewMode::Window),
                                     session_id: None,
                                     block_id: None,
                                 },
@@ -516,7 +665,27 @@ impl WindowState {
                         code,
                         title,
                         pin: false,
-                        mode: Some(crate::config::PreviewMode::Window),
+                        mode: Some(PreviewMode::Window),
+                        session_id: None,
+                        block_id: None,
+                    },
+                    window,
+                    webview,
+                );
+            }
+            FrontendMessage::OpenDiffTab {
+                path,
+                base_ref,
+                target_agent,
+            } => {
+                let _ = self.handle_open_request(
+                    PreviewRequest::DiffReview {
+                        path: PathBuf::from(path),
+                        base_ref,
+                        target_agent,
+                        title: None,
+                        pin: false,
+                        mode: Some(PreviewMode::Window),
                         session_id: None,
                         block_id: None,
                     },
@@ -538,6 +707,233 @@ impl WindowState {
                             message: format!("跳转 Rex 失败: {err}"),
                             kind: "error".into(),
                         });
+                    }
+                });
+            }
+            FrontendMessage::HubSearchHistory {
+                tab_id,
+                query,
+                agent,
+                refresh,
+            } => {
+                let cfg = self.cfg.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let result = (|| -> Result<Value> {
+                        let svc = HubService::new(cfg)?;
+                        let resp = svc.history_search(HistorySearchRequest {
+                            query,
+                            agent: agent.filter(|s| !s.is_empty() && s != "all"),
+                            repo_filter: None,
+                            limit: Some(60),
+                            refresh,
+                        })?;
+                        Ok(serde_json::to_value(resp)?)
+                    })();
+                    match result {
+                        Ok(data) => {
+                            let _ = proxy.send_event(UserEvent::HubHistoryReady { tab_id, data });
+                        }
+                        Err(err) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("历史检索失败: {err}"),
+                                kind: "error".into(),
+                            });
+                        }
+                    }
+                });
+            }
+            FrontendMessage::HubResumeHistory {
+                session_id,
+                in_split,
+            } => {
+                let cfg = self.cfg.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    match HubService::new(cfg).and_then(|svc| {
+                        svc.history_resume(HistoryResumeRequest {
+                            session_id: session_id.clone(),
+                            in_split,
+                            target_session: None,
+                        })
+                    }) {
+                        Ok(_) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("已在 Rex 恢复会话 {session_id}"),
+                                kind: "info".into(),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("恢复会话失败: {err}"),
+                                kind: "error".into(),
+                            });
+                        }
+                    }
+                });
+            }
+            FrontendMessage::HubResolveGate {
+                tab_id,
+                gate_id,
+                resolution,
+            } => {
+                let cfg = self.cfg.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    match HubService::new(cfg.clone()).and_then(|svc| {
+                        svc.gate_resolve(GateResolveRequest {
+                            gate_id: gate_id.clone(),
+                            resolution,
+                            resolved_by: Some("preview-ui".into()),
+                        })
+                    }) {
+                        Ok(resp) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("Gate {} 已处理 ({})", gate_id, resp.status),
+                                kind: "info".into(),
+                            });
+                            spawn_hub_refresh(cfg, tab_id, proxy);
+                        }
+                        Err(err) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("处理 Gate 失败: {err}"),
+                                kind: "error".into(),
+                            });
+                        }
+                    }
+                });
+            }
+            FrontendMessage::DiffRefresh {
+                tab_id,
+                path,
+                base_ref,
+            } => {
+                spawn_diff_refresh(self.cfg.clone(), tab_id, path, base_ref, self.proxy.clone());
+            }
+            FrontendMessage::DiffAnnotateAdd {
+                tab_id,
+                repo_root,
+                file_path,
+                start_line,
+                end_line,
+                comment,
+                base_ref,
+            } => {
+                let cfg = self.cfg.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    match HubService::new(cfg.clone()).and_then(|svc| {
+                        svc.diff_annotate_add(DiffAnnotateAddRequest {
+                            repo_root: PathBuf::from(&repo_root),
+                            file_path,
+                            start_line,
+                            end_line,
+                            comment,
+                        })
+                    }) {
+                        Ok(ann) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("已保存批注 #{}", ann.id),
+                                kind: "info".into(),
+                            });
+                            spawn_diff_refresh(cfg, tab_id, repo_root, base_ref, proxy);
+                        }
+                        Err(err) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("添加批注失败: {err}"),
+                                kind: "error".into(),
+                            });
+                        }
+                    }
+                });
+            }
+            FrontendMessage::DiffAnnotateResolve {
+                tab_id,
+                id,
+                resolved,
+                repo_root,
+                base_ref,
+            } => {
+                let cfg = self.cfg.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    match HubService::new(cfg.clone())
+                        .and_then(|svc| svc.diff_annotate_resolve(id, resolved))
+                    {
+                        Ok(_) => {
+                            spawn_diff_refresh(cfg, tab_id, repo_root, base_ref, proxy);
+                        }
+                        Err(err) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("更新批注状态失败: {err}"),
+                                kind: "error".into(),
+                            });
+                        }
+                    }
+                });
+            }
+            FrontendMessage::DiffAnnotateClear {
+                tab_id,
+                repo_root,
+                resolved_only,
+                base_ref,
+            } => {
+                let cfg = self.cfg.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    match HubService::new(cfg.clone()).and_then(|svc| {
+                        svc.diff_annotate_clear(Path::new(&repo_root), resolved_only)
+                    }) {
+                        Ok(n) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("已清理 {n} 条批注"),
+                                kind: "info".into(),
+                            });
+                            spawn_diff_refresh(cfg, tab_id, repo_root, base_ref, proxy);
+                        }
+                        Err(err) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("清理批注失败: {err}"),
+                                kind: "error".into(),
+                            });
+                        }
+                    }
+                });
+            }
+            FrontendMessage::DiffSendBatch {
+                tab_id,
+                repo_root,
+                target_agent,
+                resolve_after_send,
+                base_ref,
+            } => {
+                let cfg = self.cfg.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    match HubService::new(cfg.clone()).and_then(|svc| {
+                        svc.diff_send_batch(DiffSendBatchRequest {
+                            repo_root: PathBuf::from(&repo_root),
+                            target_agent: target_agent.clone(),
+                            session: None,
+                            resolve_after_send,
+                        })
+                    }) {
+                        Ok(res) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!(
+                                    "已批量发送 {} 条批注给 {}",
+                                    res.annotation_count, target_agent
+                                ),
+                                kind: "info".into(),
+                            });
+                            spawn_diff_refresh(cfg, tab_id, repo_root, base_ref, proxy);
+                        }
+                        Err(err) => {
+                            let _ = proxy.send_event(UserEvent::Toast {
+                                message: format!("批量发送失败: {err}"),
+                                kind: "error".into(),
+                            });
+                        }
                     }
                 });
             }
@@ -585,7 +981,6 @@ impl WindowState {
 pub fn run_preview_window(cfg: Config) -> Result<()> {
     let socket_path = Config::preview_socket_path();
     let BindOutcome::Bound { listener, guard } = bind_ipc_listener(&socket_path)? else {
-        // Another preview-window instance is already running and has been focused.
         return Ok(());
     };
 
@@ -598,7 +993,7 @@ pub fn run_preview_window(cfg: Config) -> Result<()> {
             cfg.preview.width as f64,
             cfg.preview.height as f64,
         ))
-        .with_min_inner_size(LogicalSize::new(640.0, 440.0))
+        .with_min_inner_size(LogicalSize::new(680.0, 460.0))
         .with_always_on_top(cfg.preview.always_on_top)
         .build(&event_loop)
         .context("failed to create preview window")?;
@@ -628,13 +1023,11 @@ pub fn run_preview_window(cfg: Config) -> Result<()> {
         .build(&window)
         .context("failed to build WKWebView for preview window")?;
 
-    // File hot-reload watcher
     let watch_proxy = proxy.clone();
     let watcher = Arc::new(FileWatcher::new(Duration::from_millis(120), move |path| {
         let _ = watch_proxy.send_event(UserEvent::FileChanged(path));
     })?);
 
-    // Background Unix socket IPC server
     let srv_proxy = proxy.clone();
     let _ipc_thread = spawn_ipc_server(listener, move |req| {
         let (tx, rx) = mpsc::sync_channel::<PreviewResult>(1);
@@ -672,7 +1065,6 @@ pub fn run_preview_window(cfg: Config) -> Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // Clean up socket immediately because macOS NSApp.run() terminates on Exit
                 socket_guard.take();
                 *control_flow = ControlFlow::Exit;
             }
@@ -704,6 +1096,36 @@ pub fn run_preview_window(cfg: Config) -> Result<()> {
                         &webview,
                         &json!({
                             "type": "hub_error",
+                            "tab_id": tab_id,
+                            "error": error,
+                        }),
+                    );
+                }
+                UserEvent::HubHistoryReady { tab_id, data } => {
+                    state.push_js(
+                        &webview,
+                        &json!({
+                            "type": "hub_history",
+                            "tab_id": tab_id,
+                            "data": data,
+                        }),
+                    );
+                }
+                UserEvent::DiffSnapshotReady { tab_id, snapshot } => {
+                    state.push_js(
+                        &webview,
+                        &json!({
+                            "type": "diff_snapshot",
+                            "tab_id": tab_id,
+                            "snapshot": snapshot,
+                        }),
+                    );
+                }
+                UserEvent::DiffSnapshotError { tab_id, error } => {
+                    state.push_js(
+                        &webview,
+                        &json!({
+                            "type": "diff_error",
                             "tab_id": tab_id,
                             "error": error,
                         }),
@@ -800,10 +1222,37 @@ fn spawn_hub_refresh(cfg: Config, tab_id: String, proxy: EventLoopProxy<UserEven
     });
 }
 
+fn spawn_diff_refresh(
+    cfg: Config,
+    tab_id: String,
+    path: String,
+    base_ref: Option<String>,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    thread::spawn(move || {
+        let result = (|| -> Result<Value> {
+            let svc = HubService::new(cfg)?;
+            let snap = svc.diff_collect(&path, base_ref.as_deref())?;
+            Ok(serde_json::to_value(snap)?)
+        })();
+        match result {
+            Ok(snapshot) => {
+                let _ = proxy.send_event(UserEvent::DiffSnapshotReady { tab_id, snapshot });
+            }
+            Err(err) => {
+                let _ = proxy.send_event(UserEvent::DiffSnapshotError {
+                    tab_id,
+                    error: err.to_string(),
+                });
+            }
+        }
+    });
+}
+
 fn save_exported_file(filename: &str, content_type: &str, data: &str) -> Result<Option<PathBuf>> {
     let bytes = match content_type {
         "png" => decode_base64(data)?,
-        "svg" | "html" | _ => data.as_bytes().to_vec(),
+        _ => data.as_bytes().to_vec(),
     };
 
     let target = pick_save_destination(filename)?;
@@ -825,7 +1274,7 @@ fn pick_save_destination(default_name: &str) -> Result<Option<PathBuf>> {
         let script = format!(
             "POSIX path of (choose file name with prompt \"导出文件\" default name \"{escaped}\")"
         );
-        let out = Command::new("osascript")
+        let out = Command::new("/usr/bin/osascript")
             .args(["-e", &script])
             .stdin(Stdio::null())
             .output();
@@ -837,7 +1286,6 @@ fn pick_save_destination(default_name: &str) -> Result<Option<PathBuf>> {
                 }
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                // User clicked Cancel (-128)
                 if stderr.contains("-128") || stderr.to_lowercase().contains("cancel") {
                     return Ok(None);
                 }
@@ -853,7 +1301,7 @@ fn pick_save_destination(default_name: &str) -> Result<Option<PathBuf>> {
 
 fn open_external_url(url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
-    let cmd = "open";
+    let cmd = "/usr/bin/open";
     #[cfg(not(target_os = "macos"))]
     let cmd = "xdg-open";
 
