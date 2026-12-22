@@ -82,6 +82,9 @@ pub struct ParsedSession {
     pub user_messages: Vec<UserIntervention>,
     pub turns: Vec<ConversationTurn>,
     pub errors: Vec<String>,
+    /// Unrecovered errors since the latest user input / normal assistant response.
+    #[serde(default)]
+    pub active_errors: Vec<String>,
     pub detected_commits: Vec<String>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -434,6 +437,7 @@ pub fn parse_claude_jsonl(
     let mut user_messages: Vec<UserIntervention> = Vec::new();
     let mut turns: Vec<ConversationTurn> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut active_errors: Vec<String> = Vec::new();
     let mut commits: Vec<String> = Vec::new();
     let mut input_tokens: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
@@ -509,6 +513,7 @@ pub fn parse_claude_jsonl(
                                     is_queued: false,
                                 });
                             }
+                            active_errors.clear();
                             turns.push(ConversationTurn {
                                 role: "user".to_string(),
                                 timestamp: ts.clone(),
@@ -518,7 +523,8 @@ pub fn parse_claude_jsonl(
                             });
                         }
                     } else if let Some(err) = extract_claude_tool_error(content) {
-                        push_unique_limited(&mut errors, err, 20);
+                        push_unique_limited(&mut errors, err.clone(), 20);
+                        push_unique_limited(&mut active_errors, err, 10);
                     }
                 }
             }
@@ -590,11 +596,11 @@ pub fn parse_claude_jsonl(
                         extract_commits_into(trimmed_text, &mut commits);
                         let has_err = is_api_err || looks_like_error_text(trimmed_text);
                         if has_err {
-                            push_unique_limited(
-                                &mut errors,
-                                truncate_chars(trimmed_text, 240),
-                                20,
-                            );
+                            let snippet = truncate_chars(trimmed_text, 240);
+                            push_unique_limited(&mut errors, snippet.clone(), 20);
+                            push_unique_limited(&mut active_errors, snippet, 10);
+                        } else {
+                            active_errors.clear();
                         }
                         turns.push(ConversationTurn {
                             role: "assistant".to_string(),
@@ -610,7 +616,9 @@ pub fn parse_claude_jsonl(
                 if v.get("level").and_then(Value::as_str) == Some("error")
                     && let Some(content) = v.get("content").and_then(Value::as_str)
                 {
-                    push_unique_limited(&mut errors, truncate_chars(content.trim(), 240), 20);
+                    let snippet = truncate_chars(content.trim(), 240);
+                    push_unique_limited(&mut errors, snippet.clone(), 20);
+                    push_unique_limited(&mut active_errors, snippet, 10);
                 }
             }
             _ => {}
@@ -638,6 +646,7 @@ pub fn parse_claude_jsonl(
         user_messages,
         turns,
         errors,
+        active_errors,
         detected_commits: commits,
         input_tokens,
         output_tokens,
@@ -950,6 +959,7 @@ pub fn parse_agy_transcript(
     let mut user_messages: Vec<UserIntervention> = Vec::new();
     let mut turns: Vec<ConversationTurn> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut active_errors: Vec<String> = Vec::new();
     let mut commits: Vec<String> = Vec::new();
     let mut input_tokens: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
@@ -1024,6 +1034,7 @@ pub fn parse_agy_transcript(
                         text: truncate_chars(&cleaned, 500),
                         is_queued: false,
                     });
+                    active_errors.clear();
                     turns.push(ConversationTurn {
                         role: "user".to_string(),
                         timestamp: ts.clone(),
@@ -1063,7 +1074,11 @@ pub fn parse_agy_transcript(
                         || status.eq_ignore_ascii_case("FAILED")
                         || looks_like_error_text(text);
                     if is_err {
-                        push_unique_limited(&mut errors, truncate_chars(text, 240), 20);
+                        let snippet = truncate_chars(text, 240);
+                        push_unique_limited(&mut errors, snippet.clone(), 20);
+                        push_unique_limited(&mut active_errors, snippet, 10);
+                    } else {
+                        active_errors.clear();
                     }
                     turns.push(ConversationTurn {
                         role: "assistant".to_string(),
@@ -1083,7 +1098,9 @@ pub fn parse_agy_transcript(
                 .and_then(Value::as_str)
                 .unwrap_or("step error");
             if !err_msg.trim().is_empty() {
-                push_unique_limited(&mut errors, truncate_chars(err_msg.trim(), 240), 20);
+                let snippet = truncate_chars(err_msg.trim(), 240);
+                push_unique_limited(&mut errors, snippet.clone(), 20);
+                push_unique_limited(&mut active_errors, snippet, 10);
             }
         }
     }
@@ -1105,6 +1122,7 @@ pub fn parse_agy_transcript(
         user_messages,
         turns,
         errors,
+        active_errors,
         detected_commits: commits,
         input_tokens,
         output_tokens,
@@ -1270,6 +1288,7 @@ pub fn parse_codex_rollout(
     let mut user_messages: Vec<UserIntervention> = Vec::new();
     let mut turns: Vec<ConversationTurn> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut active_errors: Vec<String> = Vec::new();
     let mut commits: Vec<String> = Vec::new();
     let mut input_tokens: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
@@ -1349,6 +1368,7 @@ pub fn parse_codex_rollout(
                                         text: truncate_chars(&cleaned, 500),
                                         is_queued: false,
                                     });
+                                    active_errors.clear();
                                     turns.push(ConversationTurn {
                                         role: "user".to_string(),
                                         timestamp: ts.clone(),
@@ -1370,11 +1390,11 @@ pub fn parse_codex_rollout(
                                 extract_commits_into(trimmed_msg, &mut commits);
                                 let is_err = looks_like_error_text(trimmed_msg);
                                 if is_err {
-                                    push_unique_limited(
-                                        &mut errors,
-                                        truncate_chars(trimmed_msg, 240),
-                                        20,
-                                    );
+                                    let snippet = truncate_chars(trimmed_msg, 240);
+                                    push_unique_limited(&mut errors, snippet.clone(), 20);
+                                    push_unique_limited(&mut active_errors, snippet, 10);
+                                } else {
+                                    active_errors.clear();
                                 }
                                 turns.push(ConversationTurn {
                                     role: "assistant".to_string(),
@@ -1392,7 +1412,9 @@ pub fn parse_codex_rollout(
                             .or_else(|| payload.get("reason"))
                             .and_then(Value::as_str)
                             .unwrap_or(ev_type);
-                        push_unique_limited(&mut errors, truncate_chars(msg.trim(), 240), 20);
+                        let snippet = truncate_chars(msg.trim(), 240);
+                        push_unique_limited(&mut errors, snippet.clone(), 20);
+                        push_unique_limited(&mut active_errors, snippet, 10);
                     }
                     "token_count" => {
                         if let Some(inp) = payload
@@ -1444,6 +1466,7 @@ pub fn parse_codex_rollout(
                                     text: truncate_chars(&cleaned, 500),
                                     is_queued: false,
                                 });
+                                active_errors.clear();
                                 turns.push(ConversationTurn {
                                     role: "user".to_string(),
                                     timestamp: ts.clone(),
@@ -1461,11 +1484,11 @@ pub fn parse_codex_rollout(
                                 extract_commits_into(trimmed_text, &mut commits);
                                 let is_err = looks_like_error_text(trimmed_text);
                                 if is_err {
-                                    push_unique_limited(
-                                        &mut errors,
-                                        truncate_chars(trimmed_text, 240),
-                                        20,
-                                    );
+                                    let snippet = truncate_chars(trimmed_text, 240);
+                                    push_unique_limited(&mut errors, snippet.clone(), 20);
+                                    push_unique_limited(&mut active_errors, snippet, 10);
+                                } else {
+                                    active_errors.clear();
                                 }
                                 turns.push(ConversationTurn {
                                     role: "assistant".to_string(),
@@ -1482,11 +1505,9 @@ pub fn parse_codex_rollout(
                             if output.contains("Process exited with code ")
                                 && !output.contains("Process exited with code 0")
                             {
-                                push_unique_limited(
-                                    &mut errors,
-                                    truncate_chars(output.trim(), 240),
-                                    20,
-                                );
+                                let snippet = truncate_chars(output.trim(), 240);
+                                push_unique_limited(&mut errors, snippet.clone(), 20);
+                                push_unique_limited(&mut active_errors, snippet, 10);
                             }
                         }
                     }
@@ -1519,6 +1540,7 @@ pub fn parse_codex_rollout(
         user_messages,
         turns,
         errors,
+        active_errors,
         detected_commits: commits,
         input_tokens,
         output_tokens,
@@ -1703,6 +1725,11 @@ pub fn build_inspect_response(
             None
         };
 
+        let selected_errors = match depth {
+            InspectDepth::Errors => p.errors,
+            _ => p.active_errors,
+        };
+
         (
             Some(p.session_file.to_string_lossy().into_owned()),
             p.current_goal.or_else(|| {
@@ -1715,7 +1742,7 @@ pub fn build_inspect_response(
             recent_conclusions,
             turns_slice,
             p.detected_commits,
-            p.errors,
+            selected_errors,
             usage,
         )
     } else {
@@ -1733,6 +1760,22 @@ pub fn build_inspect_response(
             None,
         )
     };
+
+    let mut errors = errors;
+    if conv.state == ConversationState::Error {
+        if !conv.state_reason.trim().is_empty() {
+            push_unique_limited(&mut errors, conv.state_reason.clone(), 12);
+        }
+        if let Some(ref scr) = raw_screen
+            && let Some(err) = detect_screen_error(scr)
+        {
+            push_unique_limited(&mut errors, err, 12);
+        } else if let Some(ref hint) = conv.screen_tail_hint
+            && let Some(err) = detect_screen_error(hint)
+        {
+            push_unique_limited(&mut errors, err, 12);
+        }
+    }
 
     let screen_out = match depth {
         InspectDepth::RawScreen => raw_screen,

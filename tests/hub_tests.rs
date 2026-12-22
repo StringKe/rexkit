@@ -1552,3 +1552,128 @@ fn busy_safe_delivery_prevents_false_positives_and_catches_paste_pills() {
         Some(DeliveryStatus::Delivered)
     );
 }
+
+// ---------------------------------------------------------------------------
+// 13. Active Errors vs Historical Tool Trial-and-Error Filtering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn summary_filters_recovered_tool_errors_while_errors_depth_preserves_history() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Claude: historical tool error followed by normal assistant reply -> active_errors empty, history preserved
+    let claude_recovered = dir.path().join("claude-recovered.jsonl");
+    fs::write(
+        &claude_recovered,
+        [
+            r#"{"type":"user","isMeta":false,"timestamp":"2026-05-03T10:00:00Z","message":{"role":"user","content":"Check logs"}}"#,
+            r#"{"type":"user","isMeta":false,"timestamp":"2026-05-03T10:00:05Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"Exit code 1: ls: missing_dir: No such file"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-05-03T10:00:10Z","message":{"model":"claude-opus-4-6","content":[{"type":"text","text":"Located the real log path and verified everything is healthy."}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let parsed_rec = parse_claude_jsonl(&claude_recovered, "claude-ok", Some("block:c1"), &[]).unwrap();
+    assert_eq!(parsed_rec.errors.len(), 1);
+    assert!(parsed_rec.active_errors.is_empty());
+
+    let conv_idle = sample_summary("block:c1", "claude-ok", Engine::Claude, ConversationState::Idle);
+    let summary_resp = build_inspect_response(
+        conv_idle.clone(),
+        Some(parsed_rec.clone()),
+        InspectDepth::Summary,
+        5,
+        10,
+        None,
+    );
+    assert!(summary_resp.errors.is_empty(), "recovered historical tool error must not pollute Summary");
+
+    let recent_resp = build_inspect_response(
+        conv_idle.clone(),
+        Some(parsed_rec.clone()),
+        InspectDepth::RecentTurns,
+        5,
+        10,
+        None,
+    );
+    assert!(recent_resp.errors.is_empty(), "recovered historical tool error must not pollute RecentTurns");
+
+    let errors_resp = build_inspect_response(
+        conv_idle,
+        Some(parsed_rec),
+        InspectDepth::Errors,
+        5,
+        10,
+        None,
+    );
+    assert_eq!(errors_resp.errors.len(), 1);
+    assert!(errors_resp.errors[0].contains("missing_dir"));
+
+    // 2. Codex: unrecovered latest tool failure (no normal assistant conclusion afterwards) -> shown in Summary!
+    let codex_stuck = dir.path().join("codex-stuck.jsonl");
+    fs::write(
+        &codex_stuck,
+        [
+            r#"{"timestamp":"2026-05-03T10:00:00Z","type":"session_meta","payload":{"id":"cdx-err","cwd":"/tmp/demo","model":"gpt-5.3-codex"}}"#,
+            r#"{"timestamp":"2026-05-03T10:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"Run tests"}}"#,
+            r#"{"timestamp":"2026-05-03T10:00:05Z","type":"response_item","payload":{"type":"function_call_output","output":"Process exited with code 1\nold failure"}}"#,
+            r#"{"timestamp":"2026-05-03T10:00:10Z","type":"event_msg","payload":{"type":"agent_message","message":"Fixed the first error, re-running now."}}"#,
+            r#"{"timestamp":"2026-05-03T10:00:15Z","type":"response_item","payload":{"type":"function_call_output","output":"Process exited with code 1\nlatest unrecovered panic"}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let parsed_cdx = parse_codex_rollout(&codex_stuck, "codex-err", Some("block:cdx"), &[]).unwrap();
+    assert_eq!(parsed_cdx.errors.len(), 2);
+    assert_eq!(parsed_cdx.active_errors.len(), 1);
+    assert!(parsed_cdx.active_errors[0].contains("latest unrecovered panic"));
+
+    let conv_cdx = sample_summary("block:cdx", "codex-err", Engine::Codex, ConversationState::Working);
+    let cdx_summary = build_inspect_response(
+        conv_cdx,
+        Some(parsed_cdx),
+        InspectDepth::Summary,
+        5,
+        10,
+        None,
+    );
+    assert_eq!(cdx_summary.errors.len(), 1);
+    assert!(cdx_summary.errors[0].contains("latest unrecovered panic"));
+
+    // 3. AGY: recovered step error cleared by normal PLANNER_RESPONSE, plus live ConversationState::Error surfaced in Summary
+    let agy_rec = dir
+        .path()
+        .join("brain")
+        .join("44444444-4444-4444-8444-444444444444")
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    fs::create_dir_all(agy_rec.parent().unwrap()).unwrap();
+    fs::write(
+        &agy_rec,
+        [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-05-03T10:00:00Z","content":"<USER_REQUEST>Build binary</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"TOOL_RESULT","status":"ERROR","created_at":"2026-05-03T10:00:05Z","error":"rg returned exit status 1"}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-05-03T10:00:10Z","model":"gemini-4-neon-high","response":"Build succeeded cleanly."}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let parsed_agy = parse_agy_transcript(&agy_rec, "agy-ok", Some("block:a1"), &[]).unwrap();
+    assert_eq!(parsed_agy.errors.len(), 1);
+    assert!(parsed_agy.active_errors.is_empty());
+
+    let mut conv_live_err = sample_summary("block:a1", "agy-ok", Engine::Agy, ConversationState::Error);
+    conv_live_err.state_reason = "screen error: API Error: 429 rate_limit_error".to_string();
+    conv_live_err.screen_tail_hint = Some("API Error: 429 rate_limit_error".to_string());
+    let live_err_resp = build_inspect_response(
+        conv_live_err,
+        Some(parsed_agy),
+        InspectDepth::Summary,
+        5,
+        10,
+        None,
+    );
+    assert!(!live_err_resp.errors.is_empty());
+    assert!(live_err_resp.errors.iter().any(|e| e.contains("429 rate_limit_error")));
+}
