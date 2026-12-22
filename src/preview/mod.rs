@@ -1,72 +1,142 @@
+pub mod embed;
 pub mod ipc;
+pub mod kitty;
 pub mod render;
+pub mod tui_hub;
+pub mod tui_md;
 pub mod watcher;
 pub mod window;
 
-pub use ipc::{PreviewRequest, PreviewResult, open_request};
+pub use embed::run_embed_mermaid;
+pub use ipc::{PreviewOpenOptions, PreviewRequest, PreviewResult, open_request};
 pub use render::{assets_health, render_request_standalone_html, render_standalone_html};
+pub use tui_hub::run_embed_hub;
+pub use tui_md::run_embed_markdown;
 pub use window::run_preview_window;
 
 use crate::config::Config;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
-/// Open a Markdown file in the singleton native preview window.
+/// Open a Markdown file using the configured preview mode (default: Rex embedded `split`).
 pub fn open_markdown_file(
     path: &Path,
     anchor: Option<&str>,
     cfg: &Config,
 ) -> Result<PreviewResult> {
+    open_markdown_file_with_opts(path, anchor, PreviewOpenOptions::default(), cfg)
+}
+
+/// Open a Markdown file with explicit preview mode and Rex anchor context.
+pub fn open_markdown_file_with_opts(
+    path: &Path,
+    anchor: Option<&str>,
+    opts: PreviewOpenOptions,
+    cfg: &Config,
+) -> Result<PreviewResult> {
     let abs = resolve_abs_path(path);
-    let title = abs
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(ToOwned::to_owned);
+    let title = opts.title.or_else(|| {
+        abs.file_name()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned)
+    });
     open_request(
         PreviewRequest::MarkdownFile {
             path: abs,
             anchor: anchor.map(ToOwned::to_owned),
             title,
-            watch: cfg.preview.watch_files,
-            pin: cfg.preview.always_on_top,
+            watch: opts.watch.unwrap_or(cfg.preview.watch_files),
+            pin: opts.pin.unwrap_or(cfg.preview.always_on_top),
+            mode: opts.mode,
+            session_id: opts.session_id,
+            block_id: opts.block_id,
         },
         cfg,
     )
 }
 
-/// Open inline Markdown content in the singleton native preview window.
+/// Open inline Markdown content using the configured preview mode.
 pub fn open_markdown_content(
     content: &str,
     title: Option<&str>,
     cfg: &Config,
 ) -> Result<PreviewResult> {
+    open_markdown_content_with_opts(
+        content,
+        PreviewOpenOptions {
+            title: title.map(ToOwned::to_owned),
+            ..Default::default()
+        },
+        cfg,
+    )
+}
+
+/// Open inline Markdown content with explicit preview mode and Rex anchor context.
+pub fn open_markdown_content_with_opts(
+    content: &str,
+    opts: PreviewOpenOptions,
+    cfg: &Config,
+) -> Result<PreviewResult> {
     open_request(
         PreviewRequest::MarkdownContent {
             content: content.to_string(),
-            title: title.unwrap_or("Markdown 预览").to_string(),
-            pin: cfg.preview.always_on_top,
+            title: opts.title.unwrap_or_else(|| "Markdown 预览".to_string()),
+            pin: opts.pin.unwrap_or(cfg.preview.always_on_top),
+            mode: opts.mode,
+            session_id: opts.session_id,
+            block_id: opts.block_id,
         },
         cfg,
     )
 }
 
-/// Open a Mermaid diagram in the singleton native preview window.
+/// Open a Mermaid diagram using the configured preview mode.
 pub fn open_mermaid(code: &str, title: Option<&str>, cfg: &Config) -> Result<PreviewResult> {
+    open_mermaid_with_opts(
+        code,
+        PreviewOpenOptions {
+            title: title.map(ToOwned::to_owned),
+            ..Default::default()
+        },
+        cfg,
+    )
+}
+
+/// Open a Mermaid diagram with explicit preview mode and Rex anchor context.
+pub fn open_mermaid_with_opts(
+    code: &str,
+    opts: PreviewOpenOptions,
+    cfg: &Config,
+) -> Result<PreviewResult> {
     open_request(
         PreviewRequest::Mermaid {
             code: code.to_string(),
-            title: title.unwrap_or("Mermaid 图表").to_string(),
-            pin: cfg.preview.always_on_top,
+            title: opts.title.unwrap_or_else(|| "Mermaid 图表".to_string()),
+            pin: opts.pin.unwrap_or(cfg.preview.always_on_top),
+            mode: opts.mode,
+            session_id: opts.session_id,
+            block_id: opts.block_id,
         },
         cfg,
     )
 }
 
-/// Open (or focus and refresh) the Rex Hub live conversation dashboard tab.
+/// Open the Rex Hub live conversation dashboard using the configured preview mode.
 pub fn open_hub_dashboard(cfg: &Config) -> Result<PreviewResult> {
+    open_hub_dashboard_with_opts(PreviewOpenOptions::default(), cfg)
+}
+
+/// Open the Rex Hub live conversation dashboard with explicit preview mode and Rex anchor context.
+pub fn open_hub_dashboard_with_opts(
+    opts: PreviewOpenOptions,
+    cfg: &Config,
+) -> Result<PreviewResult> {
     open_request(
         PreviewRequest::HubDashboard {
-            pin: cfg.preview.always_on_top,
+            pin: opts.pin.unwrap_or(cfg.preview.always_on_top),
+            mode: opts.mode,
+            session_id: opts.session_id,
+            block_id: opts.block_id,
         },
         cfg,
     )

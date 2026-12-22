@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::rex_client::{find_git_root, BlockPathContext};
 
-pub use dispatch::{dispatch_target, plan_dispatch};
+pub use dispatch::{
+    dispatch_target, dispatch_target_in_context, plan_dispatch, plan_dispatch_in_context,
+};
 pub use extract::{detect_at_utf16, extract_mermaid_blocks, resolve_input, scan_paths};
 pub use resolve::{classify_path, normalize_path, parse_location_suffix, resolve_candidate};
 pub use utf16::{byte_span_to_utf16_span, byte_to_utf16_offset, utf16_len, utf16_to_byte_offset};

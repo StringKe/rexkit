@@ -171,7 +171,16 @@ mod macos {
         rect: ScreenRect,
         query_point: CGPoint,
         session_id: Option<String>,
+        block_id: Option<String>,
         updated_at: Instant,
+    }
+
+    #[derive(Debug)]
+    struct ComputedHit {
+        target: HitTarget,
+        rect: ScreenRect,
+        session_id: Option<String>,
+        block_id: Option<String>,
     }
 
     #[derive(Debug)]
@@ -179,6 +188,7 @@ mod macos {
         target: HitTarget,
         alt: bool,
         session_id: Option<String>,
+        block_id: Option<String>,
     }
 
     struct TapShared {
@@ -242,7 +252,7 @@ mod macos {
         cfg: &Config,
         cache: &Arc<RexContextCache>,
         nonblocking_cache: bool,
-    ) -> Option<(HitTarget, ScreenRect, Option<String>)> {
+    ) -> Option<ComputedHit> {
         let context_lines = if cfg.companion.intercept_mermaid {
             24
         } else {
@@ -263,6 +273,7 @@ mod macos {
         };
 
         let session_id = cached_ctx.as_ref().map(|c| c.context.session_id.clone());
+        let block_id = cached_ctx.as_ref().map(|c| c.context.block_id.clone());
         let columns = cached_ctx.as_ref().and_then(|c| c.columns);
         let resolve_ctx = cached_ctx
             .map(|c| ResolveContext::from(c.context))
@@ -282,7 +293,14 @@ mod macos {
         let span = match &target {
             HitTarget::Path(resolved) => resolved.span_utf16,
             HitTarget::Mermaid { span_utf16, .. } => Some(*span_utf16),
-            HitTarget::PassthroughUrl(_) => return Some((target, ScreenRect::new(point.x, point.y, 1.0, 1.0), session_id)),
+            HitTarget::PassthroughUrl(_) => {
+                return Some(ComputedHit {
+                    target,
+                    rect: ScreenRect::new(point.x, point.y, 1.0, 1.0),
+                    session_id,
+                    block_id,
+                });
+            }
         };
 
         let cg_rect = span
@@ -294,7 +312,12 @@ mod macos {
                 )
             });
 
-        Some((target, screen_rect_from_cg(cg_rect), session_id))
+        Some(ComputedHit {
+            target,
+            rect: screen_rect_from_cg(cg_rect),
+            session_id,
+            block_id,
+        })
     }
 
     fn spawn_hover_worker(shared: Arc<TapShared>) {
@@ -351,7 +374,12 @@ mod macos {
                     }
 
                     match outcome {
-                        Some((target, rect, session_id)) => {
+                        Some(ComputedHit {
+                            target,
+                            rect,
+                            session_id,
+                            block_id,
+                        }) => {
                             let actionable = matches!(
                                 &target,
                                 HitTarget::Path(_) | HitTarget::Mermaid { .. }
@@ -367,6 +395,7 @@ mod macos {
                                     rect,
                                     query_point: req.point,
                                     session_id,
+                                    block_id,
                                     updated_at: Instant::now(),
                                 });
                             }
@@ -401,11 +430,12 @@ mod macos {
                 while let Ok(job) = rx.recv() {
                     match job.target {
                         HitTarget::Path(resolved) => {
-                            if let Err(err) = crate::opener::dispatch_target(
+                            if let Err(err) = crate::opener::dispatch_target_in_context(
                                 &resolved,
                                 job.alt,
                                 &cfg,
                                 job.session_id.as_deref(),
+                                job.block_id.as_deref(),
                                 false,
                             ) {
                                 tracing::warn!(
@@ -416,8 +446,14 @@ mod macos {
                             }
                         }
                         HitTarget::Mermaid { code, title, .. } => {
+                            let opts = crate::preview::PreviewOpenOptions {
+                                title,
+                                session_id: job.session_id,
+                                block_id: job.block_id,
+                                ..Default::default()
+                            };
                             if let Err(err) =
-                                crate::preview::open_mermaid(&code, title.as_deref(), &cfg)
+                                crate::preview::open_mermaid_with_opts(&code, opts, &cfg)
                             {
                                 tracing::warn!(
                                     error = %err,
@@ -542,27 +578,28 @@ mod macos {
                 let mut matched = shared.active_hit.lock().ok().and_then(|g| {
                     g.as_ref()
                         .filter(|h| hit_matches_point(h, pt))
-                        .map(|h| (h.target.clone(), h.session_id.clone()))
+                        .map(|h| (h.target.clone(), h.session_id.clone(), h.block_id.clone()))
                 });
 
                 // 2. Fast timeout-bounded fallback if user pressed Cmd+Click before hover settled.
                 if matched.is_none() {
-                    if let Some((target, _rect, session_id)) =
+                    if let Some(hit) =
                         compute_hit_at_point(pt, &shared.cfg, &shared.cache, true)
                     {
-                        matched = Some((target, session_id));
+                        matched = Some((hit.target, hit.session_id, hit.block_id));
                     }
                 }
 
                 match matched {
-                    Some((target @ HitTarget::Path(_), session_id))
-                    | Some((target @ HitTarget::Mermaid { .. }, session_id)) => {
+                    Some((target @ HitTarget::Path(_), session_id, block_id))
+                    | Some((target @ HitTarget::Mermaid { .. }, session_id, block_id)) => {
                         shared.suppress_next_mouse_up.store(true, Ordering::SeqCst);
                         shared.clear_hit_and_hide();
                         let _ = shared.dispatch_tx.send(DispatchJob {
                             target,
                             alt: alt_down,
                             session_id,
+                            block_id,
                         });
                         std::ptr::null_mut()
                     }

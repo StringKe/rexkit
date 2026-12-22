@@ -57,9 +57,20 @@ pub struct CompanionConfig {
     pub intercept_mermaid: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewMode {
+    Split,
+    Float,
+    Window,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PreviewConfig {
+    pub mode: PreviewMode,
+    pub split_ratio: f64,
+    pub float_bounds: [f64; 4],
     pub always_on_top: bool,
     pub width: u32,
     pub height: u32,
@@ -110,6 +121,9 @@ impl Default for CompanionConfig {
 impl Default for PreviewConfig {
     fn default() -> Self {
         Self {
+            mode: PreviewMode::Split,
+            split_ratio: 0.55,
+            float_bounds: [0.10, 0.08, 0.80, 0.84],
             always_on_top: false,
             width: 1100,
             height: 780,
@@ -164,13 +178,57 @@ impl Config {
         Self::data_dir().join("preview.sock")
     }
 
+    pub fn embed_cache_dir() -> PathBuf {
+        Self::data_dir().join("embed-cache")
+    }
+
     pub fn hub_db_path() -> PathBuf {
         Self::data_dir().join("hub.db")
     }
 
     pub fn load() -> Result<Self> {
         let path = Self::config_path();
-        Self::load_from(&path)
+        let mut cfg = Self::load_from(&path)?;
+        cfg.apply_env_overrides();
+        Ok(cfg)
+    }
+
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("REXKIT_PREVIEW_MODE") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "split" => self.preview.mode = PreviewMode::Split,
+                "float" => self.preview.mode = PreviewMode::Float,
+                "window" => self.preview.mode = PreviewMode::Window,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("REXKIT_OPENER_FOLDER") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "finder" => self.opener.folder_action = FolderAction::Finder,
+                "cursor" => self.opener.folder_action = FolderAction::Cursor,
+                "code" => self.opener.folder_action = FolderAction::Code,
+                "rex_tab" => self.opener.folder_action = FolderAction::RexTab,
+                "open" => self.opener.folder_action = FolderAction::Open,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("REXKIT_OPENER_EDITOR") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "cursor" => self.opener.editor = EditorKind::Cursor,
+                "code" => self.opener.editor = EditorKind::Code,
+                "zed" => self.opener.editor = EditorKind::Zed,
+                "open" => self.opener.editor = EditorKind::Open,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("REXKIT_OPENER_MARKDOWN") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "preview" => self.opener.markdown_action = MarkdownAction::Preview,
+                "editor" => self.opener.markdown_action = MarkdownAction::Editor,
+                "open" => self.opener.markdown_action = MarkdownAction::Open,
+                _ => {}
+            }
+        }
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -182,5 +240,18 @@ impl Config {
         let cfg: Config = toml::from_str(&raw)
             .with_context(|| format!("failed to parse config: {}", path.display()))?;
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_preview_mode_is_split() {
+        let cfg = Config::default();
+        assert_eq!(cfg.preview.mode, PreviewMode::Split);
+        assert!((cfg.preview.split_ratio - 0.55).abs() < f64::EPSILON);
+        assert_eq!(cfg.preview.float_bounds, [0.10, 0.08, 0.80, 0.84]);
     }
 }

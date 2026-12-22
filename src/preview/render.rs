@@ -115,12 +115,18 @@ pub fn render_standalone_html(content: &str, is_mermaid: bool) -> String {
             code: content.to_string(),
             title: "Mermaid Diagram".to_string(),
             pin: false,
+            mode: None,
+            session_id: None,
+            block_id: None,
         }
     } else {
         PreviewRequest::MarkdownContent {
             content: content.to_string(),
             title: "Markdown Preview".to_string(),
             pin: false,
+            mode: None,
+            session_id: None,
+            block_id: None,
         }
     };
     render_request_standalone_html(&req).unwrap_or_default()
@@ -354,6 +360,9 @@ mod tests {
             content: "# 测试\n\n</script><img src=x onerror=alert(1)>\n\n```mermaid\ngraph TD\n  A-->B\n```".into(),
             title: "安全测试 <script>".into(),
             pin: false,
+            mode: None,
+            session_id: None,
+            block_id: None,
         };
         let html = render_request_standalone_html(&req).unwrap();
         assert!(html.contains("<title>安全测试 &lt;script&gt; — RexKit Preview</title>"));
@@ -380,6 +389,9 @@ mod tests {
             title: None,
             watch: true,
             pin: false,
+            mode: None,
+            session_id: None,
+            block_id: None,
         })
         .unwrap();
         assert!(html.contains("doc.md"));

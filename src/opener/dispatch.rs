@@ -3,13 +3,32 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
-use crate::config::{Config, EditorKind, FolderAction, MarkdownAction};
+use crate::config::{Config, EditorKind, FolderAction, MarkdownAction, PreviewMode};
 use crate::rex_client::RexClient;
 
 use super::{DispatchOutcome, ResolvedTarget, TargetKind};
 
+fn preview_mode_label(mode: PreviewMode) -> &'static str {
+    match mode {
+        PreviewMode::Split => "split",
+        PreviewMode::Float => "float",
+        PreviewMode::Window => "window",
+    }
+}
+
 /// Computes the planned dispatch outcome without executing any external process or IPC.
 pub fn plan_dispatch(target: &ResolvedTarget, alt: bool, cfg: &Config) -> DispatchOutcome {
+    plan_dispatch_in_context(target, alt, cfg, None, None)
+}
+
+/// Computes the planned dispatch outcome including optional Rex session/block anchor context.
+pub fn plan_dispatch_in_context(
+    target: &ResolvedTarget,
+    alt: bool,
+    cfg: &Config,
+    session_id: Option<&str>,
+    block_id: Option<&str>,
+) -> DispatchOutcome {
     let target_str = format_path_line_col(&target.path, target.line, target.column);
     match target.kind {
         TargetKind::Directory => {
@@ -38,14 +57,23 @@ pub fn plan_dispatch(target: &ResolvedTarget, alt: bool, cfg: &Config) -> Dispat
             }
         }
         TargetKind::Markdown => match cfg.opener.markdown_action {
-            MarkdownAction::Preview => DispatchOutcome {
-                action: "preview_markdown".to_string(),
-                target: target.path.display().to_string(),
-                detail: target
-                    .anchor
-                    .as_ref()
-                    .map(|a| format!("anchor=#{a}")),
-            },
+            MarkdownAction::Preview => {
+                let mut parts = vec![format!("mode={}", preview_mode_label(cfg.preview.mode))];
+                if let Some(ref a) = target.anchor {
+                    parts.push(format!("anchor=#{a}"));
+                }
+                if let Some(sid) = session_id {
+                    parts.push(format!("session={sid}"));
+                }
+                if let Some(bid) = block_id {
+                    parts.push(format!("block={bid}"));
+                }
+                DispatchOutcome {
+                    action: "preview_markdown".to_string(),
+                    target: target.path.display().to_string(),
+                    detail: Some(parts.join(", ")),
+                }
+            }
             MarkdownAction::Editor => plan_editor_dispatch(target, &target_str, cfg),
             MarkdownAction::Open => DispatchOutcome {
                 action: "open".to_string(),
@@ -91,7 +119,7 @@ fn plan_editor_dispatch(
     }
 }
 
-/// Dispatches a resolved target according to `Config` (or returns the planned action when `dry_run` is true).
+/// Dispatches a resolved target according to `Config` (backwards-compatible wrapper without `block_id`).
 pub fn dispatch_target(
     target: &ResolvedTarget,
     alt: bool,
@@ -99,7 +127,20 @@ pub fn dispatch_target(
     session_id: Option<&str>,
     dry_run: bool,
 ) -> Result<DispatchOutcome> {
-    let planned = plan_dispatch(target, alt, cfg);
+    dispatch_target_in_context(target, alt, cfg, session_id, None, dry_run)
+}
+
+/// Dispatches a resolved target according to `Config`, forwarding both `session_id` and
+/// `block_id` so embedded Rex previews (`split`/`float`) anchor beside the clicked pane.
+pub fn dispatch_target_in_context(
+    target: &ResolvedTarget,
+    alt: bool,
+    cfg: &Config,
+    session_id: Option<&str>,
+    block_id: Option<&str>,
+    dry_run: bool,
+) -> Result<DispatchOutcome> {
+    let planned = plan_dispatch_in_context(target, alt, cfg, session_id, block_id);
     if dry_run {
         return Ok(planned);
     }
@@ -136,15 +177,24 @@ pub fn dispatch_target(
         }
         TargetKind::Markdown => match cfg.opener.markdown_action {
             MarkdownAction::Preview => {
-                let res = crate::preview::open_markdown_file(
+                let opts = crate::preview::PreviewOpenOptions {
+                    mode: None,
+                    session_id: session_id.map(ToOwned::to_owned),
+                    block_id: block_id.map(ToOwned::to_owned),
+                    ..Default::default()
+                };
+                let res = crate::preview::open_markdown_file_with_opts(
                     &target.path,
                     target.anchor.as_deref(),
+                    opts,
                     cfg,
                 )?;
                 return Ok(DispatchOutcome {
                     action: "preview_markdown".to_string(),
                     target: target.path.display().to_string(),
-                    detail: res.message.or_else(|| Some(format!("tab_id={}", res.tab_id))),
+                    detail: res
+                        .message
+                        .or_else(|| Some(format!("mode={}, tab_id={}", res.mode, res.tab_id))),
                 });
             }
             MarkdownAction::Editor => {

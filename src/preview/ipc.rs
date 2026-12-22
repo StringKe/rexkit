@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, PreviewMode};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -19,6 +19,22 @@ fn default_watch() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewOpenOptions {
+    #[serde(default)]
+    pub mode: Option<PreviewMode>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub block_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub watch: Option<bool>,
+    #[serde(default)]
+    pub pin: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PreviewRequest {
@@ -32,24 +48,90 @@ pub enum PreviewRequest {
         watch: bool,
         #[serde(default)]
         pin: bool,
+        #[serde(default)]
+        mode: Option<PreviewMode>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        block_id: Option<String>,
     },
     MarkdownContent {
         content: String,
         title: String,
         #[serde(default)]
         pin: bool,
+        #[serde(default)]
+        mode: Option<PreviewMode>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        block_id: Option<String>,
     },
     Mermaid {
         code: String,
         title: String,
         #[serde(default)]
         pin: bool,
+        #[serde(default)]
+        mode: Option<PreviewMode>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        block_id: Option<String>,
     },
     HubDashboard {
         #[serde(default)]
         pin: bool,
+        #[serde(default)]
+        mode: Option<PreviewMode>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        block_id: Option<String>,
     },
     Focus,
+}
+
+impl PreviewRequest {
+    pub fn requested_mode(&self) -> Option<PreviewMode> {
+        match self {
+            Self::MarkdownFile { mode, .. }
+            | Self::MarkdownContent { mode, .. }
+            | Self::Mermaid { mode, .. }
+            | Self::HubDashboard { mode, .. } => *mode,
+            Self::Focus => Some(PreviewMode::Window),
+        }
+    }
+
+    pub fn set_mode(&mut self, new_mode: Option<PreviewMode>) {
+        match self {
+            Self::MarkdownFile { mode, .. }
+            | Self::MarkdownContent { mode, .. }
+            | Self::Mermaid { mode, .. }
+            | Self::HubDashboard { mode, .. } => *mode = new_mode,
+            Self::Focus => {}
+        }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::MarkdownFile { session_id, .. }
+            | Self::MarkdownContent { session_id, .. }
+            | Self::Mermaid { session_id, .. }
+            | Self::HubDashboard { session_id, .. } => session_id.as_deref(),
+            Self::Focus => None,
+        }
+    }
+
+    pub fn block_id(&self) -> Option<&str> {
+        match self {
+            Self::MarkdownFile { block_id, .. }
+            | Self::MarkdownContent { block_id, .. }
+            | Self::Mermaid { block_id, .. }
+            | Self::HubDashboard { block_id, .. } => block_id.as_deref(),
+            Self::Focus => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -143,14 +225,19 @@ pub fn send_request_to_socket(
     decode_result(&resp_line)
 }
 
-/// Deliver a `PreviewRequest` to the singleton preview window, auto-launching
-/// `rexkit preview-window` detached if no instance is currently listening.
-pub fn open_request(req: PreviewRequest, _cfg: &Config) -> Result<PreviewResult> {
+/// Deliver a `PreviewRequest` directly to the singleton native `WKWebView` preview window,
+/// auto-launching `rexkit preview-window` detached if no instance is currently listening.
+pub fn open_request_window(req: PreviewRequest, _cfg: &Config) -> Result<PreviewResult> {
     let socket_path = Config::preview_socket_path();
-    open_request_at(&socket_path, req, || spawn_preview_window_detached())
+    open_request_at(&socket_path, req, spawn_preview_window_detached)
 }
 
-/// Testable core for `open_request` with custom socket path and spawner.
+/// Route a `PreviewRequest` according to `req.mode` / `cfg.preview.mode` (`Split` / `Float` / `Window`).
+pub fn open_request(req: PreviewRequest, cfg: &Config) -> Result<PreviewResult> {
+    crate::preview::embed::open_request_routed(req, cfg)
+}
+
+/// Testable core for `open_request_window` with custom socket path and spawner.
 pub fn open_request_at<F>(
     socket_path: &Path,
     req: PreviewRequest,
@@ -347,18 +434,32 @@ mod tests {
                 title: Some("README".into()),
                 watch: true,
                 pin: false,
+                mode: Some(PreviewMode::Split),
+                session_id: Some("sess-1".into()),
+                block_id: Some("block:1".into()),
             },
             PreviewRequest::MarkdownContent {
                 content: "# 标题\n\n```mermaid\ngraph TD\n  A-->B\n```".into(),
                 title: "内联文档".into(),
                 pin: true,
+                mode: Some(PreviewMode::Float),
+                session_id: None,
+                block_id: None,
             },
             PreviewRequest::Mermaid {
                 code: "sequenceDiagram\n  Alice->>Bob: 你好 🚀".into(),
                 title: "时序图".into(),
                 pin: false,
+                mode: None,
+                session_id: None,
+                block_id: None,
             },
-            PreviewRequest::HubDashboard { pin: true },
+            PreviewRequest::HubDashboard {
+                pin: true,
+                mode: Some(PreviewMode::Window),
+                session_id: None,
+                block_id: None,
+            },
             PreviewRequest::Focus,
         ];
 
@@ -421,6 +522,9 @@ mod tests {
                 code: "graph LR\n  A-->B".into(),
                 title: "demo".into(),
                 pin: false,
+                mode: None,
+                session_id: None,
+                block_id: None,
             },
             Duration::from_secs(2),
         )
@@ -449,9 +553,13 @@ mod tests {
 
         let res = open_request_at(
             &sock,
-            PreviewRequest::HubDashboard { pin: true },
+            PreviewRequest::HubDashboard {
+                pin: true,
+                mode: Some(PreviewMode::Window),
+                session_id: None,
+                block_id: None,
+            },
             move || {
-                // Simulate preview-window starting up 120ms later
                 thread::spawn(move || {
                     thread::sleep(Duration::from_millis(120));
                     if let Ok(BindOutcome::Bound { listener, guard }) =

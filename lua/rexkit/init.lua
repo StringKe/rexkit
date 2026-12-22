@@ -1,5 +1,15 @@
--- rexkit: Rex terminal companion Lua integration.
--- Install via `rexkit install --lua` or require("rexkit").setup({}) in ~/.config/rex/init.lua.
+-- rexkit: Standard Rex init.lua plugin integration.
+-- Usage in ~/.config/rex/init.lua:
+--   require("rexkit").setup({
+--     preview = { mode = "split" },
+--     opener = { folder = "finder", editor = "cursor", markdown = "preview" },
+--     keys = {
+--       open_picker = "shift+cmd+o",
+--       mermaid_preview = "shift+cmd+m",
+--       hub_picker = "shift+cmd+k",
+--       hub_dashboard = "alt+shift+cmd+k",
+--     },
+--   })
 
 local M = {}
 
@@ -30,6 +40,36 @@ local function resolve_bin(opts)
   return "rexkit"
 end
 
+local function env_prefix(opts)
+  local pairs_list = {}
+  local preview = type(opts.preview) == "table" and opts.preview or {}
+  local opener = type(opts.opener) == "table" and opts.opener or {}
+  if preview.mode and preview.mode ~= "" then
+    table.insert(pairs_list, "REXKIT_PREVIEW_MODE=" .. shell_quote(preview.mode))
+  end
+  if opener.folder and opener.folder ~= "" then
+    table.insert(pairs_list, "REXKIT_OPENER_FOLDER=" .. shell_quote(opener.folder))
+  end
+  if opener.editor and opener.editor ~= "" then
+    table.insert(pairs_list, "REXKIT_OPENER_EDITOR=" .. shell_quote(opener.editor))
+  end
+  if opener.markdown and opener.markdown ~= "" then
+    table.insert(pairs_list, "REXKIT_OPENER_MARKDOWN=" .. shell_quote(opener.markdown))
+  end
+  if #pairs_list == 0 then
+    return ""
+  end
+  return "env " .. table.concat(pairs_list, " ") .. " "
+end
+
+local function join_shell_args(bin, argv, opts)
+  local parts = { shell_quote(bin) }
+  for _, a in ipairs(argv) do
+    table.insert(parts, shell_quote(a))
+  end
+  return env_prefix(opts) .. table.concat(parts, " ")
+end
+
 local function exec_capture(cmd)
   local handle = io.popen(cmd .. " 2>/dev/null", "r")
   if not handle then
@@ -43,22 +83,15 @@ local function exec_capture(cmd)
   return out, nil
 end
 
-local function exec_detached(bin, argv)
+local function exec_detached(bin, argv, opts)
+  local cmd = join_shell_args(bin, argv, opts)
   if type(rex) == "table" and type(rex.exec) == "table" and type(rex.exec.start) == "function" then
-    local full = { bin }
-    for _, a in ipairs(argv) do
-      table.insert(full, tostring(a))
-    end
-    local ok = pcall(rex.exec.start, full)
+    local ok = pcall(rex.exec.start, { "/bin/sh", "-c", cmd .. " >/dev/null 2>&1 &" })
     if ok then
       return
     end
   end
-  local parts = { shell_quote(bin) }
-  for _, a in ipairs(argv) do
-    table.insert(parts, shell_quote(a))
-  end
-  os.execute(table.concat(parts, " ") .. " >/dev/null 2>&1 &")
+  os.execute(cmd .. " >/dev/null 2>&1 &")
 end
 
 local function decode_json(raw)
@@ -97,12 +130,12 @@ local function scope_args_list(ctx)
   return args
 end
 
-local function join_shell_args(bin, argv)
-  local parts = { shell_quote(bin) }
-  for _, a in ipairs(argv) do
-    table.insert(parts, shell_quote(a))
+local function preview_mode_args(opts)
+  local preview = type(opts.preview) == "table" and opts.preview or {}
+  if preview.mode and preview.mode ~= "" then
+    return { "--mode", tostring(preview.mode) }
   end
-  return table.concat(parts, " ")
+  return {}
 end
 
 local function picked_id(result)
@@ -115,7 +148,7 @@ local function picked_id(result)
   return nil
 end
 
-local function open_picker(bin, ctx)
+local function open_picker(bin, opts, ctx)
   local scope = scope_args_list(ctx)
   local scan_argv = { "scan" }
   for _, a in ipairs(scope) do
@@ -123,7 +156,7 @@ local function open_picker(bin, ctx)
   end
   table.insert(scan_argv, "--json")
 
-  local raw = exec_capture(join_shell_args(bin, scan_argv))
+  local raw = exec_capture(join_shell_args(bin, scan_argv, opts))
   local items = decode_json(raw)
   if type(items) ~= "table" or #items == 0 then
     log_msg("rexkit: 当前屏幕未识别到可打开的路径")
@@ -171,11 +204,11 @@ local function open_picker(bin, ctx)
     for _, a in ipairs(scope) do
       table.insert(open_argv, a)
     end
-    exec_detached(bin, open_argv)
+    exec_detached(bin, open_argv, opts)
   end
 end
 
-local function mermaid_preview(bin, ctx)
+local function mermaid_preview(bin, opts, ctx)
   local scope = scope_args_list(ctx)
   local list_argv = { "view", "mermaid", "--from-screen", "--list" }
   for _, a in ipairs(scope) do
@@ -183,7 +216,7 @@ local function mermaid_preview(bin, ctx)
   end
   table.insert(list_argv, "--json")
 
-  local raw = exec_capture(join_shell_args(bin, list_argv))
+  local raw = exec_capture(join_shell_args(bin, list_argv, opts))
   local blocks = decode_json(raw)
   if type(blocks) ~= "table" or #blocks == 0 then
     log_msg("rexkit: 当前屏幕未发现 Mermaid 代码块")
@@ -219,14 +252,17 @@ local function mermaid_preview(bin, ctx)
   end
 
   local view_argv = { "view", "mermaid", "--from-screen", "--index", tostring(chosen_idx) }
+  for _, a in ipairs(preview_mode_args(opts)) do
+    table.insert(view_argv, a)
+  end
   for _, a in ipairs(scope) do
     table.insert(view_argv, a)
   end
-  exec_detached(bin, view_argv)
+  exec_detached(bin, view_argv, opts)
 end
 
-local function hub_picker(bin, _ctx)
-  local raw = exec_capture(join_shell_args(bin, { "hub", "ls", "--json" }))
+local function hub_picker(bin, opts, _ctx)
+  local raw = exec_capture(join_shell_args(bin, { "hub", "ls", "--json" }, opts))
   local resp = decode_json(raw)
   local convs = resp
   if type(resp) == "table" and type(resp.conversations) == "table" then
@@ -274,13 +310,60 @@ local function hub_picker(bin, _ctx)
         table.insert(focus_argv, "--session")
         table.insert(focus_argv, hit.session_id)
       end
-      exec_detached(bin, focus_argv)
+      exec_detached(bin, focus_argv, opts)
     end
   end
 end
 
-local function hub_dashboard(bin, _ctx)
-  exec_detached(bin, { "hub", "dashboard" })
+local function hub_dashboard(bin, opts, ctx)
+  local scope = scope_args_list(ctx)
+  local argv = { "hub", "dashboard" }
+  for _, a in ipairs(preview_mode_args(opts)) do
+    table.insert(argv, a)
+  end
+  for _, a in ipairs(scope) do
+    table.insert(argv, a)
+  end
+  exec_detached(bin, argv, opts)
+end
+
+local function companion_pid_path()
+  local data_dir = os.getenv("REXKIT_DATA_DIR")
+  if data_dir and data_dir ~= "" then
+    return data_dir .. "/companion.pid"
+  end
+  local home = os.getenv("HOME") or "."
+  return home .. "/Library/Application Support/rexkit/companion.pid"
+end
+
+local function toggle_companion(bin, opts)
+  local pid_file = companion_pid_path()
+  local dir = pid_file:match("^(.*)/[^/]+$") or "."
+  local start_cmd = join_shell_args(bin, { "companion" }, opts)
+  local script = table.concat({
+    "mkdir -p " .. shell_quote(dir),
+    "PID_FILE=" .. shell_quote(pid_file),
+    "if [ -f \"$PID_FILE\" ]; then",
+    "  PID=$(cat \"$PID_FILE\" 2>/dev/null)",
+    "  if [ -n \"$PID\" ] && kill -0 \"$PID\" 2>/dev/null; then",
+    "    kill \"$PID\" 2>/dev/null || true",
+    "    rm -f \"$PID_FILE\"",
+    "    echo stopped",
+    "    exit 0",
+    "  fi",
+    "  rm -f \"$PID_FILE\"",
+    "fi",
+    "nohup " .. start_cmd .. " >/dev/null 2>&1 </dev/null &",
+    "echo $! > \"$PID_FILE\"",
+    "echo started",
+  }, "\n")
+
+  local state = exec_capture("/bin/sh -c " .. shell_quote(script))
+  if state and state:match("stopped") then
+    log_msg("rexkit: Cmd+Click Helper 已停止")
+  else
+    log_msg("rexkit: Cmd+Click Helper 已启动")
+  end
 end
 
 function M.setup(opts)
@@ -301,28 +384,35 @@ function M.setup(opts)
       name = "rexkit_open_picker",
       title = "RexKit: 扫描并打开路径",
       run = function(ctx)
-        open_picker(bin, ctx)
+        open_picker(bin, opts, ctx)
       end,
     })
     rex.action({
       name = "rexkit_mermaid_preview",
       title = "RexKit: 预览当前屏 Mermaid 图表",
       run = function(ctx)
-        mermaid_preview(bin, ctx)
+        mermaid_preview(bin, opts, ctx)
       end,
     })
     rex.action({
       name = "rexkit_hub_picker",
       title = "RexKit Hub: 切换活跃对话",
       run = function(ctx)
-        hub_picker(bin, ctx)
+        hub_picker(bin, opts, ctx)
       end,
     })
     rex.action({
       name = "rexkit_hub_dashboard",
       title = "RexKit Hub: 打开实时态势看板",
       run = function(ctx)
-        hub_dashboard(bin, ctx)
+        hub_dashboard(bin, opts, ctx)
+      end,
+    })
+    rex.action({
+      name = "rexkit_companion_toggle",
+      title = "RexKit: Toggle Cmd+Click Helper",
+      run = function(_ctx)
+        toggle_companion(bin, opts)
       end,
     })
   end

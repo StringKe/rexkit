@@ -1,0 +1,1069 @@
+use crate::config::{Config, PreviewMode};
+use crate::preview::ipc::{PreviewRequest, PreviewResult, open_request_window};
+use crate::preview::kitty::{
+    TerminalGeometry, clear_kitty_images, draw_kitty_png, fit_image_cells, png_dimensions,
+};
+use crate::preview::tui_md::truncate_display;
+use crate::preview::{PreviewOpenOptions, open_mermaid_with_opts};
+use crate::rex_client::RexClient;
+use anyhow::{Context, Result, anyhow};
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::style::{
+    Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
+};
+use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use unicode_width::UnicodeWidthStr;
+use uuid::Uuid;
+
+/// Route a `PreviewRequest` according to its effective `PreviewMode` (`Split` / `Float` / `Window`),
+/// automatically falling back to `Window` if Rex is unavailable or no active session exists.
+pub fn open_request_routed(req: PreviewRequest, cfg: &Config) -> Result<PreviewResult> {
+    open_request_routed_with_fns(
+        req,
+        cfg,
+        |r, mode, c| try_open_embedded(r, mode, c),
+        |r, c| open_request_window(r, c),
+    )
+}
+
+fn open_request_routed_with_fns<FE, FW>(
+    req: PreviewRequest,
+    cfg: &Config,
+    embed_fn: FE,
+    window_fn: FW,
+) -> Result<PreviewResult>
+where
+    FE: FnOnce(&PreviewRequest, PreviewMode, &Config) -> Result<PreviewResult>,
+    FW: FnOnce(PreviewRequest, &Config) -> Result<PreviewResult>,
+{
+    let mode = effective_mode(&req, cfg);
+    if matches!(req, PreviewRequest::Focus) || mode == PreviewMode::Window {
+        return window_fn(req, cfg);
+    }
+
+    match embed_fn(&req, mode, cfg) {
+        Ok(res) => Ok(res),
+        Err(embed_err) => {
+            let mut fallback_req = req.clone();
+            fallback_req.set_mode(Some(PreviewMode::Window));
+            let mut res = window_fn(fallback_req, cfg).with_context(|| {
+                format!("embedded preview failed ({embed_err}) and window fallback also failed")
+            })?;
+            res.mode = "window_fallback".into();
+            res.message = Some(format!(
+                "内嵌预览不可用（{embed_err}），已自动回退到独立窗口模式"
+            ));
+            Ok(res)
+        }
+    }
+}
+
+pub fn effective_mode(req: &PreviewRequest, cfg: &Config) -> PreviewMode {
+    match req {
+        PreviewRequest::Focus => PreviewMode::Window,
+        _ => req.requested_mode().unwrap_or(cfg.preview.mode),
+    }
+}
+
+fn try_open_embedded(
+    req: &PreviewRequest,
+    mode: PreviewMode,
+    cfg: &Config,
+) -> Result<PreviewResult> {
+    let rex = RexClient::new();
+    let (session_id, block_id) = resolve_rex_anchor(&rex, req.session_id(), req.block_id())?;
+    let exe = std::env::current_exe()
+        .context("failed to resolve current rexkit executable")?
+        .to_string_lossy()
+        .into_owned();
+
+    let (label, command, cwd) = build_embed_command(&exe, req, cfg)?;
+    let resp = match mode {
+        PreviewMode::Split => rex.new_split_block(
+            &session_id,
+            block_id.as_deref().unwrap_or(""),
+            "horizontal",
+            cfg.preview.split_ratio,
+            &label,
+            &command,
+            cwd.as_deref(),
+        )?,
+        PreviewMode::Float => {
+            let window_id = if let Some(ref bid) = block_id {
+                rex.find_window_for_block(&session_id, bid).ok().flatten()
+            } else {
+                None
+            };
+            rex.new_floating_layer(
+                &session_id,
+                window_id.as_deref(),
+                cfg.preview.float_bounds,
+                &label,
+                &command,
+                cwd.as_deref(),
+            )?
+        }
+        PreviewMode::Window => unreachable!("handled by caller"),
+    };
+
+    let created_id = extract_created_id(&resp).unwrap_or_else(|| format!("embed-{}", short_id()));
+    let mode_str = match mode {
+        PreviewMode::Split => "split",
+        PreviewMode::Float => "float",
+        PreviewMode::Window => "window",
+    };
+
+    Ok(PreviewResult {
+        ok: true,
+        tab_id: created_id,
+        mode: mode_str.into(),
+        url: None,
+        message: Some(format!("已在 Rex {mode_str} 模式打开 {label}")),
+    })
+}
+
+fn resolve_rex_anchor(
+    rex: &RexClient,
+    req_session: Option<&str>,
+    req_block: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let mut session = req_session
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var("REX_SESSION").ok().filter(|s| !s.trim().is_empty()));
+    let mut block = req_block
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var("REX_BLOCK").ok().filter(|s| !s.trim().is_empty()));
+
+    if session.is_none() || block.is_none() {
+        if let Ok(me) = rex.whoami() {
+            if session.is_none() {
+                session = me.session_id;
+            }
+            if block.is_none() {
+                block = me.block_id;
+            }
+        }
+    }
+
+    if session.is_none() {
+        if let Ok(blocks) = rex.list_all_blocks() {
+            if let Some(ref bid) = block
+                && let Some(found) = blocks.iter().find(|b| b.block_id == *bid)
+            {
+                session = Some(found.session_id.clone());
+            } else if let Some(active) = blocks
+                .iter()
+                .find(|b| b.is_active_window && b.is_focused)
+                .or_else(|| blocks.first())
+            {
+                session = Some(active.session_id.clone());
+                if block.is_none() {
+                    block = Some(active.block_id.clone());
+                }
+            }
+        }
+    }
+
+    let sid = session.ok_or_else(|| anyhow!("未检测到活跃 Rex 会话"))?;
+    Ok((sid, block))
+}
+
+fn build_embed_command(
+    exe: &str,
+    req: &PreviewRequest,
+    cfg: &Config,
+) -> Result<(String, Vec<String>, Option<String>)> {
+    match req {
+        PreviewRequest::MarkdownFile {
+            path,
+            anchor,
+            title,
+            watch,
+            ..
+        } => {
+            let abs = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let file_title = title.clone().unwrap_or_else(|| {
+                abs.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Markdown")
+                    .to_string()
+            });
+            let mut cmd = vec![
+                exe.to_string(),
+                "embed-view".into(),
+                "md".into(),
+                abs.to_string_lossy().into_owned(),
+                "--title".into(),
+                file_title.clone(),
+            ];
+            if let Some(anc) = anchor {
+                cmd.push("--anchor".into());
+                cmd.push(anc.clone());
+            }
+            if !(*watch && cfg.preview.watch_files) {
+                cmd.push("--no-watch".into());
+            }
+            let cwd = abs.parent().map(|p| p.to_string_lossy().into_owned());
+            Ok((format!("md:{file_title}"), cmd, cwd))
+        }
+        PreviewRequest::MarkdownContent { content, title, .. } => {
+            let cached = write_embed_cache("md", content)?;
+            let cmd = vec![
+                exe.to_string(),
+                "embed-view".into(),
+                "md".into(),
+                cached.to_string_lossy().into_owned(),
+                "--title".into(),
+                title.clone(),
+                "--no-watch".into(),
+                "--cleanup".into(),
+            ];
+            Ok((format!("md:{title}"), cmd, None))
+        }
+        PreviewRequest::Mermaid { code, title, .. } => {
+            let cached = write_embed_cache("mmd", code)?;
+            let cmd = vec![
+                exe.to_string(),
+                "embed-view".into(),
+                "mermaid".into(),
+                cached.to_string_lossy().into_owned(),
+                "--title".into(),
+                title.clone(),
+                "--cleanup".into(),
+            ];
+            Ok((format!("mermaid:{title}"), cmd, None))
+        }
+        PreviewRequest::HubDashboard { session_id, .. } => {
+            let mut cmd = vec![exe.to_string(), "embed-view".into(), "hub".into()];
+            if let Some(sid) = session_id.as_deref().filter(|s| !s.is_empty()) {
+                // Only filter if caller explicitly narrowed to a session? Keep all sessions by default
+                let _ = sid;
+            }
+            let _ = &mut cmd;
+            Ok(("hub-dashboard".into(), cmd, None))
+        }
+        PreviewRequest::Focus => Err(anyhow!("Focus request is window-only")),
+    }
+}
+
+pub fn write_embed_cache(ext: &str, content: &str) -> Result<PathBuf> {
+    let dir = Config::embed_cache_dir();
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("failed to create embed cache dir {}", dir.display()))?;
+    let path = dir.join(format!("{}.{}", Uuid::new_v4(), ext));
+    fs::write(&path, content)
+        .with_context(|| format!("failed to write embed cache file {}", path.display()))?;
+    Ok(path)
+}
+
+fn extract_created_id(val: &Value) -> Option<String> {
+    for key in ["block_id", "layer_id", "id"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(block) = val.get("block") {
+        for key in ["block_id", "id"] {
+            if let Some(s) = block.get(key).and_then(|v| v.as_str()) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    if let Some(blocks) = val.get("blocks").and_then(|v| v.as_array()) {
+        if let Some(first) = blocks.first() {
+            if let Some(s) = first
+                .get("block_id")
+                .or_else(|| first.get("id"))
+                .and_then(|v| v.as_str())
+            {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn short_id() -> String {
+    Uuid::new_v4().to_string()[..8].to_string()
+}
+
+// =============================================================================
+// Embedded Mermaid Renderer (`embed-view mermaid`) using mmdc + Kitty Graphics
+// =============================================================================
+
+#[derive(Debug)]
+enum MermaidRenderOutcome {
+    Png {
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Unavailable(String),
+}
+
+struct MermaidTerminalGuard;
+
+impl MermaidTerminalGuard {
+    fn enter() -> Result<Self> {
+        terminal::enable_raw_mode().context("failed to enable raw terminal mode")?;
+        let mut out = io::stdout();
+        execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for MermaidTerminalGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = clear_kitty_images(&mut out);
+        let _ = execute!(out, Show, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+struct CleanupGuard(Option<PathBuf>);
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Interactive embedded Mermaid viewer (`rexkit embed-view mermaid`).
+pub fn run_embed_mermaid(
+    path: PathBuf,
+    title: Option<String>,
+    cleanup: bool,
+    cfg: Config,
+) -> Result<()> {
+    let _cleanup = CleanupGuard(if cleanup { Some(path.clone()) } else { None });
+    let code = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read mermaid file {}", path.display()))?;
+    let display_title = title.unwrap_or_else(|| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Mermaid 图表")
+            .to_string()
+    });
+
+    let _term = MermaidTerminalGuard::enter()?;
+    run_mermaid_tui_loop(&code, &display_title, &cfg)
+}
+
+/// Modal helper invoked when pressing `m` inside `embed-view md` (terminal already in raw/alt screen).
+pub fn run_mermaid_inline_modal(code: &str, title: &str, cfg: &Config) -> Result<()> {
+    let res = run_mermaid_tui_loop(code, title, cfg);
+    let mut out = io::stdout();
+    let _ = clear_kitty_images(&mut out);
+    let _ = execute!(out, Clear(ClearType::All));
+    res
+}
+
+fn run_mermaid_tui_loop(code: &str, title: &str, cfg: &Config) -> Result<()> {
+    let mut geom = TerminalGeometry::query();
+    let mut status_msg = "正在渲染 Mermaid 高清图...".to_string();
+    draw_mermaid_loading(title, &status_msg, geom)?;
+
+    let mut rendered = render_mermaid_png(code, target_render_size(geom));
+    let mut show_source = !matches!(rendered, MermaidRenderOutcome::Png { .. });
+    let mut scroll: usize = 0;
+
+    status_msg = match &rendered {
+        MermaidRenderOutcome::Png { width, height, .. } => {
+            format!("Kitty 图形协议 · {width}×{height}px")
+        }
+        MermaidRenderOutcome::Unavailable(reason) => format!("源码回退 · {reason}"),
+    };
+
+    draw_mermaid_screen(code, title, &rendered, show_source, scroll, &status_msg, geom)?;
+
+    loop {
+        if !event::poll(Duration::from_millis(80))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Resize(_, _) => {
+                geom = TerminalGeometry::query();
+                draw_mermaid_screen(code, title, &rendered, show_source, scroll, &status_msg, geom)?;
+            }
+            Event::Mouse(me) => {
+                if show_source {
+                    let max_scroll = code.lines().count().saturating_sub(geom.rows.saturating_sub(6) as usize);
+                    match me.kind {
+                        MouseEventKind::ScrollDown => scroll = (scroll + 3).min(max_scroll),
+                        MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
+                        _ => continue,
+                    }
+                    draw_mermaid_screen(code, title, &rendered, show_source, scroll, &status_msg, geom)?;
+                }
+            }
+            Event::Key(KeyEvent {
+                code: kcode,
+                modifiers,
+                kind: KeyEventKind::Press,
+                ..
+            }) => {
+                if modifiers.contains(KeyModifiers::CONTROL) && kcode == KeyCode::Char('c') {
+                    break;
+                }
+                match kcode {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('s') => {
+                        show_source = !show_source;
+                        scroll = 0;
+                        draw_mermaid_screen(
+                            code,
+                            title,
+                            &rendered,
+                            show_source,
+                            scroll,
+                            &status_msg,
+                            geom,
+                        )?;
+                    }
+                    KeyCode::Char('r') => {
+                        geom = TerminalGeometry::query();
+                        draw_mermaid_loading(title, "正在重新渲染 Mermaid...", geom)?;
+                        rendered = render_mermaid_png(code, target_render_size(geom));
+                        show_source = !matches!(rendered, MermaidRenderOutcome::Png { .. });
+                        status_msg = match &rendered {
+                            MermaidRenderOutcome::Png { width, height, .. } => {
+                                format!("已重绘 · {width}×{height}px")
+                            }
+                            MermaidRenderOutcome::Unavailable(reason) => {
+                                format!("源码回退 · {reason}")
+                            }
+                        };
+                        draw_mermaid_screen(
+                            code,
+                            title,
+                            &rendered,
+                            show_source,
+                            scroll,
+                            &status_msg,
+                            geom,
+                        )?;
+                    }
+                    KeyCode::Char('w') => {
+                        let opts = PreviewOpenOptions {
+                            mode: Some(PreviewMode::Window),
+                            title: Some(title.to_string()),
+                            ..Default::default()
+                        };
+                        match open_mermaid_with_opts(code, opts, cfg) {
+                            Ok(_) => status_msg = "已在独立 WKWebView 窗口打开（支持矢量缩放/导出）".into(),
+                            Err(err) => status_msg = format!("独立窗口打开失败: {err}"),
+                        }
+                        draw_mermaid_screen(
+                            code,
+                            title,
+                            &rendered,
+                            show_source,
+                            scroll,
+                            &status_msg,
+                            geom,
+                        )?;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if show_source => {
+                        let max_scroll =
+                            code.lines().count().saturating_sub(geom.rows.saturating_sub(6) as usize);
+                        scroll = (scroll + 1).min(max_scroll);
+                        draw_mermaid_screen(
+                            code,
+                            title,
+                            &rendered,
+                            show_source,
+                            scroll,
+                            &status_msg,
+                            geom,
+                        )?;
+                    }
+                    KeyCode::Char('k') | KeyCode::Up if show_source => {
+                        scroll = scroll.saturating_sub(1);
+                        draw_mermaid_screen(
+                            code,
+                            title,
+                            &rendered,
+                            show_source,
+                            scroll,
+                            &status_msg,
+                            geom,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn target_render_size(geom: TerminalGeometry) -> u32 {
+    let (cw, ch) = geom.cell_pixel_size();
+    let w = (geom.cols as f64 * cw) as u32;
+    let h = (geom.rows.saturating_sub(2) as f64 * ch) as u32;
+    w.max(h).clamp(800, 2000)
+}
+
+fn draw_mermaid_loading(title: &str, msg: &str, geom: TerminalGeometry) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    clear_kitty_images(&mut out)?;
+    execute!(out, Clear(ClearType::All))?;
+    draw_mermaid_chrome(&mut out, title, "渲染中", msg, geom)?;
+    let mid_r = geom.rows / 2;
+    execute!(
+        out,
+        MoveTo(3, mid_r),
+        SetForegroundColor(Color::Rgb { r: 196, g: 167, b: 255 })
+    )?;
+    write!(out, "◇ {msg}")?;
+    execute!(out, ResetColor)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn draw_mermaid_screen(
+    code: &str,
+    title: &str,
+    rendered: &MermaidRenderOutcome,
+    show_source: bool,
+    scroll: usize,
+    status_msg: &str,
+    geom: TerminalGeometry,
+) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+
+    clear_kitty_images(&mut out)?;
+    execute!(out, Clear(ClearType::All))?;
+
+    let mode_badge = if !show_source && matches!(rendered, MermaidRenderOutcome::Png { .. }) {
+        "Kitty 高清图"
+    } else {
+        "源码视图"
+    };
+    draw_mermaid_chrome(&mut out, title, mode_badge, status_msg, geom)?;
+
+    let body_rows = geom.rows.saturating_sub(2);
+    let body_cols = geom.cols;
+
+    if !show_source
+        && let MermaidRenderOutcome::Png {
+            bytes,
+            width,
+            height,
+        } = rendered
+    {
+        let avail_c = body_cols.saturating_sub(2).max(1);
+        let avail_r = body_rows.saturating_sub(1).max(1);
+        let (off_c, off_r, cols, rows) = fit_image_cells(*width, *height, avail_c, avail_r, geom);
+        draw_kitty_png(&mut out, bytes, off_c + 1, off_r + 1, cols, rows)?;
+        out.flush()?;
+        return Ok(());
+    }
+
+    // Source / fallback summary view
+    let mut row_cursor: u16 = 2;
+    if let MermaidRenderOutcome::Unavailable(reason) = rendered {
+        execute!(
+            out,
+            MoveTo(2, row_cursor),
+            SetForegroundColor(Color::Rgb { r: 240, g: 160, b: 32 }),
+            SetAttribute(Attribute::Bold)
+        )?;
+        write!(
+            out,
+            "{}",
+            truncate_display(&format!("! 图形渲染回退: {reason}"), body_cols.saturating_sub(4) as usize)
+        )?;
+        execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+        row_cursor += 1;
+        execute!(
+            out,
+            MoveTo(2, row_cursor),
+            SetForegroundColor(Color::Rgb { r: 150, g: 156, b: 175 })
+        )?;
+        write!(
+            out,
+            "{}",
+            truncate_display(
+                "提示：按 w 可使用离线 WKWebView 矢量渲染，或安装 mmdc (`npm i -g @mermaid-js/mermaid-cli`)",
+                body_cols.saturating_sub(4) as usize
+            )
+        )?;
+        execute!(out, ResetColor)?;
+        row_cursor += 2;
+    }
+
+    // Diagram summary line
+    let summary = summarize_mermaid_source(code);
+    execute!(
+        out,
+        MoveTo(2, row_cursor),
+        SetForegroundColor(Color::Rgb { r: 196, g: 167, b: 255 }),
+        SetAttribute(Attribute::Bold)
+    )?;
+    write!(
+        out,
+        "{}",
+        truncate_display(&summary, body_cols.saturating_sub(4) as usize)
+    )?;
+    execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+    row_cursor += 2;
+
+    let max_r = geom.rows.saturating_sub(1);
+    let max_text_w = body_cols.saturating_sub(9) as usize;
+    for (idx, line) in code.lines().enumerate().skip(scroll) {
+        if row_cursor >= max_r {
+            break;
+        }
+        execute!(
+            out,
+            MoveTo(2, row_cursor),
+            SetForegroundColor(Color::Rgb { r: 110, g: 116, b: 136 })
+        )?;
+        write!(out, "{:>4} │ ", idx + 1)?;
+        execute!(out, SetForegroundColor(Color::Rgb { r: 222, g: 228, b: 242 }))?;
+        write!(out, "{}", truncate_display(line, max_text_w))?;
+        execute!(out, ResetColor)?;
+        row_cursor += 1;
+    }
+
+    out.flush()?;
+    Ok(())
+}
+
+fn draw_mermaid_chrome<W: Write>(
+    out: &mut W,
+    title: &str,
+    badge: &str,
+    status_msg: &str,
+    geom: TerminalGeometry,
+) -> Result<()> {
+    let cols_u = geom.cols as usize;
+    execute!(
+        out,
+        MoveTo(0, 0),
+        SetBackgroundColor(Color::Rgb { r: 28, g: 31, b: 42 }),
+        SetForegroundColor(Color::Rgb { r: 235, g: 240, b: 255 }),
+        SetAttribute(Attribute::Bold)
+    )?;
+    let left = format!(" ◇ {title}");
+    let right = format!(" [{badge}] ");
+    let fill = cols_u.saturating_sub(
+        UnicodeWidthStr::width(left.as_str()) + UnicodeWidthStr::width(right.as_str()),
+    );
+    write!(out, "{}{}{}", truncate_display(&left, cols_u), " ".repeat(fill), right)?;
+    execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+
+    execute!(
+        out,
+        MoveTo(0, geom.rows.saturating_sub(1)),
+        SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
+        SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
+    )?;
+    let keys = " [s] 源码/图形  [r] 重绘  [w] 独立窗口  [q/Esc] 关闭";
+    let right_f = format!(" {status_msg} ");
+    let fill_f = cols_u.saturating_sub(
+        UnicodeWidthStr::width(keys) + UnicodeWidthStr::width(right_f.as_str()),
+    );
+    write!(
+        out,
+        "{}{}{}",
+        truncate_display(keys, cols_u),
+        " ".repeat(fill_f),
+        truncate_display(&right_f, cols_u.saturating_sub(UnicodeWidthStr::width(keys)))
+    )?;
+    execute!(out, ResetColor)?;
+    Ok(())
+}
+
+fn summarize_mermaid_source(code: &str) -> String {
+    let lines: Vec<&str> = code
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("%%"))
+        .collect();
+    let header = lines.first().copied().unwrap_or("mermaid");
+    let edges = lines
+        .iter()
+        .filter(|l| {
+            l.contains("-->")
+                || l.contains("->>")
+                || l.contains("->")
+                || l.contains("---")
+                || l.contains("==>")
+        })
+        .count();
+    format!(
+        "图表摘要: {} · {} 行有效定义 · {} 条连线/交互",
+        header,
+        lines.len(),
+        edges
+    )
+}
+
+fn render_mermaid_png(code: &str, size_px: u32) -> MermaidRenderOutcome {
+    let Some(mmdc_bin) = find_mmdc_bin() else {
+        return MermaidRenderOutcome::Unavailable("未在 PATH 中找到 mmdc".into());
+    };
+
+    let tmp_dir = Config::embed_cache_dir().join(format!("mmdc-{}", short_id()));
+    if let Err(err) = fs::create_dir_all(&tmp_dir) {
+        return MermaidRenderOutcome::Unavailable(format!("无法创建临时目录: {err}"));
+    }
+
+    let in_file = tmp_dir.join("diagram.mmd");
+    let out_file = tmp_dir.join("diagram.png");
+    let result = (|| -> MermaidRenderOutcome {
+        if let Err(err) = fs::write(&in_file, code) {
+            return MermaidRenderOutcome::Unavailable(format!("写入临时图表失败: {err}"));
+        }
+
+        // First attempt: standard mmdc invocation
+        let first_err = match run_mmdc(&mmdc_bin, &in_file, &out_file, size_px, None) {
+            Ok(bytes) => {
+                if let Ok((w, h)) = png_dimensions(&bytes) {
+                    return MermaidRenderOutcome::Png {
+                        bytes,
+                        width: w,
+                        height: h,
+                    };
+                }
+                "mmdc 输出了无效 PNG".to_string()
+            }
+            Err(err) => err.to_string(),
+        };
+
+        // Second attempt: if Puppeteer's bundled chrome-headless-shell is missing,
+        // retry with system-installed Chromium/Chrome executablePath.
+        if let Some(browser) = find_system_chromium() {
+            let cfg_file = tmp_dir.join("puppeteer.json");
+            let cfg_json = json!({
+                "executablePath": browser,
+                "args": ["--no-sandbox", "--disable-setuid-sandbox"]
+            });
+            if fs::write(&cfg_file, cfg_json.to_string()).is_ok() {
+                if let Ok(bytes) = run_mmdc(&mmdc_bin, &in_file, &out_file, size_px, Some(&cfg_file))
+                    && let Ok((w, h)) = png_dimensions(&bytes)
+                {
+                    return MermaidRenderOutcome::Png {
+                        bytes,
+                        width: w,
+                        height: h,
+                    };
+                }
+            }
+        }
+
+        let compact_err = first_err
+            .lines()
+            .next()
+            .unwrap_or("mmdc 渲染失败")
+            .trim()
+            .to_string();
+        MermaidRenderOutcome::Unavailable(compact_err)
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+fn run_mmdc(
+    mmdc_bin: &Path,
+    in_file: &Path,
+    out_file: &Path,
+    size_px: u32,
+    puppeteer_cfg: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let size_str = size_px.to_string();
+    let mut cmd = Command::new(mmdc_bin);
+    cmd.args([
+        "-i",
+        in_file.to_str().unwrap_or(""),
+        "-o",
+        out_file.to_str().unwrap_or(""),
+        "-t",
+        "dark",
+        "-b",
+        "#161618",
+        "-s",
+        "2",
+        "--size",
+        &size_str,
+        "-q",
+    ]);
+    if let Some(cfg) = puppeteer_cfg {
+        cmd.arg("-p").arg(cfg);
+    }
+    let output = cmd
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("failed to spawn {}", mmdc_bin.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!("{}", stderr.trim()));
+    }
+    let bytes = fs::read(out_file).context("mmdc succeeded but output PNG missing")?;
+    Ok(bytes)
+}
+
+/// Discover `mmdc` generically via env override, `PATH`, standard global JS/Homebrew bin dirs,
+/// and interactive login shell fallback (never hardcoding any personal paths).
+pub fn find_mmdc_bin() -> Option<PathBuf> {
+    if let Some(env_bin) = std::env::var_os("REXKIT_MMDC_BIN") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("mmdc");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    let mut extra_dirs = Vec::new();
+    if let Some(bun_install) = std::env::var_os("BUN_INSTALL") {
+        extra_dirs.push(PathBuf::from(bun_install).join("bin"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        extra_dirs.push(home.join(".bun").join("bin"));
+        extra_dirs.push(home.join(".npm-global").join("bin"));
+        extra_dirs.push(home.join(".local").join("bin"));
+        extra_dirs.push(home.join(".volta").join("bin"));
+    }
+    extra_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    extra_dirs.push(PathBuf::from("/usr/local/bin"));
+
+    for dir in extra_dirs {
+        let cand = dir.join("mmdc");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+
+    // Fallback: ask login shell (helps when invoked from launchd/GUI where PATH is minimal)
+    if let Ok(out) = Command::new("/bin/zsh")
+        .args(["-lc", "command -v mmdc"])
+        .stdin(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let found = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !found.is_empty() {
+            let p = PathBuf::from(found);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    None
+}
+
+fn find_system_chromium() -> Option<String> {
+    let candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Arc.app/Contents/MacOS/Arc",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+    ];
+    for c in candidates {
+        if Path::new(c).is_file() {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn effective_mode_prefers_request_override_over_config() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.preview.mode, PreviewMode::Split);
+
+        let req_default = PreviewRequest::Mermaid {
+            code: "graph TD\nA-->B".into(),
+            title: "t".into(),
+            pin: false,
+            mode: None,
+            session_id: None,
+            block_id: None,
+        };
+        assert_eq!(effective_mode(&req_default, &cfg), PreviewMode::Split);
+
+        let req_float = PreviewRequest::Mermaid {
+            code: "graph TD\nA-->B".into(),
+            title: "t".into(),
+            pin: false,
+            mode: Some(PreviewMode::Float),
+            session_id: None,
+            block_id: None,
+        };
+        assert_eq!(effective_mode(&req_float, &cfg), PreviewMode::Float);
+
+        cfg.preview.mode = PreviewMode::Window;
+        assert_eq!(effective_mode(&req_default, &cfg), PreviewMode::Window);
+        assert_eq!(effective_mode(&PreviewRequest::Focus, &cfg), PreviewMode::Window);
+    }
+
+    #[test]
+    fn build_embed_command_for_markdown_file_and_mermaid() {
+        let tmp = TempDir::new().unwrap();
+        let md_path = tmp.path().join("guide.md");
+        fs::write(&md_path, "# Guide\n").unwrap();
+        let cfg = Config::default();
+
+        let (label, cmd, cwd) = build_embed_command(
+            "/usr/local/bin/rexkit",
+            &PreviewRequest::MarkdownFile {
+                path: md_path.clone(),
+                anchor: Some("intro".into()),
+                title: None,
+                watch: true,
+                pin: false,
+                mode: Some(PreviewMode::Split),
+                session_id: None,
+                block_id: None,
+            },
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(label, "md:guide.md");
+        assert_eq!(cmd[0], "/usr/local/bin/rexkit");
+        assert_eq!(cmd[1], "embed-view");
+        assert_eq!(cmd[2], "md");
+        assert!(cmd.contains(&"--anchor".to_string()));
+        assert!(cmd.contains(&"intro".to_string()));
+        assert!(cwd.is_some());
+
+        let (mlabel, mcmd, _) = build_embed_command(
+            "/usr/local/bin/rexkit",
+            &PreviewRequest::Mermaid {
+                code: "graph LR\nA-->B".into(),
+                title: "Flow".into(),
+                pin: false,
+                mode: Some(PreviewMode::Float),
+                session_id: None,
+                block_id: None,
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(mlabel, "mermaid:Flow");
+        assert_eq!(mcmd[1], "embed-view");
+        assert_eq!(mcmd[2], "mermaid");
+        assert!(mcmd.contains(&"--cleanup".to_string()));
+        let cached_path = PathBuf::from(&mcmd[3]);
+        assert!(cached_path.exists());
+        let _ = fs::remove_file(cached_path);
+    }
+
+    #[test]
+    fn extract_created_id_handles_multiple_rex_response_shapes() {
+        assert_eq!(
+            extract_created_id(&json!({"block_id": "block:123"})).as_deref(),
+            Some("block:123")
+        );
+        assert_eq!(
+            extract_created_id(&json!({"layer_id": "layer:999"})).as_deref(),
+            Some("layer:999")
+        );
+        assert_eq!(
+            extract_created_id(&json!({"block": {"id": "b-1"}})).as_deref(),
+            Some("b-1")
+        );
+    }
+
+    #[test]
+    fn summarize_mermaid_counts_lines_and_edges() {
+        let s = summarize_mermaid_source("sequenceDiagram\n  Alice->>Bob: Hi\n  Bob-->Alice: Ok\n");
+        assert!(s.contains("sequenceDiagram"));
+        assert!(s.contains("2 条连线"));
+    }
+
+    #[test]
+    fn routed_fallback_to_window_when_rex_unavailable() {
+        let cfg = Config::default(); // default mode = Split
+        let req = PreviewRequest::Mermaid {
+            code: "graph TD\nA-->B".into(),
+            title: "Demo".into(),
+            pin: false,
+            mode: None,
+            session_id: None,
+            block_id: None,
+        };
+
+        // 1. Embed succeeds -> returns split, never invokes window
+        let ok_res = open_request_routed_with_fns(
+            req.clone(),
+            &cfg,
+            |_r, m, _c| {
+                assert_eq!(m, PreviewMode::Split);
+                Ok(PreviewResult::ok("block:1", "split"))
+            },
+            |_r, _c| panic!("window should not be invoked when embed succeeds"),
+        )
+        .unwrap();
+        assert!(ok_res.ok);
+        assert_eq!(ok_res.mode, "split");
+
+        // 2. Embed fails -> falls back to window with mode="window_fallback"
+        let fb_res = open_request_routed_with_fns(
+            req.clone(),
+            &cfg,
+            |_r, _m, _c| Err(anyhow!("未检测到活跃 Rex 会话")),
+            |r, _c| {
+                assert_eq!(r.requested_mode(), Some(PreviewMode::Window));
+                Ok(PreviewResult::ok("win-1", "mermaid"))
+            },
+        )
+        .unwrap();
+        assert!(fb_res.ok);
+        assert_eq!(fb_res.mode, "window_fallback");
+        assert!(fb_res.message.as_deref().unwrap_or("").contains("回退"));
+
+        // 3. Explicit Window mode -> skips embed directly
+        let mut win_req = req;
+        win_req.set_mode(Some(PreviewMode::Window));
+        let win_res = open_request_routed_with_fns(
+            win_req,
+            &cfg,
+            |_r, _m, _c| panic!("embed should not be invoked in Window mode"),
+            |_r, _c| Ok(PreviewResult::ok("win-2", "mermaid")),
+        )
+        .unwrap();
+        assert_eq!(win_res.tab_id, "win-2");
+    }
+}

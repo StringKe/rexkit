@@ -21,9 +21,15 @@ hover_throttle_ms = 30
 intercept_mermaid = true
 
 [preview]
-# 窗口默认置顶
+# 默认预览模式：split（Rex 右侧分屏内嵌）| float（Rex 窗内浮层）| window（独立 WKWebView 窗口）
+mode = "split"
+# split 模式下原终端占比（0~1，默认 0.55 表示原终端 55%、预览窗格 45%）
+split_ratio = 0.55
+# float 模式下浮层相对窗口位置与尺寸 [x, y, w, h]
+float_bounds = [0.10, 0.08, 0.80, 0.84]
+# 独立窗口默认置顶
 always_on_top = false
-# 窗口默认尺寸
+# 独立窗口默认尺寸
 width = 1100
 height = 780
 # 是否默认监听已打开 Markdown 文件变更自动热刷新

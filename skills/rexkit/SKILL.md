@@ -1,29 +1,31 @@
 ---
 name: rexkit
-description: 使用 rexkit 统一打开终端路径、预览 Markdown 与 Mermaid 图表，以及跨引擎（Claude Code / Antigravity / Codex）发现、巡视、派活和编排 Rex 对话。
+description: 使用 rexkit 统一打开终端路径、在 Rex 窗格内嵌或独立窗口预览 Markdown/Mermaid/看板，以及跨引擎（Claude Code / Antigravity / Codex）发现、巡视、派活和编排 Rex 对话。
 ---
 
 # rexkit
 
-`rexkit` 是 Rex 终端的统一伴侣工具，提供 CLI、MCP Server、macOS `Cmd+Click` 伴侣、原生预览窗口和跨引擎对话管理（Hub）。
+`rexkit` 是遵循 Rex 标准 `init.lua` 接入方式的伴侣工具，提供 CLI、MCP Server、按需启停的 macOS `Cmd+Click` 辅助进程、Rex 窗格内嵌与独立窗口双模预览，以及跨引擎对话总控（Hub）。
 
 ## 常用能力
 
 ### 1. 智能打开路径
 
-支持绝对路径、`~/`、`./`、`../`、裸相对路径、`file://`、`git diff` `a/` `b/` 前缀，以及 `:line:col`、`(line,col)`、`#L10-L20`、`#anchor` 等后缀。目录默认用 Finder 打开，Markdown 默认用原生预览窗口打开，代码文件默认定位到 Cursor 行列号。
+支持绝对路径、`~/`、`./`、`../`、裸相对路径、`file://`、`git diff` `a/` `b/` 前缀，以及 `:line:col`、`(line,col)`、`#L10-L20`、`#anchor` 等后缀。目录默认用 Finder 打开，Markdown 默认在当前 Rex 窗格右侧分屏内嵌打开，代码文件默认定位到 Cursor 行列号。
 
 - CLI：`rexkit open <target> [--cwd <dir>] [--session <id>] [--block <id>] [--alt] [--dry-run] [--json]`
 - 扫描当前终端屏幕所有路径：`rexkit scan [--session <id>] [--block <id>] [--json]`
 - MCP：`open_path`
 
-### 2. 原生 Markdown 与 Mermaid 预览
+### 2. Rex 内嵌与独立窗口预览（Markdown / Mermaid / 看板）
 
-单实例多 Tab 原生窗口（macOS `WKWebView`），离线渲染 GFM、代码高亮、TOC 大纲、热重载与内嵌 Mermaid；支持独立 Mermaid 缩放、平移与导出 SVG/PNG。
+默认采用 Rex 右侧分屏内嵌模式（`split`），同时支持窗内浮层（`float`）与独立原生 `WKWebView` 多 Tab 窗口（`window`）。不在 Rex 终端内运行时自动回退到 `window` 模式。
 
-- 预览 Markdown 文件或 stdin：`rexkit view md <file|--stdin> [--title <t>] [--anchor <a>] [--pin] [--no-watch]`
-- 预览 Mermaid 文件、stdin 或当前屏代码块：`rexkit view mermaid [file|--stdin|--from-screen] [--title <t>] [--pin]`
-- MCP：`preview_markdown`、`preview_mermaid`
+- 预览 Markdown：`rexkit view md <file|--stdin> [--mode split|float|window] [--title <t>] [--anchor <a>] [--pin] [--no-watch]`
+- 预览 Mermaid：`rexkit view mermaid [file|--stdin|--from-screen] [--mode split|float|window] [--title <t>] [--pin]`
+- 打开 Hub 态势看板：`rexkit hub dashboard [--mode split|float|window] [--session <id>] [--block <id>]`
+- 内嵌视图快捷键：`q` / `Esc` 退出并关闭分屏，`w` 一键弹出独立 `WKWebView` 窗口；Markdown 支持 `j`/`k`/滚轮、`t` 切换目录、`m` 渲染内嵌 Mermaid、`e` 打开编辑器；Mermaid 支持 `s` 切换源码；看板支持 `j`/`k` 选择、`Enter` 聚焦对话、`r` 刷新。
+- MCP：`preview_markdown`、`preview_mermaid`、`hub_dashboard`（均支持 `mode`、`session`、`block` 参数）
 
 ### 3. 跨引擎对话总控（Hub）
 
@@ -40,7 +42,7 @@ description: 使用 rexkit 统一打开终端路径、预览 Markdown 与 Mermai
 | 启动、重启、关闭对话 | `rexkit hub spawn\|restart\|close ...` | `hub_spawn` / `hub_restart` / `hub_close` |
 | 多对话分组、拆分与排序 | `rexkit hub group\|ungroup\|regroup\|sort ...` | `hub_group` / `hub_ungroup` / `hub_sort_tabs` |
 | 等待状态变化或聚焦标签 | `rexkit hub wait ...` / `rexkit hub focus <target>` | `hub_wait_events` / `hub_focus` |
-| 打开实时对话态势看板 | `rexkit hub dashboard` | — |
+| 打开实时对话态势看板 | `rexkit hub dashboard [--mode split\|float\|window]` | `hub_dashboard` |
 
 ## 总控标准巡视与派活流程
 
@@ -50,9 +52,9 @@ description: 使用 rexkit 统一打开终端路径、预览 Markdown 与 Mermai
 4. 派发任务优先用 `hub_dispatch`，自动约定 `.reply.md` 并附带统一的 `rexkit hub tell` / `hub_send` 回报指令。
 5. 等待子对话完成时使用 `hub_wait_events`，避免死循环轮询。
 
-## 环境检查与安装
+## 标准接入与自检
 
-- 自检：`rexkit doctor --json`
-- 查看安装计划（不改动系统）：`rexkit install`
-- 执行本地安装：`rexkit install --apply`
-- 注册到 Magpie MCP：`magpie library mcp add rexkit ~/.local/bin/rexkit mcp --local`
+- 预览安装计划（不修改系统）：`rexkit install`
+- 执行标准 4 步接入（软链 `~/.local/bin/rexkit`、安装 `~/.config/rex/rexkit/init.lua` 并 `rex config reload`、注册 Magpie MCP、安装 Skill，不装任何后台守护进程）：`rexkit install --apply`
+- 在 Rex 命令面板运行 `RexKit: Toggle Cmd+Click Helper` 按需启停物理 `Cmd+Click` 伴侣
+- 环境自检：`rexkit doctor --json`

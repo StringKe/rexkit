@@ -154,6 +154,7 @@ impl WindowState {
                 title,
                 watch,
                 pin,
+                ..
             } => {
                 let canon = canonicalize_or_self(&path);
                 let content = match fs::read_to_string(&canon) {
@@ -234,6 +235,7 @@ impl WindowState {
                 content,
                 title,
                 pin,
+                ..
             } => {
                 if pin {
                     self.pinned = true;
@@ -269,7 +271,7 @@ impl WindowState {
                     message: None,
                 }
             }
-            PreviewRequest::Mermaid { code, title, pin } => {
+            PreviewRequest::Mermaid { code, title, pin, .. } => {
                 if pin {
                     self.pinned = true;
                     window.set_always_on_top(true);
@@ -304,7 +306,7 @@ impl WindowState {
                     message: None,
                 }
             }
-            PreviewRequest::HubDashboard { pin } => {
+            PreviewRequest::HubDashboard { pin, .. } => {
                 if pin {
                     self.pinned = true;
                     window.set_always_on_top(true);
@@ -468,6 +470,9 @@ impl WindowState {
                                         title: None,
                                         watch: cfg.preview.watch_files,
                                         pin: false,
+                                        mode: Some(crate::config::PreviewMode::Window),
+                                        session_id: None,
+                                        block_id: None,
                                     },
                                     reply: None,
                                 });
@@ -486,6 +491,9 @@ impl WindowState {
                                     code,
                                     title: title.unwrap_or_else(|| "Mermaid 图表".into()),
                                     pin: false,
+                                    mode: Some(crate::config::PreviewMode::Window),
+                                    session_id: None,
+                                    block_id: None,
                                 },
                                 reply: None,
                             });
@@ -508,6 +516,9 @@ impl WindowState {
                         code,
                         title,
                         pin: false,
+                        mode: Some(crate::config::PreviewMode::Window),
+                        session_id: None,
+                        block_id: None,
                     },
                     window,
                     webview,

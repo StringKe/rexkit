@@ -5,7 +5,7 @@ use serde_json::json;
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-use rexkit::config::Config;
+use rexkit::config::{Config, PreviewMode};
 use rexkit::hub::{
     CloseRequest, DispatchRequest, FocusRequest, GroupRequest, HubService, InspectDepth,
     InspectRequest, InterventionsRequest, ListFilter, PatrolRequest, RegroupRequest,
@@ -13,7 +13,7 @@ use rexkit::hub::{
 };
 use rexkit::install::{InstallOptions, UninstallOptions};
 use rexkit::opener::{HitTarget, ResolveContext};
-use rexkit::preview::PreviewRequest;
+use rexkit::preview::{PreviewOpenOptions, PreviewRequest};
 use rexkit::rex_client::RexClient;
 
 #[derive(Debug, Parser)]
@@ -64,6 +64,12 @@ enum Commands {
     /// 内部单例原生预览窗口进程
     #[command(name = "preview-window")]
     PreviewWindow,
+    /// 内部 Rex 窗格内嵌渲染进程（由 split / float 模式自动启动）
+    #[command(name = "embed-view")]
+    EmbedView {
+        #[command(subcommand)]
+        kind: EmbedViewCommands,
+    },
     /// 前台运行 macOS Cmd+Click 与悬停高亮常驻伴侣
     Companion,
     /// 跨引擎 AI 对话发现、巡视、派活与排版编排
@@ -73,22 +79,27 @@ enum Commands {
     },
     /// 运行标准 stdio JSON-RPC 2.0 MCP Server
     Mcp,
-    /// 安装本地配置、二进制链接、Rex Lua 插件与 LaunchAgent
+    /// 按 Rex 标准接入本地二进制、init.lua 插件、Magpie MCP 与 Skill（不装后台守护进程）
     Install {
         #[arg(long)]
         apply: bool,
-        #[arg(long)]
-        config: bool,
         #[arg(long)]
         bin: bool,
         #[arg(long)]
         lua: bool,
         #[arg(long)]
-        launch_agents: bool,
-        #[arg(long)]
-        load_agents: bool,
-        #[arg(long)]
         register_mcp: bool,
+        #[arg(long)]
+        skill: bool,
+        /// 可选：生成 ~/.config/rexkit/config.toml（默认推荐直接在 ~/.config/rex/init.lua 传参）
+        #[arg(long)]
+        config: bool,
+        /// 可选：生成 dev.rexkit.companion.plist（默认关闭，推荐用 Rex 命令面板启停）
+        #[arg(long)]
+        launch_agent: bool,
+        /// 可选：配合 --launch-agent 立即加载 LaunchAgent
+        #[arg(long)]
+        load_agent: bool,
         #[arg(long)]
         json: bool,
     },
@@ -110,6 +121,52 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPreviewMode {
+    Split,
+    Float,
+    Window,
+}
+
+impl From<CliPreviewMode> for PreviewMode {
+    fn from(v: CliPreviewMode) -> Self {
+        match v {
+            CliPreviewMode::Split => PreviewMode::Split,
+            CliPreviewMode::Float => PreviewMode::Float,
+            CliPreviewMode::Window => PreviewMode::Window,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum EmbedViewCommands {
+    /// 在 Rex 窗格内嵌渲染 Markdown
+    Md {
+        file: PathBuf,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        anchor: Option<String>,
+        #[arg(long)]
+        no_watch: bool,
+        #[arg(long)]
+        cleanup: bool,
+    },
+    /// 在 Rex 窗格内嵌渲染 Mermaid（Kitty Graphics Protocol）
+    Mermaid {
+        file: PathBuf,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        cleanup: bool,
+    },
+    /// 在 Rex 窗格内嵌运行 Hub 实时态势看板 TUI
+    Hub {
+        #[arg(long, short = 's')]
+        session: Option<String>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum ViewCommands {
     /// 预览 Markdown 文件或 stdin 内容
@@ -117,6 +174,12 @@ enum ViewCommands {
         file: Option<PathBuf>,
         #[arg(long)]
         stdin: bool,
+        #[arg(long, value_enum)]
+        mode: Option<CliPreviewMode>,
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        #[arg(long, short = 'b')]
+        block: Option<String>,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -135,6 +198,8 @@ enum ViewCommands {
         stdin: bool,
         #[arg(long)]
         from_screen: bool,
+        #[arg(long, value_enum)]
+        mode: Option<CliPreviewMode>,
         #[arg(long, short = 's')]
         session: Option<String>,
         #[arg(long, short = 'b')]
@@ -368,8 +433,14 @@ enum HubCommands {
         #[arg(long)]
         json: bool,
     },
-    /// 打开原生实时对话态势看板窗口
+    /// 打开实时对话态势看板（默认 Rex 内嵌分屏，支持 --mode split|float|window）
     Dashboard {
+        #[arg(long, value_enum)]
+        mode: Option<CliPreviewMode>,
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        #[arg(long, short = 'b')]
+        block: Option<String>,
         #[arg(long)]
         pin: bool,
         #[arg(long)]
@@ -466,11 +537,12 @@ fn main() -> Result<()> {
             let ctx = build_resolve_context(cwd, session.as_deref(), block.as_deref());
             match rexkit::opener::resolve_input(&target, &ctx) {
                 Some(HitTarget::Path(resolved)) => {
-                    let outcome = rexkit::opener::dispatch_target(
+                    let outcome = rexkit::opener::dispatch_target_in_context(
                         &resolved,
                         alt,
                         &cfg,
                         session.as_deref(),
+                        block.as_deref(),
                         dry_run,
                     )?;
                     if as_json {
@@ -511,11 +583,20 @@ fn main() -> Result<()> {
                             println!("mermaid ({} bytes)", code.len());
                         }
                     } else {
-                        let res = rexkit::preview::open_mermaid(&code, title.as_deref(), &cfg)?;
+                        let res = rexkit::preview::open_mermaid_with_opts(
+                            &code,
+                            PreviewOpenOptions {
+                                title,
+                                session_id: session,
+                                block_id: block,
+                                ..Default::default()
+                            },
+                            &cfg,
+                        )?;
                         if as_json {
                             print_json(&res)?;
                         } else {
-                            println!("preview mermaid: tab={}", res.tab_id);
+                            println!("preview mermaid: tab={} mode={}", res.tab_id, res.mode);
                         }
                     }
                 }
@@ -553,6 +634,9 @@ fn main() -> Result<()> {
             ViewCommands::Md {
                 file,
                 stdin,
+                mode,
+                session,
+                block,
                 title,
                 anchor,
                 pin,
@@ -560,12 +644,16 @@ fn main() -> Result<()> {
                 json: as_json,
             } => {
                 let effective_pin = pin || cfg.preview.always_on_top;
+                let preview_mode = mode.map(Into::into);
                 let req = if stdin || file.is_none() {
                     let content = read_all_stdin()?;
                     PreviewRequest::MarkdownContent {
                         content,
                         title: title.unwrap_or_else(|| "Markdown (stdin)".into()),
                         pin: effective_pin,
+                        mode: preview_mode,
+                        session_id: session,
+                        block_id: block,
                     }
                 } else {
                     let path = file.expect("checked");
@@ -576,19 +664,23 @@ fn main() -> Result<()> {
                         title,
                         watch: !no_watch && cfg.preview.watch_files,
                         pin: effective_pin,
+                        mode: preview_mode,
+                        session_id: session,
+                        block_id: block,
                     }
                 };
                 let res = rexkit::preview::open_request(req, &cfg)?;
                 if as_json {
                     print_json(&res)?;
                 } else {
-                    println!("opened markdown preview (tab={})", res.tab_id);
+                    println!("opened markdown preview (tab={}, mode={})", res.tab_id, res.mode);
                 }
             }
             ViewCommands::Mermaid {
                 file,
                 stdin,
                 from_screen,
+                mode,
                 session,
                 block,
                 index,
@@ -597,6 +689,7 @@ fn main() -> Result<()> {
                 pin,
                 json: as_json,
             } => {
+                let preview_mode = mode.map(Into::into);
                 if from_screen {
                     let rex = RexClient::new();
                     let (sid, bid) =
@@ -623,13 +716,16 @@ fn main() -> Result<()> {
                             code,
                             title: title.unwrap_or_else(|| format!("Mermaid #{}", index + 1)),
                             pin: pin || cfg.preview.always_on_top,
+                            mode: preview_mode,
+                            session_id: Some(sid),
+                            block_id: Some(bid),
                         },
                         &cfg,
                     )?;
                     if as_json {
                         print_json(&res)?;
                     } else {
-                        println!("opened mermaid preview (tab={})", res.tab_id);
+                        println!("opened mermaid preview (tab={}, mode={})", res.tab_id, res.mode);
                     }
                 } else {
                     let code = if stdin || file.is_none() {
@@ -644,13 +740,16 @@ fn main() -> Result<()> {
                             code,
                             title: title.unwrap_or_else(|| "Mermaid Diagram".into()),
                             pin: pin || cfg.preview.always_on_top,
+                            mode: preview_mode,
+                            session_id: session,
+                            block_id: block,
                         },
                         &cfg,
                     )?;
                     if as_json {
                         print_json(&res)?;
                     } else {
-                        println!("opened mermaid preview (tab={})", res.tab_id);
+                        println!("opened mermaid preview (tab={}, mode={})", res.tab_id, res.mode);
                     }
                 }
             }
@@ -658,6 +757,28 @@ fn main() -> Result<()> {
         Commands::PreviewWindow => {
             rexkit::preview::run_preview_window(cfg)?;
         }
+        Commands::EmbedView { kind } => match kind {
+            EmbedViewCommands::Md {
+                file,
+                title,
+                anchor,
+                no_watch,
+                cleanup,
+            } => {
+                let watch = !no_watch && cfg.preview.watch_files;
+                rexkit::preview::run_embed_markdown(file, title, anchor, watch, cleanup, cfg)?;
+            }
+            EmbedViewCommands::Mermaid {
+                file,
+                title,
+                cleanup,
+            } => {
+                rexkit::preview::run_embed_mermaid(file, title, cleanup, cfg)?;
+            }
+            EmbedViewCommands::Hub { session } => {
+                rexkit::preview::run_embed_hub(session, cfg)?;
+            }
+        },
         Commands::Companion => {
             rexkit::companion::run_companion(cfg)?;
         }
@@ -669,22 +790,24 @@ fn main() -> Result<()> {
         }
         Commands::Install {
             apply,
-            config,
             bin,
             lua,
-            launch_agents,
-            load_agents,
             register_mcp,
+            skill,
+            config,
+            launch_agent,
+            load_agent,
             json: as_json,
         } => {
             let report = rexkit::install::run_install(&InstallOptions {
                 apply,
-                config,
                 bin,
                 lua,
-                launch_agents,
-                load_agents,
                 register_mcp,
+                skill,
+                config,
+                launch_agent,
+                load_agent,
             })?;
             if as_json {
                 print_json(&report)?;
@@ -751,17 +874,26 @@ fn main() -> Result<()> {
 
 fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
     match action {
-        HubCommands::Dashboard { pin, json: as_json } => {
+        HubCommands::Dashboard {
+            mode,
+            session,
+            block,
+            pin,
+            json: as_json,
+        } => {
             let res = rexkit::preview::open_request(
                 PreviewRequest::HubDashboard {
                     pin: pin || cfg.preview.always_on_top,
+                    mode: mode.map(Into::into),
+                    session_id: session,
+                    block_id: block,
                 },
                 &cfg,
             )?;
             if as_json {
                 print_json(&res)?;
             } else {
-                println!("opened hub dashboard (tab={})", res.tab_id);
+                println!("opened hub dashboard (tab={}, mode={})", res.tab_id, res.mode);
             }
             return Ok(());
         }

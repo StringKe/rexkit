@@ -9,37 +9,37 @@ use crate::config::Config;
 use crate::rex_client::RexClient;
 
 pub const LAUNCH_AGENT_COMPANION_LABEL: &str = "dev.rexkit.companion";
-pub const LAUNCH_AGENT_HUBD_LABEL: &str = "dev.rexkit.hubd";
 
 const EXAMPLE_CONFIG_TOML: &str = include_str!("../config.example.toml");
 const LUA_INIT_SRC: &str = include_str!("../lua/rexkit/init.lua");
+const SKILL_MD_SRC: &str = include_str!("../skills/rexkit/SKILL.md");
 const LUA_BLOCK_BEGIN: &str = "-- rexkit:begin";
 const LUA_BLOCK_END: &str = "-- rexkit:end";
 
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
     pub apply: bool,
-    pub config: bool,
     pub bin: bool,
     pub lua: bool,
-    pub launch_agents: bool,
-    pub load_agents: bool,
     pub register_mcp: bool,
+    pub skill: bool,
+    /// Optional: generate ~/.config/rexkit/config.toml (off by default; configure in ~/.config/rex/init.lua)
+    pub config: bool,
+    /// Optional: generate & optionally load macOS LaunchAgent for `rexkit companion` (off by default)
+    pub launch_agent: bool,
+    pub load_agent: bool,
 }
 
 impl InstallOptions {
     pub fn any_action_selected(&self) -> bool {
         self.apply
-            || self.config
             || self.bin
             || self.lua
-            || self.launch_agents
-            || self.load_agents
             || self.register_mcp
-    }
-
-    fn effective_config(&self) -> bool {
-        self.apply || self.config
+            || self.skill
+            || self.config
+            || self.launch_agent
+            || self.load_agent
     }
 
     fn effective_bin(&self) -> bool {
@@ -50,8 +50,20 @@ impl InstallOptions {
         self.apply || self.lua
     }
 
-    fn effective_launch_agents(&self) -> bool {
-        self.apply || self.launch_agents || self.load_agents
+    fn effective_register_mcp(&self) -> bool {
+        self.apply || self.register_mcp
+    }
+
+    fn effective_skill(&self) -> bool {
+        self.apply || self.skill
+    }
+
+    fn effective_config(&self) -> bool {
+        self.config
+    }
+
+    fn effective_launch_agent(&self) -> bool {
+        self.launch_agent || self.load_agent
     }
 }
 
@@ -102,6 +114,13 @@ fn home_dir() -> Result<PathBuf> {
 
 fn local_bin_path(home: &Path) -> PathBuf {
     home.join(".local").join("bin").join("rexkit")
+}
+
+fn agent_skill_path(home: &Path) -> PathBuf {
+    home.join(".agents")
+        .join("skills")
+        .join("rexkit")
+        .join("SKILL.md")
 }
 
 fn rex_config_dir(home: &Path) -> PathBuf {
@@ -190,12 +209,13 @@ pub fn render_launch_agent_plist(
 
 pub fn lua_managed_block() -> String {
     format!(
-        "{LUA_BLOCK_BEGIN}\npackage.path = (os.getenv(\"HOME\") or \".\") .. \"/.config/rex/?.lua;\" .. (os.getenv(\"HOME\") or \".\") .. \"/.config/rex/?/init.lua;\" .. package.path\nrequire(\"rexkit\").setup({{}})\n{LUA_BLOCK_END}\n"
+        "{LUA_BLOCK_BEGIN}\npackage.path = (os.getenv(\"HOME\") or \".\") .. \"/.config/rex/?.lua;\" .. (os.getenv(\"HOME\") or \".\") .. \"/.config/rex/?/init.lua;\" .. package.path\nrequire(\"rexkit\").setup()\n{LUA_BLOCK_END}\n"
     )
 }
 
 pub fn upsert_managed_block(existing: &str, block: &str) -> String {
-    if let (Some(start), Some(end_rel)) = (existing.find(LUA_BLOCK_BEGIN), existing.find(LUA_BLOCK_END))
+    if let (Some(start), Some(end_rel)) =
+        (existing.find(LUA_BLOCK_BEGIN), existing.find(LUA_BLOCK_END))
         && end_rel >= start
     {
         let after_end = end_rel + LUA_BLOCK_END.len();
@@ -223,7 +243,8 @@ pub fn upsert_managed_block(existing: &str, block: &str) -> String {
 }
 
 pub fn remove_managed_block(existing: &str) -> (String, bool) {
-    if let (Some(start), Some(end_rel)) = (existing.find(LUA_BLOCK_BEGIN), existing.find(LUA_BLOCK_END))
+    if let (Some(start), Some(end_rel)) =
+        (existing.find(LUA_BLOCK_BEGIN), existing.find(LUA_BLOCK_END))
         && end_rel >= start
     {
         let after_end = end_rel + LUA_BLOCK_END.len();
@@ -247,18 +268,19 @@ pub fn remove_managed_block(existing: &str) -> (String, bool) {
 
 pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
     let home = home_dir()?;
-    let current_exe = std::env::current_exe().context("failed to determine current rexkit executable")?;
+    let current_exe =
+        std::env::current_exe().context("failed to determine current rexkit executable")?;
     let bin_dest = local_bin_path(&home);
     let cfg_path = Config::config_path();
     let rex_dir = rex_config_dir(&home);
     let lua_module_path = rex_dir.join("rexkit").join("init.lua");
     let rex_init_path = rex_dir.join("init.lua");
+    let skill_path = agent_skill_path(&home);
     let agents_dir = launch_agents_dir(&home);
     let logs = log_dir(&home);
     let companion_plist_path = agents_dir.join(format!("{LAUNCH_AGENT_COMPANION_LABEL}.plist"));
-    let hubd_plist_path = agents_dir.join(format!("{LAUNCH_AGENT_HUBD_LABEL}.plist"));
 
-    let effective_bin_for_agents = if opts.effective_bin() || bin_dest.exists() {
+    let effective_bin = if opts.effective_bin() || bin_dest.exists() {
         bin_dest.clone()
     } else {
         current_exe.clone()
@@ -266,7 +288,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
 
     let magpie_mcp_command = format!(
         "magpie library mcp add rexkit {} mcp --local",
-        effective_bin_for_agents.display()
+        effective_bin.display()
     );
 
     let mut steps = Vec::new();
@@ -274,77 +296,44 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
 
     if !applied {
         steps.push(InstallStep {
-            name: "config".into(),
-            status: if cfg_path.exists() { "exists" } else { "planned" }.into(),
-            path: Some(cfg_path.display().to_string()),
-            detail: if cfg_path.exists() {
-                "配置文件已存在，安装时会保留现有内容".into()
-            } else {
-                "将写入默认配置文件".into()
-            },
-        });
-        steps.push(InstallStep {
             name: "binary".into(),
             status: "planned".into(),
             path: Some(bin_dest.display().to_string()),
-            detail: format!("将链接 {} -> {}", current_exe.display(), bin_dest.display()),
+            detail: format!("将软链 {} -> {}", current_exe.display(), bin_dest.display()),
         });
         steps.push(InstallStep {
             name: "lua_module".into(),
             status: "planned".into(),
             path: Some(lua_module_path.display().to_string()),
-            detail: format!("将写入 Rex Lua 模块并在 {} 幂等接入受管块", rex_init_path.display()),
-        });
-        steps.push(InstallStep {
-            name: "launch_agents".into(),
-            status: "planned".into(),
-            path: Some(agents_dir.display().to_string()),
             detail: format!(
-                "将生成 {} 与 {}",
-                companion_plist_path.file_name().unwrap_or_default().to_string_lossy(),
-                hubd_plist_path.file_name().unwrap_or_default().to_string_lossy()
+                "将写入 Rex Lua 模块、幂等接入 {} 并执行 `rex config reload`",
+                rex_init_path.display()
             ),
         });
         steps.push(InstallStep {
             name: "magpie_mcp".into(),
-            status: "optional".into(),
+            status: "planned".into(),
             path: None,
-            detail: format!("可通过 `--register-mcp` 或手动执行：`{magpie_mcp_command}`"),
+            detail: format!("将执行 `{magpie_mcp_command}`"),
+        });
+        steps.push(InstallStep {
+            name: "agent_skill".into(),
+            status: "planned".into(),
+            path: Some(skill_path.display().to_string()),
+            detail: "将写入 Agent 技能说明文件".into(),
         });
 
         return Ok(InstallReport {
             applied: false,
-            binary_path: effective_bin_for_agents.display().to_string(),
+            binary_path: effective_bin.display().to_string(),
             steps,
             magpie_mcp_command,
             next_steps: vec![
-                "执行 `rexkit install --apply` 应用本地配置、二进制链接、Lua 插件与 LaunchAgent 模板。".into(),
-                "如需立即启动后台 LaunchAgent，追加 `--load-agents`。".into(),
-                "如需自动注册到 Magpie MCP，追加 `--register-mcp`。".into(),
+                "执行 `rexkit install --apply` 完成标准 4 步接入（二进制、Rex init.lua、Magpie MCP、Skill，不安装后台守护进程）。".into(),
+                "可在 Rex 命令面板运行 `RexKit: Toggle Cmd+Click Helper` 按需启停物理 Cmd+Click 伴侣。".into(),
+                "如需开机自启伴侣，可显式追加 `--launch-agent --load-agent`；如需独立 TOML 配置，可追加 `--config`。".into(),
             ],
         });
-    }
-
-    if opts.effective_config() {
-        if cfg_path.exists() {
-            steps.push(InstallStep {
-                name: "config".into(),
-                status: "skipped".into(),
-                path: Some(cfg_path.display().to_string()),
-                detail: "配置文件已存在，保留原样".into(),
-            });
-        } else {
-            if let Some(parent) = cfg_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&cfg_path, EXAMPLE_CONFIG_TOML)?;
-            steps.push(InstallStep {
-                name: "config".into(),
-                status: "created".into(),
-                path: Some(cfg_path.display().to_string()),
-                detail: "已生成默认配置文件".into(),
-            });
-        }
     }
 
     if opts.effective_bin() {
@@ -373,7 +362,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
                 name: "binary".into(),
                 status: "linked".into(),
                 path: Some(bin_dest.display().to_string()),
-                detail: format!("已链接自 {}", current_exe.display()),
+                detail: format!("已软链自 {}", current_exe.display()),
             });
         } else {
             steps.push(InstallStep {
@@ -403,74 +392,39 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
             path: Some(lua_module_path.display().to_string()),
             detail: format!("已写入 Lua 模块并幂等接入 {}", rex_init_path.display()),
         });
-    }
 
-    if opts.effective_launch_agents() {
-        fs::create_dir_all(&agents_dir)?;
-        fs::create_dir_all(&logs)?;
-        let companion_plist = render_launch_agent_plist(
-            LAUNCH_AGENT_COMPANION_LABEL,
-            &effective_bin_for_agents,
-            &["companion"],
-            &logs.join("companion.out.log"),
-            &logs.join("companion.err.log"),
-            true,
-        );
-        let hubd_plist = render_launch_agent_plist(
-            LAUNCH_AGENT_HUBD_LABEL,
-            &effective_bin_for_agents,
-            &["hub", "daemon"],
-            &logs.join("hubd.out.log"),
-            &logs.join("hubd.err.log"),
-            false,
-        );
-        fs::write(&companion_plist_path, companion_plist)?;
-        fs::write(&hubd_plist_path, hubd_plist)?;
-        steps.push(InstallStep {
-            name: "launch_agents".into(),
-            status: "written".into(),
-            path: Some(agents_dir.display().to_string()),
-            detail: format!(
-                "已写入 {} 与 {}",
-                companion_plist_path.display(),
-                hubd_plist_path.display()
-            ),
-        });
-
-        if opts.load_agents {
-            #[cfg(target_os = "macos")]
-            {
-                for plist in [&companion_plist_path, &hubd_plist_path] {
-                    let _ = Command::new("launchctl")
-                        .args(["unload", "-w"])
-                        .arg(plist)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                    let status = Command::new("launchctl")
-                        .args(["load", "-w"])
-                        .arg(plist)
-                        .output()?;
-                    steps.push(InstallStep {
-                        name: format!(
-                            "load_{}",
-                            plist.file_stem().unwrap_or_default().to_string_lossy()
-                        ),
-                        status: if status.status.success() { "loaded" } else { "warn" }.into(),
-                        path: Some(plist.display().to_string()),
-                        detail: if status.status.success() {
-                            "launchctl load 成功".into()
-                        } else {
-                            String::from_utf8_lossy(&status.stderr).trim().to_string()
-                        },
-                    });
-                }
-            }
+        let rex = RexClient::new();
+        match Command::new(rex.rex_bin())
+            .args(["config", "reload"])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(o) if o.status.success() => steps.push(InstallStep {
+                name: "rex_config_reload".into(),
+                status: "reloaded".into(),
+                path: Some(rex_init_path.display().to_string()),
+                detail: "rex config reload 成功".into(),
+            }),
+            Ok(o) => steps.push(InstallStep {
+                name: "rex_config_reload".into(),
+                status: "warn".into(),
+                path: Some(rex_init_path.display().to_string()),
+                detail: format!(
+                    "rex config reload 返回非零：{}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+            }),
+            Err(e) => steps.push(InstallStep {
+                name: "rex_config_reload".into(),
+                status: "warn".into(),
+                path: Some(rex_init_path.display().to_string()),
+                detail: format!("无法执行 rex config reload：{e}"),
+            }),
         }
     }
 
-    if opts.register_mcp {
-        let bin_str = effective_bin_for_agents.display().to_string();
+    if opts.effective_register_mcp() {
+        let bin_str = effective_bin.display().to_string();
         let out = Command::new("magpie")
             .args(["library", "mcp", "add", "rexkit", &bin_str, "mcp", "--local"])
             .output();
@@ -479,7 +433,14 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
                 name: "magpie_mcp".into(),
                 status: "registered".into(),
                 path: None,
-                detail: String::from_utf8_lossy(&o.stdout).trim().to_string(),
+                detail: {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if s.is_empty() {
+                        format!("已注册：{magpie_mcp_command}")
+                    } else {
+                        s
+                    }
+                },
             }),
             Ok(o) => steps.push(InstallStep {
                 name: "magpie_mcp".into(),
@@ -499,24 +460,94 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
         }
     }
 
+    if opts.effective_skill() {
+        if let Some(parent) = skill_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&skill_path, SKILL_MD_SRC)?;
+        steps.push(InstallStep {
+            name: "agent_skill".into(),
+            status: "installed".into(),
+            path: Some(skill_path.display().to_string()),
+            detail: "已写入 Agent 技能说明".into(),
+        });
+    }
+
+    if opts.effective_config() {
+        if cfg_path.exists() {
+            steps.push(InstallStep {
+                name: "config".into(),
+                status: "skipped".into(),
+                path: Some(cfg_path.display().to_string()),
+                detail: "配置文件已存在，保留原样".into(),
+            });
+        } else {
+            if let Some(parent) = cfg_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&cfg_path, EXAMPLE_CONFIG_TOML)?;
+            steps.push(InstallStep {
+                name: "config".into(),
+                status: "created".into(),
+                path: Some(cfg_path.display().to_string()),
+                detail: "已生成可选 TOML 配置文件".into(),
+            });
+        }
+    }
+
+    if opts.effective_launch_agent() {
+        fs::create_dir_all(&agents_dir)?;
+        fs::create_dir_all(&logs)?;
+        let companion_plist = render_launch_agent_plist(
+            LAUNCH_AGENT_COMPANION_LABEL,
+            &effective_bin,
+            &["companion"],
+            &logs.join("companion.out.log"),
+            &logs.join("companion.err.log"),
+            true,
+        );
+        fs::write(&companion_plist_path, companion_plist)?;
+        steps.push(InstallStep {
+            name: "launch_agent_companion".into(),
+            status: "written".into(),
+            path: Some(companion_plist_path.display().to_string()),
+            detail: format!("已写入 {}", companion_plist_path.display()),
+        });
+
+        if opts.load_agent {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("launchctl")
+                    .args(["unload", "-w"])
+                    .arg(&companion_plist_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let status = Command::new("launchctl")
+                    .args(["load", "-w"])
+                    .arg(&companion_plist_path)
+                    .output()?;
+                steps.push(InstallStep {
+                    name: "load_launch_agent_companion".into(),
+                    status: if status.status.success() { "loaded" } else { "warn" }.into(),
+                    path: Some(companion_plist_path.display().to_string()),
+                    detail: if status.status.success() {
+                        "launchctl load 成功".into()
+                    } else {
+                        String::from_utf8_lossy(&status.stderr).trim().to_string()
+                    },
+                });
+            }
+        }
+    }
+
     let mut next_steps = Vec::new();
-    if opts.effective_lua() {
-        next_steps.push("运行 `rex config check` 与 `rex config reload` 使 Lua 快捷键生效。".into());
-    }
-    if opts.effective_launch_agents() && !opts.load_agents {
-        next_steps.push(format!(
-            "如需开机自启，执行 `launchctl load -w {}` 与 `launchctl load -w {}`。",
-            companion_plist_path.display(),
-            hubd_plist_path.display()
-        ));
-    }
-    if !opts.register_mcp {
-        next_steps.push(format!("注册 Magpie MCP：`{magpie_mcp_command}`"));
-    }
+    next_steps.push("可在 Rex 命令面板运行 `RexKit: Toggle Cmd+Click Helper` 按需启停物理 Cmd+Click 辅助进程。".into());
+    next_steps.push("运行 `rexkit doctor --json` 与 `rex keymap` 核验接入状态。".into());
 
     Ok(InstallReport {
         applied: true,
-        binary_path: effective_bin_for_agents.display().to_string(),
+        binary_path: effective_bin.display().to_string(),
         steps,
         magpie_mcp_command,
         next_steps,
@@ -531,18 +562,18 @@ pub fn run_uninstall(opts: &UninstallOptions) -> Result<InstallReport> {
     let rex_dir = rex_config_dir(&home);
     let lua_module_path = rex_dir.join("rexkit").join("init.lua");
     let rex_init_path = rex_dir.join("init.lua");
+    let skill_path = agent_skill_path(&home);
     let agents_dir = launch_agents_dir(&home);
     let companion_plist_path = agents_dir.join(format!("{LAUNCH_AGENT_COMPANION_LABEL}.plist"));
-    let hubd_plist_path = agents_dir.join(format!("{LAUNCH_AGENT_HUBD_LABEL}.plist"));
 
     let mut steps = Vec::new();
 
     if !opts.apply {
         for (name, path) in [
             ("launch_agent_companion", &companion_plist_path),
-            ("launch_agent_hubd", &hubd_plist_path),
             ("lua_module", &lua_module_path),
             ("rex_init_hook", &rex_init_path),
+            ("agent_skill", &skill_path),
             ("binary", &bin_dest),
         ] {
             if path.exists() || path.symlink_metadata().is_ok() {
@@ -580,22 +611,20 @@ pub fn run_uninstall(opts: &UninstallOptions) -> Result<InstallReport> {
     }
 
     #[cfg(target_os = "macos")]
-    for plist in [&companion_plist_path, &hubd_plist_path] {
-        if plist.exists() {
-            let _ = Command::new("launchctl")
-                .args(["unload", "-w"])
-                .arg(plist)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            fs::remove_file(plist)?;
-            steps.push(InstallStep {
-                name: "launch_agent".into(),
-                status: "removed".into(),
-                path: Some(plist.display().to_string()),
-                detail: "已卸载并移除 LaunchAgent".into(),
-            });
-        }
+    if companion_plist_path.exists() {
+        let _ = Command::new("launchctl")
+            .args(["unload", "-w"])
+            .arg(&companion_plist_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        fs::remove_file(&companion_plist_path)?;
+        steps.push(InstallStep {
+            name: "launch_agent_companion".into(),
+            status: "removed".into(),
+            path: Some(companion_plist_path.display().to_string()),
+            detail: "已卸载并移除可选 LaunchAgent".into(),
+        });
     }
 
     if rex_init_path.exists() {
@@ -622,6 +651,19 @@ pub fn run_uninstall(opts: &UninstallOptions) -> Result<InstallReport> {
             status: "removed".into(),
             path: Some(lua_module_path.display().to_string()),
             detail: "已移除 Lua 模块".into(),
+        });
+    }
+
+    if skill_path.exists() {
+        fs::remove_file(&skill_path)?;
+        if let Some(parent) = skill_path.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        steps.push(InstallStep {
+            name: "agent_skill".into(),
+            status: "removed".into(),
+            path: Some(skill_path.display().to_string()),
+            detail: "已移除 Agent 技能文件".into(),
         });
     }
 
@@ -662,6 +704,7 @@ pub fn run_uninstall(opts: &UninstallOptions) -> Result<InstallReport> {
         magpie_mcp_command: "magpie library mcp rm rexkit".into(),
         next_steps: vec![
             "如曾注册 Magpie MCP，可按需执行 `magpie library mcp rm rexkit`。".into(),
+            "运行 `rex config reload` 刷新 Rex 配置。".into(),
         ],
     })
 }
@@ -786,19 +829,16 @@ pub fn run_doctor() -> Result<DoctorReport> {
         name: "config_and_storage".into(),
         status: if cfg_result.is_ok() { "ok" } else { "error" }.into(),
         detail: match &cfg_result {
-            Ok(_) => format!(
-                "配置加载正常 (exists={}), hub_db={}, preview_sock={}",
+            Ok(cfg) => format!(
+                "配置加载正常 (mode={:?}, toml_exists={}), hub_db={}, local_bin={}",
+                cfg.preview.mode,
                 cfg_path.exists(),
                 db_path.display(),
-                sock_path.display()
+                local_bin.exists()
             ),
             Err(e) => format!("配置解析失败：{e}"),
         },
-        hint: if !cfg_path.exists() {
-            Some("可运行 `rexkit install --config` 生成默认配置文件。".into())
-        } else {
-            None
-        },
+        hint: None,
         data: Some(json!({
             "config_path": cfg_path,
             "config_exists": cfg_path.exists(),
@@ -817,6 +857,7 @@ pub fn run_doctor() -> Result<DoctorReport> {
         ("cursor", find_in_path("cursor")),
         ("code", find_in_path("code")),
         ("zed", find_in_path("zed")),
+        ("mmdc", find_in_path("mmdc")),
         ("open", find_in_path("open")),
         ("lsof", find_in_path("lsof")),
         ("git", find_in_path("git")),
@@ -855,7 +896,10 @@ pub fn run_doctor() -> Result<DoctorReport> {
     checks.push(DoctorCheck {
         name: "preview_assets".into(),
         status: if preview_ok { "ok" } else { "error" }.into(),
-        detail: format!("离线预览模板与嵌入资产就绪 (html_bytes={})", sample_html.len()),
+        detail: format!(
+            "离线预览模板与嵌入资产就绪 (html_bytes={})",
+            sample_html.len()
+        ),
         hint: None,
         data: Some(json!({
             "embedded": preview_ok,
@@ -898,36 +942,33 @@ pub fn run_doctor() -> Result<DoctorReport> {
         })),
     });
 
-    // 7. Rex Lua integration & LaunchAgents
+    // 7. Rex init.lua integration & Agent skill
     let rex_dir = rex_config_dir(&home);
     let lua_mod = rex_dir.join("rexkit").join("init.lua");
     let rex_init = rex_dir.join("init.lua");
+    let skill_file = agent_skill_path(&home);
     let init_has_hook = rex_init
         .exists()
         .then(|| fs::read_to_string(&rex_init).ok())
         .flatten()
         .map(|s| s.contains("require(\"rexkit\")") || s.contains("require('rexkit')"))
         .unwrap_or(false);
-    let agents_dir = launch_agents_dir(&home);
-    let companion_plist = agents_dir.join(format!("{LAUNCH_AGENT_COMPANION_LABEL}.plist"));
-    let hubd_plist = agents_dir.join(format!("{LAUNCH_AGENT_HUBD_LABEL}.plist"));
     checks.push(DoctorCheck {
-        name: "rex_lua_and_agents".into(),
-        status: if lua_mod.exists() && init_has_hook {
+        name: "rex_lua_and_skill".into(),
+        status: if lua_mod.exists() && init_has_hook && skill_file.exists() {
             "ok"
         } else {
             "warn"
         }
         .into(),
         detail: format!(
-            "lua_module={}, init_hook={}, companion_plist={}, hubd_plist={}",
+            "lua_module={}, init_hook={}, agent_skill={}",
             lua_mod.exists(),
             init_has_hook,
-            companion_plist.exists(),
-            hubd_plist.exists()
+            skill_file.exists()
         ),
-        hint: if !lua_mod.exists() || !init_has_hook {
-            Some("运行 `rexkit install --lua` 安装 Rex Lua 快捷键插件。".into())
+        hint: if !lua_mod.exists() || !init_has_hook || !skill_file.exists() {
+            Some("运行 `rexkit install --apply` 完成标准 Rex init.lua 与 Skill 接入。".into())
         } else {
             None
         },
@@ -936,10 +977,8 @@ pub fn run_doctor() -> Result<DoctorReport> {
             "lua_module_exists": lua_mod.exists(),
             "rex_init": rex_init,
             "init_has_hook": init_has_hook,
-            "companion_plist": companion_plist,
-            "companion_plist_exists": companion_plist.exists(),
-            "hubd_plist": hubd_plist,
-            "hubd_plist_exists": hubd_plist.exists(),
+            "agent_skill": skill_file,
+            "agent_skill_exists": skill_file.exists(),
         })),
     });
 
@@ -961,7 +1000,7 @@ pub fn run_doctor() -> Result<DoctorReport> {
             status: "warn".into(),
             detail: "magpie 可用，但尚未注册 rexkit MCP".into(),
             hint: Some(
-                "运行 `rexkit install --register-mcp` 或 `magpie library mcp add rexkit ~/.local/bin/rexkit mcp --local`。"
+                "运行 `rexkit install --apply` 或 `magpie library mcp add rexkit ~/.local/bin/rexkit mcp --local`。"
                     .into(),
             ),
             data: Some(json!({ "magpie_available": true, "registered": false })),
@@ -1000,6 +1039,20 @@ mod tests {
         assert!(changed);
         assert!(!removed.contains(LUA_BLOCK_BEGIN));
         assert_eq!(removed.trim(), user_lua.trim());
+    }
+
+    #[test]
+    fn default_apply_does_not_enable_launch_agent_or_toml_config() {
+        let opts = InstallOptions {
+            apply: true,
+            ..Default::default()
+        };
+        assert!(opts.effective_bin());
+        assert!(opts.effective_lua());
+        assert!(opts.effective_register_mcp());
+        assert!(opts.effective_skill());
+        assert!(!opts.effective_config());
+        assert!(!opts.effective_launch_agent());
     }
 
     #[test]

@@ -4,14 +4,14 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use crate::config::Config;
+use crate::config::{Config, PreviewMode};
 use crate::hub::{
     CloseRequest, DispatchRequest, FocusRequest, GroupRequest, HubService, InspectDepth,
     InspectRequest, InterventionsRequest, ListFilter, PatrolRequest, RestartRequest, SendRequest,
     SortTabsRequest, SpawnRequest, UngroupRequest, WaitEventsRequest,
 };
 use crate::opener::{HitTarget, ResolveContext};
-use crate::preview::PreviewRequest;
+use crate::preview::{PreviewOpenOptions, PreviewRequest};
 use crate::rex_client::RexClient;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -191,31 +191,51 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "preview_markdown",
-            "description": "在 rexkit 原生多 Tab 预览窗口打开 Markdown 文件或内联 Markdown 正文（支持热重载、锚点、置顶）。",
+            "description": "预览 Markdown 文件或内联正文（默认 Rex 右侧分屏内嵌，支持 split / float / window 三种模式，以及热重载、锚点、置顶）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Markdown 文件路径（与 content 二选一）" },
                     "content": { "type": "string", "description": "内联 Markdown 正文（与 path 二选一）" },
-                    "title": { "type": "string", "description": "可选标签页标题" },
+                    "title": { "type": "string", "description": "可选标签页/窗格标题" },
                     "anchor": { "type": "string", "description": "可选标题锚点（不含或含 #）" },
+                    "mode": { "type": "string", "enum": ["split", "float", "window"], "description": "预览模式，缺省使用配置默认值（split）" },
+                    "session": { "type": "string", "description": "可选 Rex session ID，用于指定内嵌分屏/浮层所在会话" },
+                    "block": { "type": "string", "description": "可选 Rex block ID，用于指定 split 锚点窗格" },
                     "watch": { "type": "boolean", "description": "文件变更时自动热刷新（默认跟随配置）" },
-                    "pin": { "type": "boolean", "description": "是否置顶预览窗口" }
+                    "pin": { "type": "boolean", "description": "独立窗口模式是否置顶" }
                 },
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "preview_mermaid",
-            "description": "将 Mermaid 图表代码渲染到原生独立预览窗口，支持缩放平移与导出 SVG/PNG。",
+            "description": "渲染 Mermaid 图表（默认 Rex 右侧分屏 Kitty Graphics 内嵌渲染，支持 split / float / window 三种模式）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string", "description": "Mermaid 图表源码" },
                     "title": { "type": "string", "description": "可选图表标题" },
-                    "pin": { "type": "boolean", "description": "是否置顶预览窗口" }
+                    "mode": { "type": "string", "enum": ["split", "float", "window"], "description": "预览模式，缺省使用配置默认值（split）" },
+                    "session": { "type": "string", "description": "可选 Rex session ID" },
+                    "block": { "type": "string", "description": "可选 Rex block ID" },
+                    "pin": { "type": "boolean", "description": "独立窗口模式是否置顶" }
                 },
                 "required": ["code"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "hub_dashboard",
+            "description": "打开 Rex Hub 实时对话态势看板（默认 Rex 右侧分屏 TUI 内嵌，支持 split / float / window 三种模式）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["split", "float", "window"], "description": "展示模式，缺省使用配置默认值（split）" },
+                    "session": { "type": "string", "description": "可选 Rex session ID" },
+                    "block": { "type": "string", "description": "可选 Rex block ID" },
+                    "pin": { "type": "boolean", "description": "独立窗口模式是否置顶" }
+                },
                 "additionalProperties": false
             }
         }),
@@ -490,6 +510,16 @@ fn opt_str_vec(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn opt_preview_mode(args: &Value) -> Result<Option<PreviewMode>> {
+    match opt_str(args, "mode").as_deref() {
+        None => Ok(None),
+        Some("split") => Ok(Some(PreviewMode::Split)),
+        Some("float") => Ok(Some(PreviewMode::Float)),
+        Some("window") => Ok(Some(PreviewMode::Window)),
+        Some(other) => Err(anyhow!("invalid preview mode `{other}`, expected split|float|window")),
+    }
+}
+
 fn build_resolve_context(
     cwd: Option<&str>,
     session: Option<&str>,
@@ -530,11 +560,12 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
             let ctx = build_resolve_context(cwd.as_deref(), session.as_deref(), block.as_deref());
             match crate::opener::resolve_input(&target, &ctx) {
                 Some(HitTarget::Path(resolved)) => {
-                    let outcome = crate::opener::dispatch_target(
+                    let outcome = crate::opener::dispatch_target_in_context(
                         &resolved,
                         alt,
                         cfg,
                         session.as_deref(),
+                        block.as_deref(),
                         dry_run,
                     )?;
                     Ok(json!({
@@ -558,7 +589,16 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                             "bytes": code.len(),
                         }))
                     } else {
-                        let res = crate::preview::open_mermaid(&code, title.as_deref(), cfg)?;
+                        let res = crate::preview::open_mermaid_with_opts(
+                            &code,
+                            PreviewOpenOptions {
+                                title,
+                                session_id: session,
+                                block_id: block,
+                                ..Default::default()
+                            },
+                            cfg,
+                        )?;
                         Ok(serde_json::to_value(res)?)
                     }
                 }
@@ -570,6 +610,9 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
             let content = opt_str(args, "content");
             let title = opt_str(args, "title");
             let anchor = opt_str(args, "anchor");
+            let mode = opt_preview_mode(args)?;
+            let session_id = opt_str(args, "session");
+            let block_id = opt_str(args, "block");
             let watch = opt_bool(args, "watch").unwrap_or(cfg.preview.watch_files);
             let pin = opt_bool(args, "pin").unwrap_or(cfg.preview.always_on_top);
             let req = match (path, content) {
@@ -579,11 +622,17 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                     title,
                     watch,
                     pin,
+                    mode,
+                    session_id,
+                    block_id,
                 },
                 (None, Some(c)) => PreviewRequest::MarkdownContent {
                     content: c,
                     title: title.unwrap_or_else(|| "Markdown Preview".into()),
                     pin,
+                    mode,
+                    session_id,
+                    block_id,
                 },
                 (None, None) => {
                     return Err(anyhow!("preview_markdown requires either `path` or `content`"));
@@ -595,9 +644,35 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
         "preview_mermaid" => {
             let code = req_str(args, "code")?;
             let title = opt_str(args, "title").unwrap_or_else(|| "Mermaid Diagram".into());
+            let mode = opt_preview_mode(args)?;
+            let session_id = opt_str(args, "session");
+            let block_id = opt_str(args, "block");
             let pin = opt_bool(args, "pin").unwrap_or(cfg.preview.always_on_top);
             let res = crate::preview::open_request(
-                PreviewRequest::Mermaid { code, title, pin },
+                PreviewRequest::Mermaid {
+                    code,
+                    title,
+                    pin,
+                    mode,
+                    session_id,
+                    block_id,
+                },
+                cfg,
+            )?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "hub_dashboard" => {
+            let mode = opt_preview_mode(args)?;
+            let session_id = opt_str(args, "session");
+            let block_id = opt_str(args, "block");
+            let pin = opt_bool(args, "pin").unwrap_or(cfg.preview.always_on_top);
+            let res = crate::preview::open_request(
+                PreviewRequest::HubDashboard {
+                    pin,
+                    mode,
+                    session_id,
+                    block_id,
+                },
                 cfg,
             )?;
             Ok(serde_json::to_value(res)?)
@@ -790,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tools_list_exposes_all_17_tools_with_valid_schemas() {
+    fn mcp_tools_list_exposes_all_18_tools_with_valid_schemas() {
         let cfg = Config::default();
         let resp = handle_raw_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
@@ -798,7 +873,7 @@ mod tests {
         )
         .expect("tools/list response");
         let tools = resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
 
         let names: Vec<&str> = tools
             .iter()
@@ -808,6 +883,7 @@ mod tests {
             "open_path",
             "preview_markdown",
             "preview_mermaid",
+            "hub_dashboard",
             "hub_list",
             "hub_inspect",
             "hub_patrol",

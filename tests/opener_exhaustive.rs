@@ -3,12 +3,12 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use rexkit::config::{Config, EditorKind, FolderAction, MarkdownAction};
+use rexkit::config::{Config, EditorKind, FolderAction, MarkdownAction, PreviewMode};
 use rexkit::opener::{
     byte_span_to_utf16_span, byte_to_utf16_offset, classify_path, detect_at_utf16,
-    dispatch_target, extract_mermaid_blocks, parse_location_suffix, plan_dispatch, resolve_input,
-    scan_paths, utf16_len, utf16_to_byte_offset, DispatchOutcome, HitTarget, ResolveContext,
-    ResolvedTarget, TargetKind,
+    dispatch_target, dispatch_target_in_context, extract_mermaid_blocks, parse_location_suffix,
+    plan_dispatch, plan_dispatch_in_context, resolve_input, scan_paths, utf16_len,
+    utf16_to_byte_offset, DispatchOutcome, HitTarget, ResolveContext, ResolvedTarget, TargetKind,
 };
 use rexkit::rex_client::BlockPathContext;
 use tempfile::TempDir;
@@ -1271,10 +1271,35 @@ fn dispatch_plan_markdown_actions() {
     let md_target = expect_path(resolve_input("./README.md#中文标题", &ctx));
 
     let mut cfg = Config::default();
-    // Default: Preview
+    // Default: Preview with PreviewMode::Split
     let p1 = plan_dispatch(&md_target, false, &cfg);
     assert_eq!(p1.action, "preview_markdown");
-    assert_eq!(p1.detail.as_deref(), Some("anchor=#中文标题"));
+    assert_eq!(p1.detail.as_deref(), Some("mode=split, anchor=#中文标题"));
+
+    // Context forwarding (session_id + block_id) and float/window preview modes
+    cfg.preview.mode = PreviewMode::Float;
+    let p_ctx = plan_dispatch_in_context(&md_target, false, &cfg, Some("sess-a"), Some("blk-b"));
+    assert_eq!(p_ctx.action, "preview_markdown");
+    assert_eq!(
+        p_ctx.detail.as_deref(),
+        Some("mode=float, anchor=#中文标题, session=sess-a, block=blk-b")
+    );
+
+    cfg.preview.mode = PreviewMode::Window;
+    let dry = dispatch_target_in_context(
+        &md_target,
+        false,
+        &cfg,
+        Some("sess-a"),
+        Some("blk-b"),
+        true,
+    )
+    .expect("dry run markdown in context");
+    assert_eq!(dry.action, "preview_markdown");
+    assert_eq!(
+        dry.detail.as_deref(),
+        Some("mode=window, anchor=#中文标题, session=sess-a, block=blk-b")
+    );
 
     // Editor
     cfg.opener.markdown_action = MarkdownAction::Editor;

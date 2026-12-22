@@ -243,6 +243,148 @@ impl RexClient {
         self.run_json(&["api", "call", "-s", &sid, "session.new_window", &payload_str])
     }
 
+    pub(crate) fn build_new_split_payload(
+        session_id: &str,
+        anchor_block_id: &str,
+        direction: &str,
+        ratio: f64,
+        label: &str,
+        command: &[String],
+        cwd: Option<&str>,
+    ) -> Value {
+        let mut options = json!({ "command": command });
+        if let Some(dir) = cwd
+            && !dir.is_empty()
+        {
+            options["cwd"] = json!(dir);
+        }
+        let clamped_ratio = if ratio.is_finite() {
+            ratio.clamp(0.15, 0.85)
+        } else {
+            0.55
+        };
+        let mut payload = json!({
+            "session_id": session_id,
+            "direction": direction,
+            "side": "after",
+            "ratio": clamped_ratio,
+            "focus": true,
+            "layout": {
+                "block": {
+                    "flavor": "com.superlogical.terminal.shell",
+                    "label": label,
+                    "options": options
+                }
+            }
+        });
+        if !anchor_block_id.is_empty() {
+            payload["anchor_id"] = json!(anchor_block_id);
+        }
+        payload
+    }
+
+    pub fn new_split_block(
+        &self,
+        session_id: &str,
+        anchor_block_id: &str,
+        direction: &str,
+        ratio: f64,
+        label: &str,
+        command: &[String],
+        cwd: Option<&str>,
+    ) -> Result<Value> {
+        let payload = Self::build_new_split_payload(
+            session_id,
+            anchor_block_id,
+            direction,
+            ratio,
+            label,
+            command,
+            cwd,
+        );
+        let payload_str = serde_json::to_string(&payload)?;
+        self.run_json(&[
+            "api",
+            "call",
+            "-s",
+            session_id,
+            "session.new_split",
+            &payload_str,
+        ])
+    }
+
+    pub(crate) fn build_new_layer_payload(
+        session_id: &str,
+        window_id: Option<&str>,
+        bounds: [f64; 4],
+        label: &str,
+        command: &[String],
+        cwd: Option<&str>,
+    ) -> Value {
+        let mut options = json!({ "command": command });
+        if let Some(dir) = cwd
+            && !dir.is_empty()
+        {
+            options["cwd"] = json!(dir);
+        }
+        let mut payload = json!({
+            "session_id": session_id,
+            "bounds": bounds,
+            "focus": true,
+            "layout": {
+                "block": {
+                    "flavor": "com.superlogical.terminal.shell",
+                    "label": label,
+                    "options": options
+                }
+            }
+        });
+        if let Some(wid) = window_id
+            && !wid.is_empty()
+        {
+            payload["window_id"] = json!(wid);
+        }
+        payload
+    }
+
+    pub fn new_floating_layer(
+        &self,
+        session_id: &str,
+        window_id: Option<&str>,
+        bounds: [f64; 4],
+        label: &str,
+        command: &[String],
+        cwd: Option<&str>,
+    ) -> Result<Value> {
+        let payload =
+            Self::build_new_layer_payload(session_id, window_id, bounds, label, command, cwd);
+        let payload_str = serde_json::to_string(&payload)?;
+        self.run_json(&[
+            "api",
+            "call",
+            "-s",
+            session_id,
+            "session.new_layer",
+            &payload_str,
+        ])
+    }
+
+    pub fn find_window_for_block(
+        &self,
+        session_id: &str,
+        block_id: &str,
+    ) -> Result<Option<String>> {
+        let view = self.inspect_session(session_id)?;
+        for w in view.windows {
+            for layer in w.layers {
+                if layer.blocks.iter().any(|b| b.block_id == block_id) {
+                    return Ok(Some(w.window_id));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Resolve effective working directory + home directory for a Rex terminal block.
     /// Falls back from `process.foreground.cwd` -> `process.child.cwd` -> `process.ancestors[].cwd` -> `pwd` -> `$HOME`.
     pub fn resolve_block_context(
@@ -535,5 +677,41 @@ mod tests {
         let live = RexClient::build_terminal_format_request(false, true, true);
         assert_eq!(live["format"], "text");
         assert_eq!(live["area"]["from"]["tag"], "active");
+    }
+
+    #[test]
+    fn split_and_layer_payloads_match_rex_api_schema() {
+        let cmd = vec!["rexkit".to_string(), "embed-view".to_string(), "md".to_string()];
+        let split = RexClient::build_new_split_payload(
+            "session:1",
+            "block:1",
+            "horizontal",
+            0.55,
+            "preview",
+            &cmd,
+            Some("/tmp"),
+        );
+        assert_eq!(split["session_id"], "session:1");
+        assert_eq!(split["anchor_id"], "block:1");
+        assert_eq!(split["direction"], "horizontal");
+        assert_eq!(split["side"], "after");
+        assert_eq!(split["ratio"], 0.55);
+        assert_eq!(split["focus"], true);
+        assert_eq!(split["layout"]["block"]["flavor"], "com.superlogical.terminal.shell");
+        assert_eq!(split["layout"]["block"]["options"]["cwd"], "/tmp");
+
+        let layer = RexClient::build_new_layer_payload(
+            "session:1",
+            Some("window:1"),
+            [0.10, 0.08, 0.80, 0.84],
+            "preview",
+            &cmd,
+            None,
+        );
+        assert_eq!(layer["session_id"], "session:1");
+        assert_eq!(layer["window_id"], "window:1");
+        assert_eq!(layer["bounds"], json!([0.10, 0.08, 0.80, 0.84]));
+        assert_eq!(layer["focus"], true);
+        assert!(layer["layout"]["block"]["options"].get("cwd").is_none());
     }
 }
