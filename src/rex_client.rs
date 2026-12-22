@@ -217,6 +217,29 @@ impl RexClient {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Paste text into terminal without pressing enter (used before settled enter submission).
+    pub(crate) fn build_terminal_paste_payload(text: &str) -> Value {
+        json!({
+            "parts": [
+                { "paste": text }
+            ]
+        })
+    }
+
+    pub fn terminal_input_paste(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        text: &str,
+    ) -> Result<Value> {
+        self.block_call(
+            session_id,
+            block_id,
+            "input",
+            Self::build_terminal_paste_payload(text),
+        )
+    }
+
     /// Atomic paste + key submission via `com.superlogical.terminal.input`.
     pub fn terminal_input_paste_enter(
         &self,
@@ -789,5 +812,11 @@ mod tests {
             Some(tmp.path()),
         );
         assert_eq!(resolved, fake_rex);
+    }
+
+    #[test]
+    fn terminal_paste_payload_contains_only_paste_part() {
+        let payload = RexClient::build_terminal_paste_payload("hello multi\nline");
+        assert_eq!(payload, json!({ "parts": [{ "paste": "hello multi\nline" }] }));
     }
 }

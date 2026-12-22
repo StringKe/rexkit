@@ -109,6 +109,8 @@ impl HubStore {
                 id TEXT PRIMARY KEY,
                 objective TEXT NOT NULL,
                 status TEXT NOT NULL,
+                coordinator_block_id TEXT,
+                coordinator_session_id TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -234,6 +236,28 @@ impl HubStore {
             CREATE INDEX IF NOT EXISTS idx_diff_annotations_repo ON diff_annotations(repo_root, resolved);
             ",
         )?;
+        self.migrate_schema()?;
+        Ok(())
+    }
+
+    fn migrate_schema(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(orch_runs)")?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !cols.contains("coordinator_block_id") {
+            self.conn.execute(
+                "ALTER TABLE orch_runs ADD COLUMN coordinator_block_id TEXT",
+                [],
+            )?;
+        }
+        if !cols.contains("coordinator_session_id") {
+            self.conn.execute(
+                "ALTER TABLE orch_runs ADD COLUMN coordinator_session_id TEXT",
+                [],
+            )?;
+        }
         Ok(())
     }
 

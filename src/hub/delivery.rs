@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::hub::discovery::{
-    ConversationState, OscStatus, classify_state, is_screen_busy, is_screen_confirming,
-    is_screen_prompt_empty, is_screen_queued, tail_non_empty_lines,
+    ConversationState, OscStatus, classify_state, has_unsubmitted_input_in_prompt, is_screen_busy,
+    is_screen_confirming, is_screen_prompt_empty, is_screen_queued, tail_non_empty_lines,
 };
 use crate::rex_client::{FlatBlock, RexClient};
 use anyhow::{Context, Result, anyhow};
@@ -283,8 +283,70 @@ fn is_working_signal(osc: Option<&OscStatus>, screen: &str) -> bool {
     osc_working || is_screen_busy(screen)
 }
 
+/// Adaptive bracketed-paste settle delay before sending `Enter`, preventing TUIs
+/// (Claude Code, Antigravity, Codex) from swallowing Enter while digesting long pastes.
+pub fn paste_settle_ms(char_len: usize) -> u64 {
+    if char_len <= 200 {
+        250
+    } else if char_len <= 800 {
+        550
+    } else {
+        950
+    }
+}
+
+/// Evaluate a single post-Enter poll observation without busy-state false positives.
+/// - When `was_busy == true`, NEVER declares `Delivered` solely from `cur_osc_working` or OSC timestamps.
+/// - If residual pasted text or a `[Pasted text ...]` pill is still visible in the prompt box, returns `None`.
+pub fn evaluate_delivery_poll(
+    was_busy: bool,
+    pre_screen: &str,
+    post_paste_screen: &str,
+    cur_screen: &str,
+    cur_osc_working: bool,
+    message: &str,
+) -> Option<DeliveryStatus> {
+    if is_screen_queued(cur_screen) {
+        return Some(DeliveryStatus::Queued);
+    }
+
+    if has_unsubmitted_input_in_prompt(cur_screen, message) {
+        return None;
+    }
+
+    let prompt_empty = is_screen_prompt_empty(cur_screen);
+    if !was_busy {
+        if cur_osc_working || is_screen_busy(cur_screen) {
+            return Some(DeliveryStatus::Delivered);
+        }
+        if prompt_empty {
+            return Some(DeliveryStatus::Delivered);
+        }
+        return None;
+    }
+
+    // Target was already busy before submission: require real input consumption evidence.
+    let paste_was_visible = has_unsubmitted_input_in_prompt(post_paste_screen, message);
+    let screen_changed_after_paste = cur_screen != post_paste_screen;
+    let screen_changed_from_pre = cur_screen != pre_screen;
+
+    if prompt_empty && (paste_was_visible || screen_changed_after_paste || screen_changed_from_pre) {
+        return Some(DeliveryStatus::Delivered);
+    }
+    if paste_was_visible && screen_changed_after_paste {
+        return Some(DeliveryStatus::Delivered);
+    }
+    // If prompt is empty and input never lingered in the prompt box (agent consumed immediately),
+    // accept as Delivered as long as no residual text or paste pill remains.
+    if prompt_empty {
+        return Some(DeliveryStatus::Delivered);
+    }
+
+    None
+}
+
 /// Reliably deliver a message to a Rex terminal block with confirmation-box protection,
-/// atomic `paste + enter` submission, and multi-signal receipt verification.
+/// two-phase `paste -> settle -> enter` submission, and busy-safe multi-signal receipt verification.
 pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<DeliveryResult> {
     if req.message.trim().is_empty() {
         return Err(anyhow!("cannot send empty message"));
@@ -340,22 +402,24 @@ pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<
     // Snapshot pre-submit state
     let (pre_osc, pre_screen) = read_live_osc_and_screen(rex, &sid, &bid);
     let was_busy = is_working_signal(pre_osc.as_ref(), &pre_screen);
-    let pre_updated_at = pre_osc.as_ref().and_then(|o| o.updated_at.clone());
 
-    // 2. Atomic paste + enter via `com.superlogical.terminal.input`
-    rex.terminal_input_paste_enter(&sid, &bid, &req.message)
-        .with_context(|| format!("atomic paste+enter failed for `{label}` ({bid})"))?;
+    // 2. Two-phase submit: paste -> adaptive settle -> capture post-paste -> enter
+    let char_len = req.message.chars().count();
+    let initial_settle = Duration::from_millis(paste_settle_ms(char_len));
+
+    rex.terminal_input_paste(&sid, &bid, &req.message)
+        .with_context(|| format!("paste failed for `{label}` ({bid})"))?;
+    thread::sleep(initial_settle);
+    let (_, post_paste_screen) = read_live_osc_and_screen(rex, &sid, &bid);
+    rex.terminal_send_key(&sid, &bid, "enter")
+        .with_context(|| format!("enter key failed for `{label}` ({bid})"))?;
 
     let total_timeout = Duration::from_secs(
         req.timeout_secs
             .unwrap_or(cfg.hub.deliver_timeout_secs)
             .max(4),
     );
-    let settle_ms: u64 = if req.message.chars().count() > 300 {
-        1500
-    } else {
-        800
-    };
+    let retry_settle_ms: u64 = if char_len > 300 { 900 } else { 550 };
     let overall_deadline = Instant::now() + total_timeout;
     let max_attempts: u32 = 4;
 
@@ -378,58 +442,49 @@ pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<
                     });
                 }
             }
-            thread::sleep(Duration::from_millis(settle_ms));
+            thread::sleep(Duration::from_millis(retry_settle_ms));
             rex.terminal_send_key(&sid, &bid, "enter")?;
         }
 
-        let poll_window = Duration::from_secs(if attempt == 1 { 4 } else { 3 });
+        let poll_window = Duration::from_secs(if attempt == 1 { 3 } else { 3 });
         let slice_deadline = (Instant::now() + poll_window).min(overall_deadline);
 
         while Instant::now() < slice_deadline {
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(450));
             let (osc, screen) = read_live_osc_and_screen(rex, &sid, &bid);
 
-            if is_screen_queued(&screen) {
+            let osc_working = osc
+                .as_ref()
+                .map(|o| {
+                    matches!(
+                        o.state.trim().to_ascii_lowercase().as_str(),
+                        "working" | "running" | "busy" | "thinking" | "in_progress" | "active"
+                    )
+                })
+                .unwrap_or(false);
+
+            if let Some(status) = evaluate_delivery_poll(
+                was_busy,
+                &pre_screen,
+                &post_paste_screen,
+                &screen,
+                osc_working,
+                &req.message,
+            ) {
+                let msg = match status {
+                    DeliveryStatus::Queued => {
+                        format!("queued into `{label}` (attempt {attempt})")
+                    }
+                    _ => format!("delivered to `{label}` (attempt {attempt})"),
+                };
                 return Ok(DeliveryResult {
-                    status: DeliveryStatus::Queued,
+                    status,
                     target: req.target.clone(),
                     session_id: Some(sid),
                     block_id: Some(bid),
                     label: Some(label.clone()),
                     attempts: attempt,
-                    message: format!("queued into `{label}` (attempt {attempt})"),
-                    delivered_text: Some(req.message.clone()),
-                });
-            }
-
-            let now_working = is_working_signal(osc.as_ref(), &screen);
-            let osc_updated = osc.as_ref().and_then(|o| o.updated_at.as_deref())
-                != pre_updated_at.as_deref();
-
-            if (!was_busy && now_working) || (was_busy && now_working && osc_updated) {
-                return Ok(DeliveryResult {
-                    status: DeliveryStatus::Delivered,
-                    target: req.target.clone(),
-                    session_id: Some(sid),
-                    block_id: Some(bid),
-                    label: Some(label.clone()),
-                    attempts: attempt,
-                    message: format!("delivered to `{label}` and active (attempt {attempt})"),
-                    delivered_text: Some(req.message.clone()),
-                });
-            }
-
-            if is_screen_prompt_empty(&screen) {
-                return Ok(DeliveryResult {
-                    status: DeliveryStatus::Delivered,
-                    target: req.target.clone(),
-                    session_id: Some(sid),
-                    block_id: Some(bid),
-                    label: Some(label.clone()),
-                    attempts: attempt,
-                    message: format!(
-                        "delivered to `{label}` (input box cleared, attempt {attempt})"
-                    ),
+                    message: msg,
                     delivered_text: Some(req.message.clone()),
                 });
             }

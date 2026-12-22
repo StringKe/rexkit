@@ -707,7 +707,7 @@ impl HubService {
 
     pub fn run_create(&self, req: RunCreateRequest) -> Result<OrchestrationReceipt> {
         let store = self.open_store()?;
-        orchestration::run_create(&store, &req)
+        orchestration::run_create(&self.rex, &store, &req)
     }
 
     pub fn run_list(&self) -> Result<Vec<RunSummary>> {
@@ -742,7 +742,7 @@ impl HubService {
 
     pub fn worker_done(&self, req: WorkerDoneRequest) -> Result<OrchestrationReceipt> {
         let store = self.open_store()?;
-        orchestration::worker_done(&store, &req)
+        orchestration::worker_done(&self.rex, &self.config, &store, &req)
     }
 
     pub fn worker_show(&self, dispatch_id: &str) -> Result<OrchDispatch> {
@@ -786,7 +786,7 @@ impl HubService {
 
     pub fn ask(&self, req: AskRequest) -> Result<AskResponse> {
         let store = self.open_store()?;
-        orchestration::ask(&store, &req)
+        orchestration::ask(&self.rex, &self.config, &store, &req)
     }
 
     pub fn gate_create(&self, req: GateCreateRequest) -> Result<OrchGate> {

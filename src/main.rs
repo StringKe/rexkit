@@ -274,10 +274,16 @@ impl From<CliInspectDepth> for InspectDepth {
 
 #[derive(Debug, Subcommand)]
 enum RunCommands {
-    /// 创建编排 Run 命名空间
+    /// 创建编排 Run 命名空间（默认自动绑定当前 Rex 窗格为协调者）
     Create {
         #[arg(long)]
         objective: String,
+        /// 可选：显式指定协调者 Rex block ID（默认自动从 rex whoami 捕获）
+        #[arg(long)]
+        coordinator: Option<String>,
+        /// 可选：显式指定协调者 Rex session ID
+        #[arg(long)]
+        coordinator_session: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -356,7 +362,7 @@ enum WorkerCommands {
         #[arg(long)]
         json: bool,
     },
-    /// 权威回报任务完成（严格校验 dispatch_id 并自动解锁下游 DAG 任务）
+    /// 权威回报任务完成（严格校验 dispatch_id、自动解锁下游 DAG 任务并默认推醒总控）
     Done {
         #[arg(long)]
         task: String,
@@ -368,6 +374,9 @@ enum WorkerCommands {
         body: String,
         #[arg(long, value_delimiter = ',')]
         files: Vec<String>,
+        /// 不自动向 Run 协调者发送唤醒消息
+        #[arg(long)]
+        no_wake: bool,
         #[arg(long)]
         json: bool,
     },
@@ -598,7 +607,7 @@ enum HubCommands {
         #[command(subcommand)]
         cmd: MailCommands,
     },
-    /// Worker 发起阻塞提问（自动建 Gate，支持 --wait）
+    /// Worker 发起阻塞提问（自动建 Gate 并默认推醒总控，支持 --wait）
     Ask {
         #[arg(long)]
         run: Option<String>,
@@ -612,6 +621,9 @@ enum HubCommands {
         options: Vec<String>,
         #[arg(long, default_value_t = 0)]
         wait: u64,
+        /// 不自动向 Run 协调者发送唤醒消息
+        #[arg(long)]
+        no_wake: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1515,9 +1527,15 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
         HubCommands::Run { cmd } => match cmd {
             RunCommands::Create {
                 objective,
+                coordinator,
+                coordinator_session,
                 json: as_json,
             } => {
-                let res = svc.run_create(RunCreateRequest { objective })?;
+                let res = svc.run_create(RunCreateRequest {
+                    objective,
+                    coordinator_block_id: coordinator,
+                    coordinator_session_id: coordinator_session,
+                })?;
                 if as_json {
                     print_json(&res)?;
                 } else {
@@ -1618,6 +1636,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 outcome,
                 body,
                 files,
+                no_wake,
                 json: _,
             } => {
                 let res = svc.worker_done(WorkerDoneRequest {
@@ -1626,6 +1645,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                     outcome,
                     body,
                     files_modified: files,
+                    wake: !no_wake,
                 })?;
                 print_json(&res)?;
             }
@@ -1721,6 +1741,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             question,
             options,
             wait,
+            no_wake,
             json: _,
         } => {
             let res = svc.ask(AskRequest {
@@ -1730,6 +1751,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 question,
                 options,
                 wait_secs: wait,
+                wake: !no_wake,
             })?;
             print_json(&res)?;
         }

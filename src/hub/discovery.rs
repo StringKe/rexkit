@@ -347,7 +347,7 @@ fn busy_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?m)(esc to (interrupt|cancel)|Working \(|Waiting for|Running scheduled|[0-9]+ task\(s\)|\] .* running$|Thinking\.\.\.|Generating\.\.\.)",
+            r"(?m)(esc to (interrupt|cancel)|Working \(|Waiting for|Running (scheduled|command)|[0-9]+ task\(s\)|\] .* running$|Thinking\.\.\.|Generating\.\.\.|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+\S+)",
         )
         .expect("valid busy regex")
     })
@@ -357,7 +357,7 @@ fn queued_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(Messages to be submitted after next tool call|Queued follow-up inputs|Press up to edit queued messages)",
+            r"(?i)(Messages to be submitted after next tool call|Queued follow-up inputs|Press up to edit queued messages|Press ↑ to edit|↑ to edit queued|queued message|message queued|will be sent after)",
         )
         .expect("valid queued regex")
     })
@@ -366,8 +366,18 @@ fn queued_regex() -> &'static Regex {
 fn prompt_empty_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?m)^\s*(❯|>|›)\s*(Ask Codex to do anything|Auto mode:.*)?\s*$")
-            .expect("valid prompt_empty regex")
+        Regex::new(
+            r#"(?m)^\s*(❯|>|›)\s*(Ask Codex to do anything|Auto mode:.*|Plan mode:.*|Type a message.*|Ask anything.*|Try ".*")?\s*$"#,
+        )
+        .expect("valid prompt_empty regex")
+    })
+}
+
+fn paste_pill_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\[Pasted text\b|\[pasted content\b|\+\d+\s+lines?\]")
+            .expect("valid paste pill regex")
     })
 }
 
@@ -409,6 +419,73 @@ pub fn is_screen_queued(screen: &str) -> bool {
 pub fn is_screen_prompt_empty(screen: &str) -> bool {
     let tail = tail_non_empty_lines(screen, 14);
     prompt_empty_regex().is_match(&tail)
+}
+
+/// Inspect the input prompt area (bottom ~12 non-empty lines around `❯` / `>` / `›`)
+/// to detect whether a pasted message is STILL sitting unsubmitted in the TUI input box.
+/// Catches both:
+/// 1. Collapsed bracketed-paste pills (`[Pasted text #1 +5 lines]`) on or near the prompt line;
+/// 2. Residual tail characters (last ~24 non-whitespace chars) of `message` on/after the prompt line.
+pub fn has_unsubmitted_input_in_prompt(screen: &str, message: &str) -> bool {
+    let tail = tail_non_empty_lines(screen, 14);
+    let lines: Vec<&str> = tail.lines().collect();
+    if lines.is_empty() {
+        return false;
+    }
+
+    // Locate the last prompt line (`❯`, `>`, or `›`) in the bottom screen area
+    let prompt_idx = lines.iter().rposition(|l| {
+        let t = l.trim_start();
+        t.starts_with('❯') || t.starts_with('>') || t.starts_with('›')
+    });
+
+    let region = match prompt_idx {
+        Some(idx) => {
+            // Take from the prompt line down to the next divider/status footer (max 6 lines)
+            let mut slice = Vec::new();
+            for line in lines.iter().skip(idx).take(6) {
+                let t = line.trim();
+                if slice.len() > 0 && (t.starts_with("───") || t.starts_with("━━━")) {
+                    break;
+                }
+                slice.push(*line);
+            }
+            slice.join("\n")
+        }
+        None => {
+            // No prompt marker visible: inspect bottom 6 lines for paste pills or exact tail
+            let start = lines.len().saturating_sub(6);
+            lines[start..].join("\n")
+        }
+    };
+
+    if paste_pill_regex().is_match(&region) {
+        return true;
+    }
+
+    // Check if the trailing non-whitespace signature of `message` is still present in the prompt region
+    let msg_compact: String = message.chars().filter(|c| !c.is_whitespace()).collect();
+    if !msg_compact.is_empty() {
+        let total_chars = msg_compact.chars().count();
+        let sig_len = total_chars.min(24);
+        let tail_sig: String = msg_compact
+            .chars()
+            .skip(total_chars.saturating_sub(sig_len))
+            .collect();
+        let region_compact: String = region.chars().filter(|c| !c.is_whitespace()).collect();
+        if sig_len >= 4 && region_compact.contains(&tail_sig) {
+            return true;
+        }
+        // Also check the head signature for short/single-line messages that wrap slightly
+        if total_chars >= 4 && total_chars <= 80 {
+            let head_sig: String = msg_compact.chars().take(total_chars.min(24)).collect();
+            if region_compact.contains(&head_sig) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 /// Fused state machine strictly enforcing priority:

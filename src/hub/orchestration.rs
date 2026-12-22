@@ -1,5 +1,7 @@
 use crate::config::Config;
-use crate::hub::delivery::{DeliveryStatus, SendRequest, send_message};
+use crate::hub::delivery::{
+    DeliveryResult, DeliveryStatus, SendRequest, resolve_target_block, send_message,
+};
 use crate::hub::discovery::{
     ConversationState, Engine, discover_blocks, tail_non_empty_lines, truncate_chars,
 };
@@ -27,6 +29,10 @@ pub struct OrchRun {
     pub id: String,
     pub objective: String,
     pub status: String,
+    #[serde(default)]
+    pub coordinator_block_id: Option<String>,
+    #[serde(default)]
+    pub coordinator_session_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -126,6 +132,10 @@ pub struct OrchGate {
     pub resolved_at: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Compact token-efficient receipt returned by orchestration commands.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestrationReceipt {
@@ -134,6 +144,8 @@ pub struct OrchestrationReceipt {
     pub status: String,
     pub summary: String,
     pub next_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_wake: Option<DeliveryResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
@@ -141,6 +153,10 @@ pub struct OrchestrationReceipt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCreateRequest {
     pub objective: String,
+    #[serde(default)]
+    pub coordinator_block_id: Option<String>,
+    #[serde(default)]
+    pub coordinator_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +200,8 @@ pub struct WorkerDoneRequest {
     pub body: String,
     #[serde(default)]
     pub files_modified: Vec<String>,
+    #[serde(default = "default_true")]
+    pub wake: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +264,8 @@ pub struct AskRequest {
     pub options: Vec<String>,
     #[serde(default)]
     pub wait_secs: u64,
+    #[serde(default = "default_true")]
+    pub wake: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +274,8 @@ pub struct AskResponse {
     pub resolved: bool,
     pub resolution: Option<String>,
     pub next_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_wake: Option<DeliveryResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,17 +323,28 @@ fn new_short_id(prefix: &str) -> String {
 // Runs
 // ---------------------------------------------------------------------------
 
-pub fn run_create(store: &HubStore, req: &RunCreateRequest) -> Result<OrchestrationReceipt> {
+pub fn run_create(
+    rex: &RexClient,
+    store: &HubStore,
+    req: &RunCreateRequest,
+) -> Result<OrchestrationReceipt> {
     let objective = req.objective.trim();
     if objective.is_empty() {
         return Err(anyhow!("run objective cannot be empty"));
     }
+
+    let (coord_block, coord_session) = resolve_run_coordinator(
+        rex,
+        req.coordinator_block_id.as_deref(),
+        req.coordinator_session_id.as_deref(),
+    );
+
     let id = new_short_id("run");
     let now = Utc::now().to_rfc3339();
     store.conn().execute(
-        "INSERT INTO orch_runs (id, objective, status, created_at, updated_at)
-         VALUES (?1, ?2, 'active', ?3, ?4)",
-        params![id, objective, now, now],
+        "INSERT INTO orch_runs (id, objective, status, coordinator_block_id, coordinator_session_id, created_at, updated_at)
+         VALUES (?1, ?2, 'active', ?3, ?4, ?5, ?6)",
+        params![id, objective, coord_block, coord_session, now, now],
     )?;
 
     Ok(OrchestrationReceipt {
@@ -322,13 +355,56 @@ pub fn run_create(store: &HubStore, req: &RunCreateRequest) -> Result<Orchestrat
         next_command: Some(format!(
             "rexkit hub task create --run {id} --title \"<title>\" --spec \"<spec>\""
         )),
+        coordinator_wake: None,
         data: Some(json!({
             "run_id": id,
             "inbox": format!("run:{id}"),
             "objective": objective,
+            "coordinator_block_id": coord_block,
+            "coordinator_session_id": coord_session,
             "created_at": now,
         })),
     })
+}
+
+fn resolve_run_coordinator(
+    rex: &RexClient,
+    explicit_block: Option<&str>,
+    explicit_session: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if let Some(target) = explicit_block.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Some(blk)) = resolve_target_block(rex, target, explicit_session) {
+            return (
+                Some(blk.block_id),
+                explicit_session
+                    .map(ToString::to_string)
+                    .or(Some(blk.session_id)),
+            );
+        }
+        return (
+            Some(target.to_string()),
+            explicit_session.map(ToString::to_string),
+        );
+    }
+
+    let who = rex.whoami().ok();
+    let block_id = who
+        .as_ref()
+        .and_then(|w| w.block_id.clone())
+        .or_else(|| {
+            std::env::var("REX_BLOCK")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let session_id = explicit_session
+        .map(ToString::to_string)
+        .or_else(|| who.and_then(|w| w.session_id))
+        .or_else(|| {
+            std::env::var("REX_SESSION")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    (block_id, session_id)
 }
 
 pub fn run_list(store: &HubStore) -> Result<Vec<RunSummary>> {
@@ -384,15 +460,18 @@ pub fn run_show(store: &HubStore, run_id: &str) -> Result<RunDetail> {
     let run = store
         .conn()
         .query_row(
-            "SELECT id, objective, status, created_at, updated_at FROM orch_runs WHERE id = ?1",
+            "SELECT id, objective, status, coordinator_block_id, coordinator_session_id, created_at, updated_at
+             FROM orch_runs WHERE id = ?1",
             params![run_id],
             |r| {
                 Ok(OrchRun {
                     id: r.get(0)?,
                     objective: r.get(1)?,
                     status: r.get(2)?,
-                    created_at: r.get(3)?,
-                    updated_at: r.get(4)?,
+                    coordinator_block_id: r.get(3)?,
+                    coordinator_session_id: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
                 })
             },
         )
@@ -494,6 +573,7 @@ pub fn task_create(store: &HubStore, req: &TaskCreateRequest) -> Result<Orchestr
         status: status.to_string(),
         summary: format!("created task `{id}` ({status}): {}", req.title.trim()),
         next_command,
+        coordinator_wake: None,
         data: Some(json!({
             "task_id": id,
             "run_id": req.run_id,
@@ -842,6 +922,7 @@ pub fn worker_start(
             "rexkit hub mail check --run {} --wait 60",
             task.run_id
         )),
+        coordinator_wake: None,
         data: Some(json!({
             "dispatch_id": dispatch_id,
             "task_id": task.id,
@@ -967,9 +1048,14 @@ fn spawn_worker_with_model(
 }
 
 /// Authoritative worker completion: strictly validates `dispatch_id` matches the task's current
-/// active dispatch, delivers `worker_done` mail to `run:<run_id>`, updates task status, and
-/// automatically unlocks downstream DAG tasks!
-pub fn worker_done(store: &HubStore, req: &WorkerDoneRequest) -> Result<OrchestrationReceipt> {
+/// active dispatch, delivers `worker_done` mail to `run:<run_id>`, updates task status,
+/// automatically unlocks downstream DAG tasks, and wakes the bound run coordinator (when `req.wake == true`).
+pub fn worker_done(
+    rex: &RexClient,
+    cfg: &Config,
+    store: &HubStore,
+    req: &WorkerDoneRequest,
+) -> Result<OrchestrationReceipt> {
     let task = get_task(store, &req.task_id)?;
     let dispatch = worker_show(store, &req.dispatch_id)?;
 
@@ -1062,6 +1148,19 @@ pub fn worker_done(store: &HubStore, req: &WorkerDoneRequest) -> Result<Orchestr
     touch_run(store, &task.run_id, &now);
     refresh_run_completion_status(store, &task.run_id, &now);
 
+    let coordinator_wake = if req.wake {
+        let wake_msg = format!(
+            "[rexkit worker_done] task={} outcome={}: {} — 运行 rexkit hub mail check --run {}",
+            task.id,
+            outcome_norm,
+            truncate_chars(req.body.trim(), 140),
+            task.run_id
+        );
+        wake_run_coordinator(rex, cfg, store, &task.run_id, &wake_msg)
+    } else {
+        None
+    };
+
     let next_command = if let Some(next_task) = unlocked.first() {
         Some(format!(
             "rexkit hub worker start --task {next_task} --agent claude --worktree new"
@@ -1081,6 +1180,7 @@ pub fn worker_done(store: &HubStore, req: &WorkerDoneRequest) -> Result<Orchestr
             unlocked.len()
         ),
         next_command,
+        coordinator_wake: coordinator_wake.clone(),
         data: Some(json!({
             "task_id": task.id,
             "dispatch_id": dispatch.id,
@@ -1088,6 +1188,7 @@ pub fn worker_done(store: &HubStore, req: &WorkerDoneRequest) -> Result<Orchestr
             "outcome": outcome_norm,
             "unlocked_tasks": unlocked,
             "files_modified": req.files_modified,
+            "coordinator_wake": coordinator_wake,
         })),
     })
 }
@@ -1211,6 +1312,7 @@ pub fn worker_release(
             disp.id
         ),
         next_command: Some(format!("rexkit hub worker read {}", disp.id)),
+        coordinator_wake: None,
         data: Some(json!({
             "dispatch_id": disp.id,
             "task_id": disp.task_id,
@@ -1261,6 +1363,7 @@ pub fn worker_stop(
         status: "stopped".to_string(),
         summary: format!("stopped dispatch `{}` and returned task `{}` to ready", disp.id, disp.task_id),
         next_command: Some(format!("rexkit hub worker retry {}", disp.id)),
+        coordinator_wake: None,
         data: Some(json!({
             "dispatch_id": disp.id,
             "task_id": disp.task_id,
@@ -1371,7 +1474,7 @@ pub fn mail_send(
         delivered_ids.push(mid);
 
         if req.wake
-            && let Some(target_block) = resolve_wake_block(store, recip)
+            && let Some((wake_session, target_block)) = resolve_wake_block(rex, store, recip)
         {
             let wake_text = format!(
                 "[rexkit mail #{mid}] {} — 运行 `rexkit hub mail check --to {}` 查看完整消息。",
@@ -1384,10 +1487,10 @@ pub fn mail_send(
                 &SendRequest {
                     target: target_block.clone(),
                     message: wake_text,
-                    session: None,
+                    session: wake_session,
                     wait_approval_secs: 0,
                     force: false,
-                    timeout_secs: Some(8),
+                    timeout_secs: Some(10),
                 },
             ) && matches!(
                 dr.status,
@@ -1452,14 +1555,81 @@ pub fn resolve_mail_recipients(rex: &RexClient, to: &str) -> Result<Vec<String>>
     Ok(out)
 }
 
-fn resolve_wake_block(store: &HubStore, recip: &str) -> Option<String> {
-    if recip.starts_with("block:") {
-        return Some(recip.to_string());
+/// Resolve a mailbox address (`block:<id>`, `dispatch:<id>`, `run:<id>`, or exact `block_label`)
+/// to `(Option<session_id>, block_id)` for waking the target terminal.
+pub fn resolve_wake_block(
+    rex: &RexClient,
+    store: &HubStore,
+    recip: &str,
+) -> Option<(Option<String>, String)> {
+    let r = recip.trim();
+    if r.is_empty() {
+        return None;
     }
-    if let Some(disp_id) = recip.strip_prefix("dispatch:") {
-        return worker_show(store, disp_id).ok().and_then(|d| d.block_id);
+    if r.starts_with("block:") {
+        return Some((None, r.to_string()));
+    }
+    if let Some(disp_id) = r.strip_prefix("dispatch:") {
+        let disp = worker_show(store, disp_id).ok()?;
+        let bid = disp.block_id?;
+        return Some((disp.session_id, bid));
+    }
+    if let Some(run_id) = r.strip_prefix("run:") {
+        let pair: Option<(Option<String>, Option<String>)> = store
+            .conn()
+            .query_row(
+                "SELECT coordinator_session_id, coordinator_block_id FROM orch_runs WHERE id = ?1",
+                params![run_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((sid, Some(bid))) = pair
+            && !bid.trim().is_empty()
+        {
+            return Some((sid, bid));
+        }
+        return None;
+    }
+    if let Ok(Some(blk)) = resolve_target_block(rex, r, None) {
+        return Some((Some(blk.session_id), blk.block_id));
     }
     None
+}
+
+fn wake_run_coordinator(
+    rex: &RexClient,
+    cfg: &Config,
+    store: &HubStore,
+    run_id: &str,
+    wake_message: &str,
+) -> Option<DeliveryResult> {
+    let (session_id, block_id) = resolve_wake_block(rex, store, &format!("run:{run_id}"))?;
+    match send_message(
+        rex,
+        cfg,
+        &SendRequest {
+            target: block_id.clone(),
+            message: wake_message.to_string(),
+            session: session_id.clone(),
+            wait_approval_secs: 0,
+            force: false,
+            timeout_secs: Some(12),
+        },
+    ) {
+        Ok(res) => Some(res),
+        Err(err) => Some(DeliveryResult {
+            status: DeliveryStatus::Timeout,
+            target: block_id,
+            session_id,
+            block_id: None,
+            label: None,
+            attempts: 0,
+            message: format!("coordinator wake failed (non-fatal): {err}"),
+            delivered_text: Some(wake_message.to_string()),
+        }),
+    }
 }
 
 pub fn mail_check(store: &HubStore, req: &MailCheckRequest) -> Result<MailCheckResponse> {
@@ -1602,7 +1772,12 @@ pub fn gate_create(store: &HubStore, req: &GateCreateRequest) -> Result<OrchGate
     })
 }
 
-pub fn ask(store: &HubStore, req: &AskRequest) -> Result<AskResponse> {
+pub fn ask(
+    rex: &RexClient,
+    cfg: &Config,
+    store: &HubStore,
+    req: &AskRequest,
+) -> Result<AskResponse> {
     let gate = gate_create(
         store,
         &GateCreateRequest {
@@ -1651,6 +1826,25 @@ pub fn ask(store: &HubStore, req: &AskRequest) -> Result<AskResponse> {
         ],
     )?;
 
+    let coordinator_wake = if req.wake
+        && let Some(ref rid) = gate.run_id
+    {
+        let task_part = req
+            .task_id
+            .as_deref()
+            .map(|t| format!(" task={t}"))
+            .unwrap_or_default();
+        let wake_msg = format!(
+            "[rexkit ask] gate={}{task_part}: {} — 运行 rexkit hub gate resolve {} \"<答案>\"",
+            gate.id,
+            truncate_chars(req.question.trim(), 120),
+            gate.id
+        );
+        wake_run_coordinator(rex, cfg, store, rid, &wake_msg)
+    } else {
+        None
+    };
+
     let deadline = Instant::now() + Duration::from_secs(req.wait_secs);
     let mut current = gate;
     while req.wait_secs > 0 && current.status == "open" && Instant::now() < deadline {
@@ -1671,6 +1865,7 @@ pub fn ask(store: &HubStore, req: &AskRequest) -> Result<AskResponse> {
         resolved,
         resolution,
         next_command,
+        coordinator_wake,
     })
 }
 

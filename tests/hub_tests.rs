@@ -735,6 +735,8 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
     let run = svc
         .run_create(RunCreateRequest {
             objective: "Ship Orca orchestration engine".to_string(),
+            coordinator_block_id: Some("block:00000000-0000-0000-0000-000000000001".to_string()),
+            coordinator_session_id: Some("session:test".to_string()),
         })
         .unwrap();
     assert!(run.ok);
@@ -812,6 +814,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
         outcome: "succeeded".to_string(),
         body: "stale completion".to_string(),
         files_modified: vec![],
+        wake: false,
     });
     assert!(stale_err.is_err(), "stale dispatch_id must be rejected");
 
@@ -834,6 +837,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
             question: "Use FTS5 unicode61 tokenizer?".to_string(),
             options: vec!["yes".to_string(), "no".to_string()],
             wait_secs: 0,
+            wake: false,
         })
         .unwrap();
     assert!(!ask_resp.resolved);
@@ -881,6 +885,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
             outcome: "succeeded".to_string(),
             body: "SQLite schema ready".to_string(),
             files_modified: vec!["src/hub/store.rs".to_string()],
+            wake: false,
         })
         .unwrap();
     assert_eq!(done1.status, "completed");
@@ -918,6 +923,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
             outcome: "succeeded".to_string(),
             body: "Diff parser done".to_string(),
             files_modified: vec!["src/hub/diff.rs".to_string()],
+            wake: false,
         })
         .unwrap();
     let unlocked = done2.data.as_ref().unwrap()["unlocked_tasks"]
@@ -1341,4 +1347,208 @@ index 1111111..2222222 100644
 
     let conv_idle = sample_summary("block:i", "worker-i", Engine::Claude, ConversationState::Idle);
     assert_eq!(classify_triage(&conv_idle), TriageBucket::Idle);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Coordinator Auto-Wake Closure, Idempotent DB Migration & Busy-Safe Delivery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn idempotent_migration_coordinator_binding_and_non_fatal_wake() {
+    use rexkit::config::Config;
+    use rexkit::hub::delivery::DeliveryStatus;
+    use rexkit::hub::orchestration::resolve_wake_block;
+    use rexkit::hub::sessions::EngineLogRoots;
+    use rexkit::hub::{
+        AskRequest, HubService, RunCreateRequest, TaskCreateRequest, WorkerDoneRequest,
+        WorkerStartRequest,
+    };
+    use rexkit::rex_client::RexClient;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy-hub.db");
+
+    // Seed a legacy `orch_runs` table WITHOUT `coordinator_block_id` / `coordinator_session_id`
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orch_runs (
+                id TEXT PRIMARY KEY,
+                objective TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO orch_runs VALUES ('run_legacy1', 'old objective', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    // Opening HubService must idempotently ALTER TABLE without losing legacy rows!
+    let svc = HubService::with_overrides(
+        RexClient::new(),
+        Config::default(),
+        db_path.clone(),
+        EngineLogRoots {
+            claude_projects_dir: dir.path().join("claude"),
+            agy_root_dir: dir.path().join("agy"),
+            codex_sessions_dir: dir.path().join("codex"),
+        },
+    )
+    .unwrap();
+    let legacy_detail = svc.run_show("run_legacy1").unwrap();
+    assert_eq!(legacy_detail.run.objective, "old objective");
+    assert!(legacy_detail.run.coordinator_block_id.is_none());
+
+    // Create a new run explicitly bound to a synthetic coordinator block_id
+    let coord_bid = "block:00000000-dead-beef-0000-000000000099";
+    let run = svc
+        .run_create(RunCreateRequest {
+            objective: "Test wake closure".to_string(),
+            coordinator_block_id: Some(coord_bid.to_string()),
+            coordinator_session_id: Some("session:nonexistent".to_string()),
+        })
+        .unwrap();
+    let detail = svc.run_show(&run.id).unwrap();
+    assert_eq!(detail.run.coordinator_block_id.as_deref(), Some(coord_bid));
+    assert_eq!(
+        detail.run.coordinator_session_id.as_deref(),
+        Some("session:nonexistent")
+    );
+
+    // `resolve_wake_block("run:<id>")` resolves directly to `(coordinator_session_id, coordinator_block_id)`
+    let store = svc.open_store().unwrap();
+    let resolved = resolve_wake_block(svc.rex_client(), &store, &format!("run:{}", run.id))
+        .expect("should resolve run:<id> to coordinator block");
+    assert_eq!(resolved.0.as_deref(), Some("session:nonexistent"));
+    assert_eq!(resolved.1, coord_bid);
+
+    let t1 = svc
+        .task_create(TaskCreateRequest {
+            run_id: run.id.clone(),
+            title: "Subtask".to_string(),
+            spec: "Do work".to_string(),
+            depends_on: vec![],
+        })
+        .unwrap();
+    let d1 = svc
+        .worker_start(WorkerStartRequest {
+            task_id: t1.id.clone(),
+            agent: "claude".to_string(),
+            worktree_mode: Some("current".to_string()),
+            repo: Some(dir.path().to_path_buf()),
+            branch_from: None,
+            model: None,
+            label: None,
+            session: None,
+            dry_run: true,
+        })
+        .unwrap();
+
+    // `ask` with wake=true: attempts coordinator wake (non-fatal when synthetic block absent)
+    let ask_res = svc
+        .ask(AskRequest {
+            run_id: Some(run.id.clone()),
+            task_id: Some(t1.id.clone()),
+            dispatch_id: Some(d1.id.clone()),
+            question: "Proceed with option A?".to_string(),
+            options: vec!["A".to_string(), "B".to_string()],
+            wait_secs: 0,
+            wake: true,
+        })
+        .unwrap();
+    assert_eq!(ask_res.gate.status, "open");
+    let ask_wake = ask_res.coordinator_wake.expect("coordinator_wake should be present");
+    assert_eq!(ask_wake.status, DeliveryStatus::NotFound);
+
+    // `worker_done` with wake=true: marks task completed even when wake target does not exist!
+    let done_res = svc
+        .worker_done(WorkerDoneRequest {
+            task_id: t1.id.clone(),
+            dispatch_id: d1.id.clone(),
+            outcome: "succeeded".to_string(),
+            body: "All checks green".to_string(),
+            files_modified: vec!["src/hub/delivery.rs".to_string()],
+            wake: true,
+        })
+        .unwrap();
+    assert_eq!(done_res.status, "completed");
+    let done_wake = done_res.coordinator_wake.expect("coordinator_wake should be present");
+    assert_eq!(done_wake.status, DeliveryStatus::NotFound);
+    assert_eq!(
+        svc.task_list(Some(&run.id)).unwrap()[0].status,
+        "completed"
+    );
+}
+
+#[test]
+fn busy_safe_delivery_prevents_false_positives_and_catches_paste_pills() {
+    use rexkit::hub::delivery::{DeliveryStatus, evaluate_delivery_poll, paste_settle_ms};
+    use rexkit::hub::discovery::{
+        has_unsubmitted_input_in_prompt, is_screen_busy, is_screen_prompt_empty, is_screen_queued,
+    };
+
+    // Adaptive settle thresholds
+    assert_eq!(paste_settle_ms(50), 250);
+    assert_eq!(paste_settle_ms(200), 250);
+    assert_eq!(paste_settle_ms(201), 550);
+    assert_eq!(paste_settle_ms(800), 550);
+    assert_eq!(paste_settle_ms(801), 950);
+
+    // Real TUI prompts (including Claude's non-breaking space `\u{00A0}`, AGY Auto mode, Codex)
+    assert!(is_screen_prompt_empty("─────\n❯\u{00A0}\n─────"));
+    assert!(is_screen_prompt_empty("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"));
+    assert!(is_screen_prompt_empty("› Ask Codex to do anything"));
+    assert!(is_screen_busy("⣾ Running command...\nesc to cancel"));
+    assert!(is_screen_queued("Messages to be submitted after next tool call"));
+    assert!(is_screen_queued("Press ↑ to edit queued messages"));
+
+    let long_msg = "Please audit all edge cases in the cross-engine delivery state machine and reply with ACK-LONG-991.";
+
+    // Case 1: Target was BUSY, paste landed as collapsed `[Pasted text #1 +4 lines]` pill, Enter was swallowed!
+    // Even though `cur_osc_working == true`, must NOT return Delivered!
+    let pre_busy = "Working (12s • esc to interrupt)\n─────\n❯\u{00A0}\n─────";
+    let stuck_pill = "Working (14s • esc to interrupt)\n─────\n❯ [Pasted text #1 +4 lines]\n─────";
+    assert!(has_unsubmitted_input_in_prompt(stuck_pill, long_msg));
+    assert_eq!(
+        evaluate_delivery_poll(true, pre_busy, stuck_pill, stuck_pill, true, long_msg),
+        None
+    );
+
+    // Case 2: Target was BUSY, literal tail text still sitting in Codex prompt, Enter was swallowed!
+    let stuck_tail = "• Running tool (esc to interrupt)\n› ...state machine and reply with ACK-LONG-991.\n  GPT-6.3-Astra";
+    assert!(has_unsubmitted_input_in_prompt(stuck_tail, long_msg));
+    assert_eq!(
+        evaluate_delivery_poll(true, pre_busy, stuck_tail, stuck_tail, true, long_msg),
+        None
+    );
+
+    // Case 3: After retry Enter, queued banner appears -> Queued!
+    let queued_screen = "• Running tool (esc to interrupt)\nMessages to be submitted after next tool call\n› Ask Codex to do anything";
+    assert_eq!(
+        evaluate_delivery_poll(true, pre_busy, stuck_tail, queued_screen, true, long_msg),
+        Some(DeliveryStatus::Queued)
+    );
+
+    // Case 4: After retry Enter, prompt clears back to empty -> Delivered!
+    let cleared_screen = "Working (16s • esc to interrupt)\n─────\n❯\u{00A0}\n─────";
+    assert!(!has_unsubmitted_input_in_prompt(cleared_screen, long_msg));
+    assert_eq!(
+        evaluate_delivery_poll(true, pre_busy, stuck_pill, cleared_screen, true, long_msg),
+        Some(DeliveryStatus::Delivered)
+    );
+
+    // Case 5: Target was IDLE, paste landed, Enter swallowed -> must NOT declare Delivered even if screen changed
+    let idle_pre = "─────\n> Auto mode: edits & safe commands auto-approved\n─────";
+    let idle_stuck = "─────\n> Please audit all edge cases in the cross-engine delivery state machine and reply with ACK-LONG-991.\n─────";
+    assert_eq!(
+        evaluate_delivery_poll(false, idle_pre, idle_stuck, idle_stuck, false, long_msg),
+        None
+    );
+    // Once agent starts working and input cleared -> Delivered!
+    let idle_working = "⣾ Running command...\n─────\n> Auto mode: edits & safe commands auto-approved\n─────\nesc to cancel";
+    assert_eq!(
+        evaluate_delivery_poll(false, idle_pre, idle_stuck, idle_working, true, long_msg),
+        Some(DeliveryStatus::Delivered)
+    );
 }

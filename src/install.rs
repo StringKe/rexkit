@@ -9,6 +9,30 @@ use crate::config::Config;
 use crate::rex_client::RexClient;
 
 pub const LAUNCH_AGENT_COMPANION_LABEL: &str = "dev.rexkit.companion";
+pub const DEFAULT_MAGPIE_MCP_AGENTS: &str = "antigravity,claude,codex,cursor,opencode";
+
+pub(crate) fn magpie_mcp_setup_commands(bin_path: &Path) -> Vec<Vec<String>> {
+    let bin_str = bin_path.display().to_string();
+    vec![
+        vec![
+            "library".into(),
+            "mcp".into(),
+            "add".into(),
+            "rexkit".into(),
+            bin_str,
+            "mcp".into(),
+            "--local".into(),
+        ],
+        vec![
+            "library".into(),
+            "mcp".into(),
+            "agents".into(),
+            "rexkit".into(),
+            DEFAULT_MAGPIE_MCP_AGENTS.into(),
+        ],
+        vec!["library".into(), "sync".into()],
+    ]
+}
 
 const EXAMPLE_CONFIG_TOML: &str = include_str!("../config.example.toml");
 const LUA_INIT_SRC: &str = include_str!("../lua/rexkit/init.lua");
@@ -424,8 +448,8 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
     }
 
     if opts.effective_register_mcp() {
-        let bin_str = effective_bin.display().to_string();
         let magpie_bin = find_tool("magpie").unwrap_or_else(|| PathBuf::from("magpie"));
+        let cmds = magpie_mcp_setup_commands(&effective_bin);
         let already_registered = Command::new(&magpie_bin)
             .args(["library", "mcp", "show", "rexkit"])
             .stdin(Stdio::null())
@@ -434,6 +458,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
+        let mut magpie_ok = already_registered;
         if already_registered {
             steps.push(InstallStep {
                 name: "magpie_mcp".into(),
@@ -442,23 +467,24 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
                 detail: "rexkit 已在 Magpie MCP 中注册（幂等保留）".into(),
             });
         } else {
-            let out = Command::new(&magpie_bin)
-                .args(["library", "mcp", "add", "rexkit", &bin_str, "mcp", "--local"])
-                .output();
+            let out = Command::new(&magpie_bin).args(&cmds[0]).output();
             match out {
-                Ok(o) if o.status.success() => steps.push(InstallStep {
-                    name: "magpie_mcp".into(),
-                    status: "registered".into(),
-                    path: None,
-                    detail: {
-                        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                        if s.is_empty() {
-                            format!("已注册：{magpie_mcp_command}")
-                        } else {
-                            s
-                        }
-                    },
-                }),
+                Ok(o) if o.status.success() => {
+                    magpie_ok = true;
+                    steps.push(InstallStep {
+                        name: "magpie_mcp".into(),
+                        status: "registered".into(),
+                        path: None,
+                        detail: {
+                            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                            if s.is_empty() {
+                                format!("已注册：{magpie_mcp_command}")
+                            } else {
+                                s
+                            }
+                        },
+                    });
+                }
                 Ok(o) => steps.push(InstallStep {
                     name: "magpie_mcp".into(),
                     status: "warn".into(),
@@ -473,6 +499,56 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallReport> {
                     status: "warn".into(),
                     path: None,
                     detail: format!("未找到或无法执行 magpie：{e}"),
+                }),
+            }
+        }
+
+        if magpie_ok {
+            match Command::new(&magpie_bin).args(&cmds[1]).output() {
+                Ok(o) if o.status.success() => steps.push(InstallStep {
+                    name: "magpie_mcp_agents".into(),
+                    status: "configured".into(),
+                    path: None,
+                    detail: format!("已授权 Agent：{DEFAULT_MAGPIE_MCP_AGENTS}"),
+                }),
+                Ok(o) => steps.push(InstallStep {
+                    name: "magpie_mcp_agents".into(),
+                    status: "warn".into(),
+                    path: None,
+                    detail: format!(
+                        "magpie library mcp agents 返回非零：{}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                }),
+                Err(e) => steps.push(InstallStep {
+                    name: "magpie_mcp_agents".into(),
+                    status: "warn".into(),
+                    path: None,
+                    detail: format!("无法执行 magpie library mcp agents：{e}"),
+                }),
+            }
+
+            match Command::new(&magpie_bin).args(&cmds[2]).output() {
+                Ok(o) if o.status.success() => steps.push(InstallStep {
+                    name: "magpie_library_sync".into(),
+                    status: "synced".into(),
+                    path: None,
+                    detail: "magpie library sync 成功".into(),
+                }),
+                Ok(o) => steps.push(InstallStep {
+                    name: "magpie_library_sync".into(),
+                    status: "warn".into(),
+                    path: None,
+                    detail: format!(
+                        "magpie library sync 返回非零：{}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                }),
+                Err(e) => steps.push(InstallStep {
+                    name: "magpie_library_sync".into(),
+                    status: "warn".into(),
+                    path: None,
+                    detail: format!("无法执行 magpie library sync：{e}"),
                 }),
             }
         }
@@ -1220,5 +1296,34 @@ mod tests {
             Some(tmp.path()),
         );
         assert_eq!(found, Some(bun_mmdc));
+    }
+
+    #[test]
+    fn magpie_mcp_setup_commands_include_add_agents_and_sync() {
+        let cmds = magpie_mcp_setup_commands(Path::new("/usr/local/bin/rexkit"));
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0],
+            vec![
+                "library",
+                "mcp",
+                "add",
+                "rexkit",
+                "/usr/local/bin/rexkit",
+                "mcp",
+                "--local"
+            ]
+        );
+        assert_eq!(
+            cmds[1],
+            vec![
+                "library",
+                "mcp",
+                "agents",
+                "rexkit",
+                "antigravity,claude,codex,cursor,opencode"
+            ]
+        );
+        assert_eq!(cmds[2], vec!["library", "sync"]);
     }
 }

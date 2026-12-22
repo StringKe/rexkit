@@ -246,11 +246,13 @@ pub fn tool_definitions() -> Vec<Value> {
         // --- Phase 1: Orca Orchestration (Run / Task DAG / Worker / Mailbox / Ask & Gate) ---
         json!({
             "name": "hub_run_create",
-            "description": "创建一个持久化编排 Run 命名空间与协调者收件箱（run:<id>）。",
+            "description": "创建一个持久化编排 Run 命名空间与协调者收件箱（run:<id>），默认自动绑定当前 Rex 窗格为协调者以便自动唤醒。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "objective": { "type": "string", "description": "本次编排任务的总体目标" }
+                    "objective": { "type": "string", "description": "本次编排任务的总体目标" },
+                    "coordinator_block_id": { "type": "string", "description": "可选：显式指定协调者 Rex block ID（缺省自动从 rex whoami 捕获）" },
+                    "coordinator_session_id": { "type": "string", "description": "可选：显式指定协调者 Rex session ID" }
                 },
                 "required": ["objective"],
                 "additionalProperties": false
@@ -340,7 +342,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hub_worker_done",
-            "description": "权威回报 Worker 完成：严格校验 dispatch_id 为当前活跃执行，记录产出、发 worker_done 邮件并自动解锁下游 DAG 任务。",
+            "description": "权威回报 Worker 完成：严格校验 dispatch_id 为当前活跃执行，记录产出、发 worker_done 邮件、自动解锁下游 DAG 任务并默认推醒 Run 协调者。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -352,7 +354,8 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "改动文件路径列表"
-                    }
+                    },
+                    "wake": { "type": "boolean", "description": "是否自动向 Run 协调者终端投递唤醒提示（默认 true）" }
                 },
                 "required": ["task_id", "dispatch_id", "outcome"],
                 "additionalProperties": false
@@ -457,16 +460,17 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hub_ask",
-            "description": "Worker 遇到阻塞决策时发起结构化提问（自动创建 Gate 与 question 邮件，可选等待决议）。",
+            "description": "Worker 遇到阻塞决策时发起结构化提问（自动创建 Gate 与 question 邮件并默认推醒 Run 协调者，可选等待决议）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "run_id": { "type": "string", "description": "所属 Run ID" },
+                    "run_id": { "type": "string", "description": "可选所属 Run ID（可从 task_id 自动推断）" },
                     "task_id": { "type": "string", "description": "可选 Task ID" },
                     "dispatch_id": { "type": "string", "description": "可选 Dispatch ID" },
                     "question": { "type": "string", "description": "需要拍板的问题" },
                     "options": { "type": "array", "items": { "type": "string" }, "description": "可选候选项列表" },
-                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "等待决议的最长秒数" }
+                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "等待决议的最长秒数" },
+                    "wake": { "type": "boolean", "description": "是否自动向 Run 协调者终端投递唤醒提示（默认 true）" }
                 },
                 "required": ["question"],
                 "additionalProperties": false
@@ -1168,6 +1172,8 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
             let svc = HubService::new(cfg.clone())?;
             Ok(serde_json::to_value(svc.run_create(RunCreateRequest {
                 objective: req_str(args, "objective")?,
+                coordinator_block_id: opt_str(args, "coordinator_block_id"),
+                coordinator_session_id: opt_str(args, "coordinator_session_id"),
             })?)?)
         }
         "hub_run_list" => {
@@ -1222,6 +1228,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 outcome: req_str(args, "outcome")?,
                 body: opt_str(args, "body").unwrap_or_default(),
                 files_modified: opt_str_vec(args, "files_modified"),
+                wake: opt_bool(args, "wake").unwrap_or(true),
             })?)?)
         }
         "hub_worker_show" => {
@@ -1283,6 +1290,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 question: req_str(args, "question")?,
                 options: opt_str_vec(args, "options"),
                 wait_secs: opt_u64(args, "wait_secs").unwrap_or(0),
+                wake: opt_bool(args, "wake").unwrap_or(true),
             })?)?)
         }
         "hub_gate_create" => {

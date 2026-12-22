@@ -20,11 +20,11 @@ description: 使用 rexkit 统一打开终端路径、在 Rex 窗格内嵌或独
 
 | 能力 | CLI | MCP 工具 |
 | --- | --- | --- |
-| 创建/列表/查看 Run | `rexkit hub run create\|ls\|show` | `hub_run_create` / `hub_run_list` / `hub_run_show` |
+| 创建/列表/查看 Run（默认自动绑定当前窗格为协调者） | `rexkit hub run create [--coordinator <block_id>]\|ls\|show` | `hub_run_create` / `hub_run_list` / `hub_run_show` |
 | 创建/列表/更新 Task（支持 `--depends-on` DAG） | `rexkit hub task create\|ls\|update` | `hub_task_create` / `hub_task_list` / `hub_task_update` |
-| 启动/完成/查看/读输出/释放归档/重试/停止 Worker | `rexkit hub worker start\|done\|show\|read\|release\|retry\|stop` | `hub_worker_start` / `hub_worker_done` / `hub_worker_show` / `hub_worker_read` / `hub_worker_release` / `hub_worker_retry` / `hub_worker_stop` |
+| 启动/完成/查看/读输出/释放归档/重试/停止 Worker（`done` 默认推醒总控，可 `--no-wake`） | `rexkit hub worker start\|done [--no-wake]\|show\|read\|release\|retry\|stop` | `hub_worker_start` / `hub_worker_done` / `hub_worker_show` / `hub_worker_read` / `hub_worker_release` / `hub_worker_retry` / `hub_worker_stop` |
 | 结构化邮箱（支持 `@all`/`@idle`/`@claude`/`@codex`/`@agy`/`@worktree:<p>`/`run:<id>`/`dispatch:<id>`） | `rexkit hub mail send\|check [--peek\|--all\|--wait]` | `hub_mail_send` / `hub_mail_check` |
-| 阻塞提问与显式决策门（首次决议锁定防冲突） | `rexkit hub ask`、`rexkit hub gate create\|resolve\|ls` | `hub_ask` / `hub_gate_create` / `hub_gate_resolve` / `hub_gate_list` |
+| 阻塞提问与显式决策门（`ask` 默认推醒总控，首答锁定防冲突） | `rexkit hub ask [--no-wake]`、`rexkit hub gate create\|resolve\|ls` | `hub_ask` / `hub_gate_create` / `hub_gate_resolve` / `hub_gate_list` |
 
 ### 3. Worktree 隔离、Checkpoints、全历史检索与 AI Diff 批注
 
