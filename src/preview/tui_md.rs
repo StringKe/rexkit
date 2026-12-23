@@ -987,6 +987,55 @@ fn render_gfm_table(
     lines.push(make_rule("└", "┴", "┘"));
 }
 
+/// Fold `\r`, `\n`, `\t`, and control characters into single ASCII spaces so TUI status
+/// bars never wrap or break terminal layout on multi-line error messages.
+pub fn sanitize_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') || ch.is_control() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Format a single-row TUI footer bar (`left_keys` + gap + sanitized `right_status`)
+/// strictly bounded to `width` display columns with zero embedded linebreaks.
+pub fn format_footer_bar(left_keys: &str, right_status: &str, width: usize) -> String {
+    let clean_left = format!(" {}", sanitize_single_line(left_keys));
+    let left = truncate_display(&clean_left, width);
+    let left_w = UnicodeWidthStr::width(left.as_str());
+    let rem = width.saturating_sub(left_w);
+    if rem == 0 {
+        return left;
+    }
+
+    let clean_right = sanitize_single_line(right_status);
+    if clean_right.is_empty() {
+        return format!("{left}{}", " ".repeat(rem));
+    }
+    let right_raw = format!(" {clean_right} ");
+    let right = truncate_display(&right_raw, rem);
+    let right_w = UnicodeWidthStr::width(right.as_str());
+    let gap = rem.saturating_sub(right_w);
+    format!("{left}{}{right}", " ".repeat(gap))
+}
+
 pub fn truncate_display(text: &str, max_cols: usize) -> String {
     if UnicodeWidthStr::width(text) <= max_cols {
         return text.to_string();
@@ -1408,21 +1457,12 @@ fn draw_markdown_screen(
     execute!(
         out,
         MoveTo(0, rows.saturating_sub(1)),
+        Clear(ClearType::CurrentLine),
         SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
         SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
     )?;
-    let keys = " [j/k] 滚动  [t] 目录  [m] Mermaid  [e] 编辑器  [w] 独立窗口  [q] 关闭";
-    let right_f = format!(" {status_msg} ");
-    let fill_f = cols_usize.saturating_sub(
-        UnicodeWidthStr::width(keys) + UnicodeWidthStr::width(right_f.as_str()),
-    );
-    write!(
-        out,
-        "{}{}{}",
-        truncate_display(keys, cols_usize),
-        " ".repeat(fill_f),
-        truncate_display(&right_f, cols_usize.saturating_sub(UnicodeWidthStr::width(keys)))
-    )?;
+    let keys = "[j/k] 滚动  [t] 目录  [m] Mermaid  [e] 编辑器  [w] 独立窗口  [q] 关闭";
+    write!(out, "{}", format_footer_bar(keys, status_msg, cols_usize))?;
     execute!(out, ResetColor)?;
     out.flush()?;
     Ok(())
@@ -1508,5 +1548,20 @@ mod tests {
         let s = truncate_display("中文测试标题ABC", 7);
         assert!(UnicodeWidthStr::width(s.as_str()) <= 7);
         assert!(s.ends_with('…'));
+    }
+
+    #[test]
+    fn sanitize_and_format_footer_bar_folds_multiline_errors_to_single_row() {
+        let err = "跳转失败: rex focus failed:\n\tError: unknown shorthand flag: 'b'\r\nUsage: rex focus";
+        let clean = sanitize_single_line(err);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\t'));
+        assert!(clean.contains("unknown shorthand flag"));
+
+        let bar = format_footer_bar("[j/k] 选  [q] 关", err, 48);
+        assert!(!bar.contains('\n'));
+        assert!(!bar.contains('\r'));
+        assert!(UnicodeWidthStr::width(bar.as_str()) <= 48);
     }
 }

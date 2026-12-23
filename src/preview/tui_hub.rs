@@ -4,7 +4,7 @@ use crate::hub::{
     HistoryResumeRequest, HistorySearchRequest, HistorySearchResponse, HubService, InspectDepth,
     InspectRequest, InspectResponse, SafetyVerdict, TriageBucket,
 };
-use crate::preview::tui_md::truncate_display;
+use crate::preview::tui_md::{format_footer_bar, truncate_display};
 use crate::preview::{
     PreviewOpenOptions, open_diff_review_with_opts, open_hub_dashboard_with_opts,
 };
@@ -799,18 +799,8 @@ fn draw_triage_screen(
         SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
         SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
     )?;
-    let keys = " [j/k] 选  [Enter] 跳Rex  [i] 空闲折叠  [h] 历史搜索  [d] Diff  [r] 刷新  [w] 窗口  [q] 关";
-    let right_f = format!(" {status_msg} ");
-    let fill_f = cols_u.saturating_sub(
-        UnicodeWidthStr::width(keys) + UnicodeWidthStr::width(right_f.as_str()),
-    );
-    write!(
-        out,
-        "{}{}{}",
-        truncate_display(keys, cols_u),
-        " ".repeat(fill_f),
-        truncate_display(&right_f, cols_u.saturating_sub(UnicodeWidthStr::width(keys)))
-    )?;
+    let keys = "[j/k] 选  [Enter] 跳Rex  [i] 空闲折叠  [h] 历史搜索  [d] Diff  [r] 刷新  [w] 窗口  [q] 关";
+    write!(out, "{}", format_footer_bar(keys, status_msg, cols_u))?;
     execute!(out, ResetColor)?;
     out.flush()?;
     Ok(())
@@ -1382,18 +1372,8 @@ fn draw_history_screen(
         SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
         SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
     )?;
-    let keys = " [/] 搜索  [j/k] 选  [Enter] 新标签恢复  [S] 分屏恢复  [R] 重建索引  [h] 返回看板  [q] 关";
-    let right_f = format!(" {status_msg} ");
-    let fill_f = cols_u.saturating_sub(
-        UnicodeWidthStr::width(keys) + UnicodeWidthStr::width(right_f.as_str()),
-    );
-    write!(
-        out,
-        "{}{}{}",
-        truncate_display(keys, cols_u),
-        " ".repeat(fill_f),
-        truncate_display(&right_f, cols_u.saturating_sub(UnicodeWidthStr::width(keys)))
-    )?;
+    let keys = "[/] 搜索  [j/k] 选  [Enter] 新标签恢复  [S] 分屏恢复  [R] 重建索引  [h] 返回看板  [q] 关";
+    write!(out, "{}", format_footer_bar(keys, status_msg, cols_u))?;
     execute!(out, ResetColor)?;
     out.flush()?;
     Ok(())

@@ -269,9 +269,64 @@ impl RexClient {
         )
     }
 
+    pub(crate) fn build_focus_args<'a>(session_id: &'a str, block_id: &'a str) -> Vec<&'a str> {
+        vec!["focus", "-s", session_id, block_id]
+    }
+
+    pub(crate) fn build_client_select_session_args(
+        client_id: &str,
+        session_id: &str,
+        window_id: Option<&str>,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "-C".to_string(),
+            client_id.to_string(),
+            "do".to_string(),
+            "session.select".to_string(),
+            format!("session_id={session_id}"),
+        ];
+        if let Some(wid) = window_id
+            && !wid.is_empty()
+        {
+            args.push(format!("window_id={wid}"));
+        }
+        args
+    }
+
+    pub(crate) fn pick_gui_client_id(clients_json: &Value, session_id: &str) -> Option<String> {
+        let clients = clients_json.get("clients")?.as_array()?;
+        let is_connected_app = |c: &&Value| {
+            let connected = c
+                .get("connection_state")
+                .and_then(|v| v.as_str())
+                .map(|s| s == "connected")
+                .unwrap_or(true);
+            let is_app = c
+                .get("info")
+                .and_then(|i| i.get("kind"))
+                .and_then(|k| k.as_str())
+                .map(|k| k == "app")
+                .unwrap_or(false);
+            connected && is_app
+        };
+
+        let matching = clients.iter().filter(is_connected_app).find(|c| {
+            c.get("session_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|s| s.as_str() == Some(session_id)))
+                .unwrap_or(false)
+        });
+        matching
+            .or_else(|| clients.iter().find(is_connected_app))
+            .and_then(|c| c.get("client_id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    }
+
     pub fn focus_block(&self, session_id: &str, block_id: &str) -> Result<()> {
+        let args = Self::build_focus_args(session_id, block_id);
         let out = Command::new(&self.rex_bin)
-            .args(["focus", "-s", session_id, "-b", block_id])
+            .args(&args)
             .stdin(Stdio::null())
             .output()?;
         if !out.status.success() {
@@ -279,6 +334,27 @@ impl RexClient {
                 "rex focus failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
+        }
+
+        // Best-effort cross-session GUI switch via connected Rex.app client.
+        if let Ok(clients_val) = self.run_json::<Value>(&["client", "ls", "--json"])
+            && let Some(client_id) = Self::pick_gui_client_id(&clients_val, session_id)
+        {
+            let window_id = self
+                .find_window_for_block(session_id, block_id)
+                .ok()
+                .flatten();
+            let select_args = Self::build_client_select_session_args(
+                &client_id,
+                session_id,
+                window_id.as_deref(),
+            );
+            let _ = Command::new(&self.rex_bin)
+                .args(&select_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
         Ok(())
     }
@@ -818,5 +894,48 @@ mod tests {
     fn terminal_paste_payload_contains_only_paste_part() {
         let payload = RexClient::build_terminal_paste_payload("hello multi\nline");
         assert_eq!(payload, json!({ "parts": [{ "paste": "hello multi\nline" }] }));
+    }
+
+    #[test]
+    fn focus_args_use_positional_target_and_pick_gui_client() {
+        let args = RexClient::build_focus_args("session:abc", "block:123");
+        assert_eq!(args, vec!["focus", "-s", "session:abc", "block:123"]);
+        assert!(!args.contains(&"-b"));
+
+        let clients = json!({
+            "clients": [
+                {
+                    "client_id": "client:cli-1",
+                    "info": { "kind": "cli" },
+                    "connection_state": "connected"
+                },
+                {
+                    "client_id": "client:app-1",
+                    "info": { "kind": "app" },
+                    "connection_state": "connected",
+                    "session_ids": ["session:abc"]
+                }
+            ]
+        });
+        assert_eq!(
+            RexClient::pick_gui_client_id(&clients, "session:abc").as_deref(),
+            Some("client:app-1")
+        );
+        let select_args = RexClient::build_client_select_session_args(
+            "client:app-1",
+            "session:abc",
+            Some("window:w1"),
+        );
+        assert_eq!(
+            select_args,
+            vec![
+                "-C",
+                "client:app-1",
+                "do",
+                "session.select",
+                "session_id=session:abc",
+                "window_id=window:w1"
+            ]
+        );
     }
 }

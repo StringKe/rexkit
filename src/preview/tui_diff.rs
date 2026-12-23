@@ -1,6 +1,6 @@
 use crate::config::{Config, PreviewMode};
 use crate::hub::{DiffAnnotation, DiffFile, DiffSnapshot, HubService};
-use crate::preview::tui_md::truncate_display;
+use crate::preview::tui_md::{format_footer_bar, truncate_display};
 use crate::preview::{PreviewOpenOptions, open_diff_review_with_opts};
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -492,18 +492,8 @@ fn draw_diff_screen(
         SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
         SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
     )?;
-    let keys = " [Tab] 切栏  [j/k] 滚动  [r] 刷新  [w] 独立窗行级批注与回传  [q] 关闭";
-    let right_f = format!(" {status_msg} ");
-    let fill_f = cols_u.saturating_sub(
-        UnicodeWidthStr::width(keys) + UnicodeWidthStr::width(right_f.as_str()),
-    );
-    write!(
-        out,
-        "{}{}{}",
-        truncate_display(keys, cols_u),
-        " ".repeat(fill_f),
-        truncate_display(&right_f, cols_u.saturating_sub(UnicodeWidthStr::width(keys)))
-    )?;
+    let keys = "[Tab] 切栏  [j/k] 滚动  [r] 刷新  [w] 独立窗行级批注与回传  [q] 关闭";
+    write!(out, "{}", format_footer_bar(keys, status_msg, cols_u))?;
     execute!(out, ResetColor)?;
     out.flush()?;
     Ok(())
