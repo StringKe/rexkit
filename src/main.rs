@@ -1144,6 +1144,9 @@ fn main() -> Result<()> {
                         }
                     }
                 }
+                Some(HitTarget::MissingPath(missing)) => {
+                    return Err(anyhow!("路径不存在：{}", missing.display));
+                }
                 None => {
                     return Err(anyhow!("未识别到有效路径：{target}"));
                 }

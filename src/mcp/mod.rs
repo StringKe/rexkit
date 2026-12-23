@@ -1152,6 +1152,9 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                         Ok(serde_json::to_value(res)?)
                     }
                 }
+                Some(HitTarget::MissingPath(missing)) => {
+                    Err(anyhow!("路径不存在：{}", missing.display))
+                }
                 None => Err(anyhow!("未找到有效路径或目标：{target}")),
             }
         }

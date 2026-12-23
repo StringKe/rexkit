@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use rexkit::config::{Config, EditorKind, FolderAction, MarkdownAction, PreviewMode};
 use rexkit::opener::{
     byte_span_to_utf16_span, byte_to_utf16_offset, classify_path, detect_at_utf16,
-    dispatch_target, dispatch_target_in_context, extract_mermaid_blocks, is_executable_binary,
-    parse_location_suffix, plan_dispatch, plan_dispatch_in_context, resolve_input, scan_paths,
-    utf16_len, utf16_to_byte_offset, DispatchOutcome, HitTarget, ResolveContext, ResolvedTarget,
-    TargetKind,
+    detect_at_utf16_with_missing, dispatch_target, dispatch_target_in_context,
+    extract_mermaid_blocks, is_executable_binary, parse_location_suffix, plan_dispatch,
+    plan_dispatch_in_context, resolve_input, scan_paths, utf16_len, utf16_to_byte_offset,
+    DispatchOutcome, HitTarget, MissingPathTarget, ResolveContext, ResolvedTarget, TargetKind,
 };
 use rexkit::rex_client::BlockPathContext;
 use tempfile::TempDir;
@@ -1996,4 +1996,303 @@ fn independent_paths_on_adjacent_lines_never_false_merge() {
     ));
     assert_eq!(td2.path, fx.repo.join("docs"));
     assert_eq!(td2.kind, TargetKind::Directory);
+}
+
+// =============================================================================
+// 13. High-Confidence Missing Local Path Detection (`detect_at_utf16_with_missing`)
+// =============================================================================
+
+fn expect_missing(hit: Option<HitTarget>) -> MissingPathTarget {
+    match hit {
+        Some(HitTarget::MissingPath(m)) => m,
+        other => panic!("expected HitTarget::MissingPath, got {:?}", other),
+    }
+}
+
+#[test]
+fn missing_path_existing_parent_dir_and_old_api_unchanged() {
+    let fx = Fixture::new();
+    let design_dir = fx.repo.join("apps/demo/docs/design");
+    fs::create_dir_all(&design_dir).expect("mkdir apps/demo/docs/design");
+    let ctx = fx.repo_ctx();
+
+    let line = "  计划产出：apps/demo/docs/design/research-dossier.md（尚未生成）";
+    let off = utf16_offset_of(line, "research-dossier.md");
+
+    // Existing API MUST remain unchanged and return None for non-existent files
+    assert_eq!(detect_at_utf16(line, off, None, &ctx, false), None);
+    assert_eq!(
+        resolve_input("apps/demo/docs/design/research-dossier.md", &ctx),
+        None
+    );
+    assert!(scan_paths(line, &ctx).is_empty());
+
+    // New API detects MissingPathTarget with `ancestor_is_parent == true`
+    let m = expect_missing(detect_at_utf16_with_missing(line, off, None, &ctx, false));
+    assert_eq!(m.raw, "apps/demo/docs/design/research-dossier.md");
+    assert_eq!(m.candidate_path, design_dir.join("research-dossier.md"));
+    assert_eq!(m.existing_ancestor.as_deref(), Some(design_dir.as_path()));
+    assert!(m.ancestor_is_parent);
+    assert_eq!(
+        slice_by_utf16_span(line, m.span_utf16),
+        "apps/demo/docs/design/research-dossier.md"
+    );
+}
+
+#[test]
+fn missing_path_multi_level_uncreated_dirs_with_existing_ancestor() {
+    let fx = Fixture::new();
+    let design_dir = fx.repo.join("apps/demo/docs/design");
+    fs::create_dir_all(&design_dir).expect("mkdir apps/demo/docs/design");
+    let ctx = fx.repo_ctx();
+
+    // Case 1: deeper ancestor (`apps/demo/docs/design`) exists, intermediate dirs do not
+    let line1 = "check apps/demo/docs/design/v2/draft/plan.md here";
+    let m1 = expect_missing(detect_at_utf16_with_missing(
+        line1,
+        utf16_offset_of(line1, "plan.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(m1.candidate_path, design_dir.join("v2/draft/plan.md"));
+    assert_eq!(m1.existing_ancestor.as_deref(), Some(design_dir.as_path()));
+    assert!(!m1.ancestor_is_parent);
+
+    // Case 2: >= 2 slashes (3+ segments) + common extension even when top subdir doesn't exist yet
+    let line2 = "next future/sub/design/research-dossier.md.";
+    let m2 = expect_missing(detect_at_utf16_with_missing(
+        line2,
+        utf16_offset_of(line2, "research-dossier.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(
+        m2.candidate_path,
+        fx.repo.join("future/sub/design/research-dossier.md")
+    );
+    assert_eq!(m2.existing_ancestor.as_deref(), Some(fx.repo.as_path()));
+    assert!(!m2.ancestor_is_parent);
+    assert_eq!(
+        slice_by_utf16_span(line2, m2.span_utf16),
+        "future/sub/design/research-dossier.md"
+    );
+}
+
+#[test]
+fn missing_path_explicit_prefixes_dot_dotdot_tilde_abs_and_file_url() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+
+    // `./` with trailing period peeled
+    let l1 = "待写 ./not-yet.md.";
+    let m1 = expect_missing(detect_at_utf16_with_missing(
+        l1,
+        utf16_offset_of(l1, "./not-yet.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(m1.candidate_path, fx.repo.join("not-yet.md"));
+    assert_eq!(m1.existing_ancestor.as_deref(), Some(fx.repo.as_path()));
+    assert!(m1.ancestor_is_parent);
+    assert_eq!(slice_by_utf16_span(l1, m1.span_utf16), "./not-yet.md");
+
+    // `../` relative to repo
+    let l2 = "see ../sibling-missing/notes.md now";
+    let m2 = expect_missing(detect_at_utf16_with_missing(
+        l2,
+        utf16_offset_of(l2, "notes.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    let repo_parent = fx.repo.parent().unwrap();
+    assert_eq!(m2.candidate_path, repo_parent.join("sibling-missing/notes.md"));
+    assert_eq!(m2.existing_ancestor.as_deref(), Some(repo_parent));
+    assert!(!m2.ancestor_is_parent);
+
+    // `~/` existing parent vs multi-level ancestor
+    let l3 = "output ~/docs/upcoming-report.md";
+    let m3 = expect_missing(detect_at_utf16_with_missing(
+        l3,
+        utf16_offset_of(l3, "upcoming-report.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(m3.candidate_path, fx.home.join("docs/upcoming-report.md"));
+    assert_eq!(
+        m3.existing_ancestor.as_deref(),
+        Some(fx.home.join("docs").as_path())
+    );
+    assert!(m3.ancestor_is_parent);
+
+    // `/tmp/...` absolute path with real ancestor `/tmp` (never bare `/`)
+    let l4 = "tmp: /tmp/rexkit_nonexistent_dir_abc_999/report.md";
+    let m4 = expect_missing(detect_at_utf16_with_missing(
+        l4,
+        utf16_offset_of(l4, "report.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(
+        m4.candidate_path,
+        PathBuf::from("/tmp/rexkit_nonexistent_dir_abc_999/report.md")
+    );
+    assert_eq!(m4.existing_ancestor.as_deref(), Some(Path::new("/tmp")));
+    assert!(!m4.ancestor_is_parent);
+
+    // Non-existent top-level absolute path with >= 2 segments + common ext -> existing_ancestor MUST be None (never `/`)
+    let l5 = "abs: /nonexistent_top_level_xyz/sub/report.md";
+    let m5 = expect_missing(detect_at_utf16_with_missing(
+        l5,
+        utf16_offset_of(l5, "report.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(
+        m5.candidate_path,
+        PathBuf::from("/nonexistent_top_level_xyz/sub/report.md")
+    );
+    assert_eq!(m5.existing_ancestor, None);
+    assert!(!m5.ancestor_is_parent);
+
+    // `file://` URL to non-existent file inside existing `docs` dir
+    let missing_doc = fx.repo.join("docs/not-yet.md");
+    let l6 = format!("link file://{}", missing_doc.display());
+    let m6 = expect_missing(detect_at_utf16_with_missing(
+        &l6,
+        utf16_offset_of(&l6, "not-yet.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(m6.candidate_path, missing_doc);
+    assert_eq!(
+        m6.existing_ancestor.as_deref(),
+        Some(fx.repo.join("docs").as_path())
+    );
+    assert!(m6.ancestor_is_parent);
+}
+
+#[test]
+fn missing_path_wrapped_across_lines_with_cjk_and_indent() {
+    let fx = Fixture::new();
+    let design_dir = fx.repo.join("apps/demo/docs/design");
+    fs::create_dir_all(&design_dir).expect("mkdir apps/demo/docs/design");
+    let ctx = fx.repo_ctx();
+
+    let wrapped = format!(
+        "  待生成：{}/prefix待审阅  \n     确认文档-2026-12-23.md",
+        design_dir.display()
+    );
+    let expected = design_dir.join("prefix待审阅确认文档-2026-12-23.md");
+
+    // Hover on line 0 part
+    let m0 = expect_missing(detect_at_utf16_with_missing(
+        &wrapped,
+        utf16_offset_of(&wrapped, "待审阅"),
+        Some(202),
+        &ctx,
+        false,
+    ));
+    assert_eq!(m0.candidate_path, expected);
+    assert_eq!(m0.existing_ancestor.as_deref(), Some(design_dir.as_path()));
+    assert!(m0.ancestor_is_parent);
+
+    // Hover on line 1 part
+    let m1 = expect_missing(detect_at_utf16_with_missing(
+        &wrapped,
+        utf16_offset_of(&wrapped, "确认文档"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(m1.candidate_path, expected);
+    assert_eq!(m1.existing_ancestor.as_deref(), Some(design_dir.as_path()));
+    assert!(m1.ancestor_is_parent);
+    let spanned = slice_by_utf16_span(&wrapped, m1.span_utf16);
+    assert!(spanned.starts_with(&design_dir.display().to_string()));
+    assert!(spanned.ends_with("确认文档-2026-12-23.md"));
+}
+
+#[test]
+fn missing_path_strict_negative_cases_and_existing_passthrough_priority() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+
+    let reject_cases = [
+        "/swarm",
+        "/plan",
+        "/compact",
+        "bet.how",
+        "example.com",
+        "nonexistent.md",
+        "focus/blur",
+        "读/写",
+        "2026/12/23",
+        "184/184",
+        "1/2",
+        "foo/bar",
+        "--dry-run",
+        "-v",
+        ".",
+        "..",
+        "...",
+        "/",
+        "/nonexistent_top_level_xyz/noext",
+    ];
+
+    for case in reject_cases {
+        let line = format!("  text {case} end");
+        let off = utf16_offset_of(&line, case);
+        assert_eq!(
+            detect_at_utf16_with_missing(&line, off, None, &ctx, false),
+            None,
+            "missing detector must reject `{case}`"
+        );
+    }
+
+    // Standard URLs MUST remain PassthroughUrl, never MissingPath
+    let url_line = "see https://example.com/a/b.md now";
+    assert_eq!(
+        detect_at_utf16_with_missing(
+            url_line,
+            utf16_offset_of(url_line, "a/b.md"),
+            None,
+            &ctx,
+            false
+        ),
+        Some(HitTarget::PassthroughUrl(
+            "https://example.com/a/b.md".to_string()
+        ))
+    );
+
+    // Existing file MUST still return HitTarget::Path
+    let existing_line = "open ./src/main.rs now";
+    let existing = expect_path(detect_at_utf16_with_missing(
+        existing_line,
+        utf16_offset_of(existing_line, "main.rs"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(existing.path, fx.repo.join("src/main.rs"));
+
+    // Serde roundtrip for HitTarget::MissingPath
+    let sample = HitTarget::MissingPath(MissingPathTarget {
+        raw: "./missing.md".to_string(),
+        candidate_path: fx.repo.join("missing.md"),
+        display: "./missing.md".to_string(),
+        existing_ancestor: Some(fx.repo.clone()),
+        ancestor_is_parent: true,
+        span_utf16: (5, 12),
+    });
+    let json = serde_json::to_string(&sample).expect("serialize MissingPath");
+    let back: HitTarget = serde_json::from_str(&json).expect("deserialize MissingPath");
+    assert_eq!(sample, back);
 }

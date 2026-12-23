@@ -6,6 +6,7 @@ pub enum OverlayAccent {
     Markdown,
     Mermaid,
     File,
+    Missing,
 }
 
 /// Platform-independent rectangle in macOS CG screen space (top-left origin of primary display).
@@ -234,15 +235,37 @@ mod macos {
                     return;
                 }
 
-                // Underline bar with rounded caps
+                // Underline bar with rounded caps (dashed for missing local paths)
                 let accent = accent_color(state.accent);
                 accent.setFill();
-                let underline_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    state.underline,
-                    1.0,
-                    1.0,
-                );
-                underline_path.fill();
+                if state.accent == OverlayAccent::Missing {
+                    let dash_w: f64 = 5.0;
+                    let gap_w: f64 = 3.0;
+                    let end_x = state.underline.origin.x + state.underline.size.width;
+                    let mut x = state.underline.origin.x;
+                    while x < end_x {
+                        let seg_w = dash_w.min(end_x - x);
+                        if seg_w >= 1.0 {
+                            let seg = NSRect::new(
+                                NSPoint::new(x, state.underline.origin.y),
+                                NSSize::new(seg_w, state.underline.size.height),
+                            );
+                            let seg_path =
+                                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                                    seg, 1.0, 1.0,
+                                );
+                            seg_path.fill();
+                        }
+                        x += dash_w + gap_w;
+                    }
+                } else {
+                    let underline_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        state.underline,
+                        1.0,
+                        1.0,
+                    );
+                    underline_path.fill();
+                }
 
                 // Dark translucent rounded pill background
                 let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.11, 0.12, 0.15, 0.92);
@@ -254,8 +277,12 @@ mod macos {
                 );
                 pill_path.fill();
 
-                // Subtle rim border
-                let border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16);
+                // Subtle rim border (warm-tinted for missing paths)
+                let border = if state.accent == OverlayAccent::Missing {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.48, 0.36, 0.45)
+                } else {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16)
+                };
                 border.setStroke();
                 pill_path.setLineWidth(1.0);
                 pill_path.stroke();
@@ -293,6 +320,9 @@ mod macos {
             }
             OverlayAccent::File => {
                 NSColor::colorWithSRGBRed_green_blue_alpha(0.55, 0.72, 0.95, 0.95)
+            }
+            OverlayAccent::Missing => {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.48, 0.36, 0.92)
             }
         }
     }

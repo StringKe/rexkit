@@ -650,7 +650,7 @@ impl WindowState {
                         Some(HitTarget::PassthroughUrl(url)) => {
                             let _ = open_external_url(&url);
                         }
-                        None => {
+                        Some(HitTarget::MissingPath(_)) | None => {
                             let _ = proxy.send_event(UserEvent::Toast {
                                 message: format!("未找到目标: {href}"),
                                 kind: "error".into(),

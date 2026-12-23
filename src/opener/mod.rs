@@ -13,7 +13,10 @@ pub use dispatch::{
     dispatch_target, dispatch_target_in_context, plan_dispatch, plan_dispatch_in_context,
     resolve_editor_cli,
 };
-pub use extract::{detect_at_utf16, extract_mermaid_blocks, resolve_input, scan_paths};
+pub use extract::{
+    detect_at_utf16, detect_at_utf16_with_missing, extract_mermaid_blocks, resolve_input,
+    scan_paths,
+};
 pub use resolve::{
     classify_path, is_executable_binary, normalize_path, parse_location_suffix, resolve_candidate,
 };
@@ -131,9 +134,23 @@ pub struct ResolvedTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingPathTarget {
+    pub raw: String,
+    pub candidate_path: PathBuf,
+    pub display: String,
+    /// Nearest existing local directory ancestor (never bare `/`).
+    pub existing_ancestor: Option<PathBuf>,
+    /// True when `candidate_path.parent()` itself exists and is a directory.
+    pub ancestor_is_parent: bool,
+    /// `(start_utf16, len_utf16)` matching macOS `CFRange { location, length }`.
+    pub span_utf16: (usize, usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HitTarget {
     Path(ResolvedTarget),
+    MissingPath(MissingPathTarget),
     Mermaid {
         code: String,
         title: Option<String>,

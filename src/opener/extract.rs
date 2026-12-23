@@ -4,10 +4,11 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::resolve::{
-    is_passthrough_url, resolve_candidate_with_range, strip_outer_wrappers, ResolvedWithRange,
+    is_passthrough_url, resolve_candidate_with_range, resolve_missing_candidate_with_range,
+    strip_outer_wrappers, MissingWithRange, ResolvedWithRange,
 };
 use super::utf16::{byte_span_to_utf16_span, utf16_to_byte_offset};
-use super::{HitTarget, ResolveContext, ResolvedTarget};
+use super::{HitTarget, MissingPathTarget, ResolveContext, ResolvedTarget};
 
 static RE_STANDARD_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:https?|ftp|ftps|ws|wss|ssh)://[^\s<>"'`{}\[\]「」『』【】（）《》〈》，。、；：！？]+|\bmailto:[^\s<>"'`()\[\]{}「」『』【】（）《》〈》，。、；：！？]+"#)
@@ -229,11 +230,13 @@ fn starts_with_independent_item(s: &str) -> bool {
 }
 
 fn hit_touches_line_boundary(text: &str, phys_lines: &[PhysicalLine], hit: &HitTarget) -> bool {
-    let HitTarget::Path(target) = hit else {
-        return false;
-    };
-    let Some((u16_start, u16_len)) = target.span_utf16 else {
-        return false;
+    let (u16_start, u16_len) = match hit {
+        HitTarget::Path(target) => match target.span_utf16 {
+            Some(span) => span,
+            None => return false,
+        },
+        HitTarget::MissingPath(missing) => missing.span_utf16,
+        _ => return false,
     };
     if u16_len == 0 || phys_lines.len() <= 1 {
         return false;
@@ -297,6 +300,21 @@ fn is_strictly_better_path_hit(cand: &ResolvedTarget, best: &ResolvedTarget) -> 
     false
 }
 
+fn is_strictly_better_missing_hit(cand: &MissingPathTarget, best: &MissingPathTarget) -> bool {
+    let cand_depth = cand.candidate_path.components().count();
+    let best_depth = best.candidate_path.components().count();
+    let cand_path_len = cand.candidate_path.as_os_str().len();
+    let best_path_len = best.candidate_path.as_os_str().len();
+
+    if cand_depth > best_depth && cand.raw.len() > best.raw.len() {
+        return true;
+    }
+    if cand_path_len > best_path_len && cand.raw.len() > best.raw.len() {
+        return true;
+    }
+    cand.raw.len() > best.raw.len()
+}
+
 fn pick_better_hit(current: Option<HitTarget>, candidate: HitTarget) -> Option<HitTarget> {
     match (current, candidate) {
         (None, cand) => Some(cand),
@@ -305,6 +323,13 @@ fn pick_better_hit(current: Option<HitTarget>, candidate: HitTarget) -> Option<H
                 Some(HitTarget::Path(cand))
             } else {
                 Some(HitTarget::Path(best))
+            }
+        }
+        (Some(HitTarget::MissingPath(best)), HitTarget::MissingPath(cand)) => {
+            if is_strictly_better_missing_hit(&cand, &best) {
+                Some(HitTarget::MissingPath(cand))
+            } else {
+                Some(HitTarget::MissingPath(best))
             }
         }
         (Some(best), _) => Some(best),
@@ -443,6 +468,114 @@ pub fn detect_at_utf16(
     }
 
     best_hit
+}
+
+/// Detects an existing path, Mermaid block, passthrough URL, or (only when none of those match)
+/// a high-confidence non-existent local filesystem path (`HitTarget::MissingPath`) at `utf16_offset`.
+///
+/// Reuses the exact same soft-wrap, continuation-trimmed cross-line joining, and token extraction
+/// rules as `detect_at_utf16` while strictly rejecting prose, slash commands, bare domains,
+/// dates, fractions, and generic two-word slashes.
+pub fn detect_at_utf16_with_missing(
+    text: &str,
+    utf16_offset: usize,
+    columns: Option<usize>,
+    ctx: &ResolveContext,
+    detect_mermaid: bool,
+) -> Option<HitTarget> {
+    if let Some(hit) = detect_at_utf16(text, utf16_offset, columns, ctx, detect_mermaid) {
+        return Some(hit);
+    }
+    if text.is_empty() {
+        return None;
+    }
+
+    let cursor_byte = utf16_to_byte_offset(text, utf16_offset);
+    let phys_lines = split_physical_lines(text);
+    if phys_lines.is_empty() {
+        return None;
+    }
+    let line_idx = find_line_for_byte(&phys_lines, cursor_byte);
+
+    let mut best_missing: Option<HitTarget> = None;
+
+    // 1. Exact column soft-wrap group
+    if let Some(cols) = columns.filter(|&c| c > 0) {
+        let (group_start, group_end) = soft_wrap_group(text, &phys_lines, line_idx, cols);
+        let joined = JoinedLine::from_physical(text, &phys_lines[group_start..=group_end]);
+        if let Some(j_cursor) = joined.orig_to_joined(cursor_byte) {
+            if let Some(hit) = detect_missing_on_joined_line(text, &joined, j_cursor, ctx) {
+                best_missing = pick_better_hit(best_missing, hit);
+                if let Some(ref current) = best_missing {
+                    if !hit_touches_line_boundary(text, &phys_lines, current) {
+                        return best_missing;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Single physical line
+    if best_missing.is_none() {
+        let single = JoinedLine::from_physical(text, &phys_lines[line_idx..=line_idx]);
+        if let Some(j_cursor) = single.orig_to_joined(cursor_byte) {
+            if let Some(hit) = detect_missing_on_joined_line(text, &single, j_cursor, ctx) {
+                best_missing = pick_better_hit(best_missing, hit);
+                if let Some(ref current) = best_missing {
+                    if !hit_touches_line_boundary(text, &phys_lines, current) {
+                        return best_missing;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Heuristic cross-line joining (up to 3 lines), trying raw join then continuation-trimmed join
+    let mut candidate_ranges: Vec<(usize, usize)> = Vec::new();
+    if line_idx > 0 && line_idx + 1 < phys_lines.len() {
+        candidate_ranges.push((line_idx - 1, line_idx + 1));
+    }
+    if line_idx + 2 < phys_lines.len() {
+        candidate_ranges.push((line_idx, line_idx + 2));
+    }
+    if line_idx >= 2 {
+        candidate_ranges.push((line_idx - 2, line_idx));
+    }
+    if line_idx + 1 < phys_lines.len() {
+        candidate_ranges.push((line_idx, line_idx + 1));
+    }
+    if line_idx > 0 {
+        candidate_ranges.push((line_idx - 1, line_idx));
+    }
+
+    for (start_l, end_l) in candidate_ranges {
+        if (start_l..=end_l).any(|i| {
+            let s = &text[phys_lines[i].byte_start..phys_lines[i].byte_end];
+            s.trim().is_empty()
+        }) {
+            continue;
+        }
+
+        let raw_joined = JoinedLine::from_physical(text, &phys_lines[start_l..=end_l]);
+        if let Some(j_cursor) = raw_joined.orig_to_joined(cursor_byte) {
+            if let Some(hit) = detect_missing_on_joined_line(text, &raw_joined, j_cursor, ctx) {
+                best_missing = pick_better_hit(best_missing, hit);
+            }
+        }
+
+        if let Some(trim_joined) =
+            JoinedLine::from_physical_trimmed_wrap(text, &phys_lines[start_l..=end_l])
+        {
+            if let Some(j_cursor) = trim_joined.orig_to_joined(cursor_byte) {
+                if let Some(hit) = detect_missing_on_joined_line(text, &trim_joined, j_cursor, ctx)
+                {
+                    best_missing = pick_better_hit(best_missing, hit);
+                }
+            }
+        }
+    }
+
+    best_missing
 }
 
 /// Directly parses a single user/CLI input string (path, line/col, anchor, `file://`,
@@ -907,6 +1040,134 @@ fn finalize_path_hit(
     let (orig_start, orig_end) = joined.joined_span_to_orig(j_start, j_end);
     res.target.span_utf16 = Some(byte_span_to_utf16_span(orig_text, orig_start, orig_end));
     HitTarget::Path(res.target)
+}
+
+fn finalize_missing_hit(
+    orig_text: &str,
+    joined: &JoinedLine,
+    mut res: MissingWithRange,
+    j_start: usize,
+    j_end: usize,
+) -> HitTarget {
+    let (orig_start, orig_end) = joined.joined_span_to_orig(j_start, j_end);
+    res.target.span_utf16 = byte_span_to_utf16_span(orig_text, orig_start, orig_end);
+    HitTarget::MissingPath(res.target)
+}
+
+fn detect_missing_on_joined_line(
+    orig_text: &str,
+    joined: &JoinedLine,
+    j_cursor: usize,
+    ctx: &ResolveContext,
+) -> Option<HitTarget> {
+    let line = &joined.text;
+    if line.is_empty() {
+        return None;
+    }
+
+    // Never treat a standard passthrough URL as a missing local path.
+    for m in RE_STANDARD_URL.find_iter(line) {
+        let (s, e) = trim_url_match(line, m.start(), m.end());
+        if cursor_in_span(j_cursor, s, e) {
+            return None;
+        }
+    }
+
+    // 1. Markdown links & images: `[text](target)` / `![alt](target)`
+    for caps in RE_MD_LINK.captures_iter(line) {
+        let full = caps.get(0).unwrap();
+        if cursor_in_span(j_cursor, full.start(), full.end()) {
+            let t_match = caps.get(2).unwrap();
+            let target_raw = extract_md_link_target(t_match.as_str());
+            if is_passthrough_url(target_raw) {
+                return None;
+            }
+            if let Some(res) = resolve_missing_candidate_with_range(target_raw, ctx) {
+                let inner_offset = t_match.as_str().find(target_raw).unwrap_or(0);
+                let (j_s, j_e) = if cursor_in_span(j_cursor, t_match.start(), t_match.end()) {
+                    (
+                        t_match.start() + inner_offset + res.start,
+                        t_match.start() + inner_offset + res.end,
+                    )
+                } else {
+                    (full.start(), full.end())
+                };
+                return Some(finalize_missing_hit(orig_text, joined, res, j_s, j_e));
+            }
+        }
+    }
+
+    // 2. `file://` URLs
+    for m in RE_FILE_URL.find_iter(line) {
+        if cursor_in_span(j_cursor, m.start(), m.end()) {
+            if let Some(res) = resolve_missing_candidate_with_range(m.as_str(), ctx) {
+                let j_s = m.start() + res.start;
+                let j_e = m.start() + res.end;
+                if cursor_in_span(j_cursor, j_s, j_e) {
+                    return Some(finalize_missing_hit(orig_text, joined, res, j_s, j_e));
+                }
+            }
+        }
+    }
+
+    // 3. Quoted spans
+    for (q_start, q_end) in find_quoted_spans(line) {
+        let ext_end = extend_with_trailing_location(line, q_end);
+        if cursor_in_span(j_cursor, q_start, ext_end) {
+            if ext_end > q_end {
+                let (inner_s, inner_e) = strip_outer_wrappers(&line[q_start..q_end]);
+                let combined = format!(
+                    "{}{}",
+                    &line[q_start + inner_s..q_start + inner_e],
+                    &line[q_end..ext_end]
+                );
+                if let Some(res) = resolve_missing_candidate_with_range(&combined, ctx) {
+                    return Some(finalize_missing_hit(orig_text, joined, res, q_start, ext_end));
+                }
+            }
+            let slice = &line[q_start..q_end];
+            if let Some(res) = resolve_missing_candidate_with_range(slice, ctx) {
+                let j_s = q_start + res.start;
+                let j_e = q_start + res.end;
+                return Some(finalize_missing_hit(orig_text, joined, res, j_s, j_e));
+            }
+        }
+    }
+
+    // 4. Escaped-space tokens
+    for (e_start, e_end) in find_escaped_space_tokens(line) {
+        if cursor_in_span(j_cursor, e_start, e_end) {
+            let slice = &line[e_start..e_end];
+            if let Some(res) = resolve_missing_candidate_with_range(slice, ctx) {
+                let j_s = e_start + res.start;
+                let j_e = e_start + res.end;
+                if cursor_in_span(j_cursor, j_s, j_e) {
+                    return Some(finalize_missing_hit(orig_text, joined, res, j_s, j_e));
+                }
+            }
+        }
+    }
+
+    // 5. General token at cursor
+    for (t_start, t_end) in tokenize_line(line) {
+        if cursor_in_span(j_cursor, t_start, t_end) {
+            let tok = &line[t_start..t_end];
+            if let Some(res) = resolve_missing_candidate_with_range(tok, ctx) {
+                let j_s = t_start + res.start;
+                let j_e = t_start + res.end;
+                let is_cli_flag_token = tok.contains('=')
+                    || (tok.starts_with('-')
+                        && tok.len() >= 3
+                        && tok.as_bytes()[1].is_ascii_alphabetic());
+                if cursor_in_span(j_cursor, j_s, j_e) || is_cli_flag_token {
+                    return Some(finalize_missing_hit(orig_text, joined, res, j_s, j_e));
+                }
+            }
+            break;
+        }
+    }
+
+    None
 }
 
 fn cursor_in_span(cursor: usize, start: usize, end: usize) -> bool {

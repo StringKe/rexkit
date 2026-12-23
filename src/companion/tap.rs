@@ -1,15 +1,35 @@
 use crate::companion::overlay::OverlayAccent;
 use crate::config::{Config, EditorKind, FolderAction, MarkdownAction};
-use crate::opener::{HitTarget, ResolvedTarget, TargetKind};
+use crate::opener::{HitTarget, MissingPathTarget, ResolvedTarget, TargetKind};
 
 /// Decide whether `Cmd+LeftMouseDown` should be intercepted and consumed by `rexkit companion`.
 ///
 /// Every resolved filesystem path (`HitTarget::Path`, including absolute `/...`, `~/...`,
-/// `./...`, `../...`, bare relative paths, files, directories, and executables) and every
-/// Mermaid fenced block is intercepted; only standard web/scheme URLs (`PassthroughUrl`)
-/// are passed through untouched to Rex.
+/// `./...`, `../...`, bare relative paths, files, directories, and executables), every
+/// high-confidence missing local path (`HitTarget::MissingPath`, opening its nearest existing
+/// ancestor directory if present), and every Mermaid fenced block is intercepted; only standard
+/// web/scheme URLs (`PassthroughUrl`) are passed through untouched to Rex.
 pub fn should_intercept_target(target: &HitTarget) -> bool {
-    matches!(target, HitTarget::Path(_) | HitTarget::Mermaid { .. })
+    matches!(
+        target,
+        HitTarget::Path(_) | HitTarget::MissingPath(_) | HitTarget::Mermaid { .. }
+    )
+}
+
+/// Convert a [`MissingPathTarget`] with an existing local ancestor directory into a directory
+/// [`ResolvedTarget`] suitable for dispatching via `opener::dispatch_target_in_context`.
+pub fn missing_path_to_ancestor_target(missing: &MissingPathTarget) -> Option<ResolvedTarget> {
+    let ancestor = missing.existing_ancestor.as_ref()?;
+    Some(ResolvedTarget {
+        raw: missing.raw.clone(),
+        path: ancestor.clone(),
+        kind: TargetKind::Directory,
+        line: None,
+        column: None,
+        anchor: None,
+        display: ancestor.display().to_string(),
+        span_utf16: Some(missing.span_utf16),
+    })
 }
 
 /// Format the concise hover badge text and accent style for a detected target.
@@ -34,25 +54,42 @@ pub fn format_tooltip(hit: &HitTarget, alt: bool, cfg: &Config) -> Option<(Strin
             let display = shorten_home(&target.display);
             Some((format!("→ {display}  [{action_badge}]"), accent))
         }
+        HitTarget::MissingPath(missing) => {
+            let display = shorten_home(&missing.display);
+            let label = if missing.existing_ancestor.is_some() {
+                let action_badge = folder_action_label(alt, cfg);
+                let dir_hint = if missing.ancestor_is_parent {
+                    "打开父目录"
+                } else {
+                    "打开上级目录"
+                };
+                format!("⚠ {display} · 不存在  [{dir_hint} · {action_badge}]")
+            } else {
+                format!("⚠ {display}  [路径不存在]")
+            };
+            Some((label, OverlayAccent::Missing))
+        }
+    }
+}
+
+fn folder_action_label(alt: bool, cfg: &Config) -> &'static str {
+    let action = if alt {
+        cfg.opener.folder_alt_action
+    } else {
+        cfg.opener.folder_action
+    };
+    match action {
+        FolderAction::Finder => "Finder",
+        FolderAction::Cursor => "Cursor",
+        FolderAction::Code => "VS Code",
+        FolderAction::RexTab => "Rex Tab",
+        FolderAction::Open => "打开",
     }
 }
 
 fn action_label_for_target(target: &ResolvedTarget, alt: bool, cfg: &Config) -> &'static str {
     match target.kind {
-        TargetKind::Directory => {
-            let action = if alt {
-                cfg.opener.folder_alt_action
-            } else {
-                cfg.opener.folder_action
-            };
-            match action {
-                FolderAction::Finder => "Finder",
-                FolderAction::Cursor => "Cursor",
-                FolderAction::Code => "VS Code",
-                FolderAction::RexTab => "Rex Tab",
-                FolderAction::Open => "打开",
-            }
-        }
+        TargetKind::Directory => folder_action_label(alt, cfg),
         TargetKind::Markdown => match cfg.opener.markdown_action {
             MarkdownAction::Preview => "Markdown 预览",
             MarkdownAction::Editor => editor_label(cfg.opener.editor),
@@ -94,7 +131,7 @@ fn shorten_home(display: &str) -> String {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::{format_tooltip, should_intercept_target};
+    use super::{format_tooltip, missing_path_to_ancestor_target, should_intercept_target};
     use crate::companion::RexContextCache;
     use crate::companion::ax::{self, AxTerminalHit};
     use crate::companion::overlay::{
@@ -302,7 +339,7 @@ mod macos {
                 ..ResolveContext::default()
             });
 
-        let target = crate::opener::detect_at_utf16(
+        let target = crate::opener::detect_at_utf16_with_missing(
             &ax_hit.text_window,
             ax_hit.cursor_utf16,
             columns,
@@ -312,6 +349,7 @@ mod macos {
 
         let span = match &target {
             HitTarget::Path(resolved) => resolved.span_utf16,
+            HitTarget::MissingPath(missing) => Some(missing.span_utf16),
             HitTarget::Mermaid { span_utf16, .. } => Some(*span_utf16),
             HitTarget::PassthroughUrl(_) => {
                 return Some(ComputedHit {
@@ -463,6 +501,29 @@ mod macos {
                                     path = %resolved.path.display(),
                                     error = %err,
                                     "companion failed to dispatch path target"
+                                );
+                            }
+                        }
+                        HitTarget::MissingPath(missing) => {
+                            if let Some(ancestor_target) = missing_path_to_ancestor_target(&missing) {
+                                if let Err(err) = crate::opener::dispatch_target_in_context(
+                                    &ancestor_target,
+                                    job.alt,
+                                    &cfg,
+                                    job.session_id.as_deref(),
+                                    job.block_id.as_deref(),
+                                    false,
+                                ) {
+                                    tracing::warn!(
+                                        path = %ancestor_target.path.display(),
+                                        error = %err,
+                                        "companion failed to open ancestor directory for missing path"
+                                    );
+                                }
+                            } else {
+                                tracing::debug!(
+                                    path = %missing.candidate_path.display(),
+                                    "missing path has no existing local ancestor; ignoring click"
                                 );
                             }
                         }
@@ -863,5 +924,58 @@ mod tests {
         };
         let (label, _) = format_tooltip(&HitTarget::Path(target), false, &cfg).unwrap();
         assert!(label.contains("[在 Finder 显示]"), "got: {label}");
+    }
+
+    #[test]
+    fn tooltip_and_dispatch_for_missing_path_targets() {
+        let cfg = Config::default();
+
+        let with_parent = MissingPathTarget {
+            raw: "docs/design/not-yet-created.md".into(),
+            candidate_path: PathBuf::from("/tmp/demo/docs/design/not-yet-created.md"),
+            display: "/tmp/demo/docs/design/not-yet-created.md".into(),
+            existing_ancestor: Some(PathBuf::from("/tmp/demo/docs/design")),
+            ancestor_is_parent: true,
+            span_utf16: (0, 30),
+        };
+        let hit_parent = HitTarget::MissingPath(with_parent.clone());
+        assert!(should_intercept_target(&hit_parent));
+        let (lbl, acc) = format_tooltip(&hit_parent, false, &cfg).unwrap();
+        assert_eq!(acc, OverlayAccent::Missing);
+        assert!(lbl.contains("不存在") && lbl.contains("[打开父目录 · Finder]"), "got: {lbl}");
+        let (alt_lbl, _) = format_tooltip(&hit_parent, true, &cfg).unwrap();
+        assert!(alt_lbl.contains("[打开父目录 · Rex Tab]"), "got: {alt_lbl}");
+
+        let dir_target = missing_path_to_ancestor_target(&with_parent).unwrap();
+        assert_eq!(dir_target.kind, TargetKind::Directory);
+        assert_eq!(dir_target.path, PathBuf::from("/tmp/demo/docs/design"));
+
+        let with_older_ancestor = MissingPathTarget {
+            raw: "docs/future/sub/plan.md".into(),
+            candidate_path: PathBuf::from("/tmp/demo/docs/future/sub/plan.md"),
+            display: "/tmp/demo/docs/future/sub/plan.md".into(),
+            existing_ancestor: Some(PathBuf::from("/tmp/demo/docs")),
+            ancestor_is_parent: false,
+            span_utf16: (0, 23),
+        };
+        let (anc_lbl, anc_acc) =
+            format_tooltip(&HitTarget::MissingPath(with_older_ancestor), false, &cfg).unwrap();
+        assert_eq!(anc_acc, OverlayAccent::Missing);
+        assert!(anc_lbl.contains("[打开上级目录 · Finder]"), "got: {anc_lbl}");
+
+        let no_ancestor = MissingPathTarget {
+            raw: "/nonexistent-root-dir/a/b.md".into(),
+            candidate_path: PathBuf::from("/nonexistent-root-dir/a/b.md"),
+            display: "/nonexistent-root-dir/a/b.md".into(),
+            existing_ancestor: None,
+            ancestor_is_parent: false,
+            span_utf16: (0, 28),
+        };
+        assert!(should_intercept_target(&HitTarget::MissingPath(no_ancestor.clone())));
+        assert!(missing_path_to_ancestor_target(&no_ancestor).is_none());
+        let (none_lbl, none_acc) =
+            format_tooltip(&HitTarget::MissingPath(no_ancestor), false, &cfg).unwrap();
+        assert_eq!(none_acc, OverlayAccent::Missing);
+        assert!(none_lbl.contains("[路径不存在]"), "got: {none_lbl}");
     }
 }

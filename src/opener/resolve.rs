@@ -7,7 +7,7 @@ use percent_encoding::percent_decode_str;
 use regex::Regex;
 use url::Url;
 
-use super::{ResolveContext, ResolvedTarget, TargetKind};
+use super::{MissingPathTarget, ResolveContext, ResolvedTarget, TargetKind};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocationSuffix {
@@ -919,4 +919,499 @@ fn is_cjk_char(c: char) -> bool {
             | 0x3040..=0x30FF
             | 0xAC00..=0xD7AF
     )
+}
+
+const COMMON_MISSING_EXTENSIONS: &[&str] = &[
+    // Docs & text
+    "md", "markdown", "mdx", "txt", "log", "rst", "adoc", "tex", "rtf",
+    // Code & scripts
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "pyi", "go", "java", "kt", "kts", "c",
+    "h", "cc", "cpp", "cxx", "hpp", "cs", "rb", "php", "swift", "m", "mm", "lua", "sh", "bash",
+    "zsh", "fish", "ps1", "sql", "zig", "dart", "scala", "ex", "exs", "hs", "vue", "svelte",
+    "astro", "proto", "graphql", "gql", "tf", "hcl", "nix",
+    // Config & data
+    "json", "jsonc", "json5", "toml", "yaml", "yml", "xml", "ini", "cfg", "conf", "env", "csv",
+    "tsv", "plist", "lock", "diff", "patch",
+    // Web & styling
+    "html", "htm", "css", "scss", "sass", "less",
+    // Media, diagrams & documents
+    "pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "heic", "avif", "doc",
+    "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "mmd", "mermaid", "pen",
+    "fig", "drawio", "excalidraw",
+    // Archives & binaries
+    "zip", "tar", "gz", "tgz", "dmg", "pkg", "wasm",
+];
+
+fn has_common_file_extension(path_str: &str) -> bool {
+    let trimmed = path_str.trim_end_matches('/');
+    let Some(last_seg) = trimmed.rsplit('/').next() else {
+        return false;
+    };
+    let Some((stem, ext)) = last_seg.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() {
+        return false;
+    }
+    let ext_lower = ext.to_ascii_lowercase();
+    COMMON_MISSING_EXTENSIONS.contains(&ext_lower.as_str())
+}
+
+fn is_all_numeric_segments(segments: &[&str]) -> bool {
+    !segments.is_empty()
+        && segments
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn find_existing_ancestor(
+    candidate: &Path,
+    floor_dirs: Option<&[PathBuf]>,
+) -> (Option<PathBuf>, bool) {
+    let direct_parent = candidate.parent();
+    let mut cur = direct_parent;
+    while let Some(dir) = cur {
+        // Never return bare root `/`
+        if dir.components().count() <= 1 {
+            break;
+        }
+        if let Some(floors) = floor_dirs {
+            if !floors.iter().any(|f| dir.starts_with(f)) {
+                break;
+            }
+        }
+        if fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+            let is_parent = direct_parent == Some(dir);
+            return (Some(dir.to_path_buf()), is_parent);
+        }
+        cur = dir.parent();
+    }
+    (None, false)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MissingWithRange {
+    pub target: MissingPathTarget,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// High-confidence detector for non-existent local filesystem paths.
+///
+/// Rejects prose, slash commands (`/swarm`), bare domains (`bet.how`), dates (`2026/12/23`),
+/// ratios (`184/184`), generic two-word slashes (`focus/blur`, `读/写`, `foo/bar`), and CLI flags.
+pub(crate) fn resolve_missing_candidate_with_range(
+    raw: &str,
+    ctx: &ResolveContext,
+) -> Option<MissingWithRange> {
+    if raw.is_empty() || is_passthrough_url(raw) {
+        return None;
+    }
+
+    let (w_start, w_end) = strip_outer_wrappers(raw);
+    let inner = &raw[w_start..w_end];
+    if inner.is_empty() || is_passthrough_url(inner) {
+        return None;
+    }
+
+    // 1. Direct attempt on `inner`
+    if let Some(res) = resolve_missing_core(inner, ctx) {
+        return Some(MissingWithRange {
+            target: res.target,
+            start: w_start + res.start,
+            end: w_start + res.end,
+        });
+    }
+
+    // 2. CLI `--flag=VALUE` / `key=VALUE`
+    if let Some(caps) = RE_CLI_ASSIGN.captures(inner) {
+        let val = caps.get(1).unwrap();
+        if let Some(res) = resolve_missing_core(val.as_str(), ctx) {
+            return Some(MissingWithRange {
+                target: res.target,
+                start: w_start + val.start() + res.start,
+                end: w_start + val.start() + res.end,
+            });
+        }
+    }
+
+    // 3. Short CLI flag glued to explicit path starter (`-I../missing`, `-c~/.config/missing`)
+    if inner.len() >= 3 && inner.starts_with('-') {
+        let bytes = inner.as_bytes();
+        if bytes[1].is_ascii_alphabetic() {
+            let rest = &inner[2..];
+            if rest.starts_with('/')
+                || rest.starts_with("~/")
+                || rest.starts_with("./")
+                || rest.starts_with("../")
+            {
+                if let Some(res) = resolve_missing_core(rest, ctx) {
+                    return Some(MissingWithRange {
+                        target: res.target,
+                        start: w_start + 2 + res.start,
+                        end: w_start + 2 + res.end,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Leading unbalanced opener punct
+    let lead_trimmed = inner.trim_start_matches(|c: char| {
+        matches!(
+            c,
+            '(' | '[' | '{' | '<' | '"' | '\'' | '`' | '「' | '『' | '【' | '（' | '《' | '〈'
+        )
+    });
+    if lead_trimmed.len() < inner.len() && !lead_trimmed.is_empty() {
+        let offset = inner.len() - lead_trimmed.len();
+        if let Some(res) = resolve_missing_core(lead_trimmed, ctx) {
+            return Some(MissingWithRange {
+                target: res.target,
+                start: w_start + offset + res.start,
+                end: w_start + offset + res.end,
+            });
+        }
+    }
+
+    // 5. Embedded explicit path starter after non-ASCII/CJK or colon (e.g. `查看/tmp/missing.md`)
+    for starter in ["file://", "~/", "../", "./", "/"] {
+        if let Some(idx) = inner.find(starter) {
+            if idx > 0 {
+                let prev_char = inner[..idx].chars().next_back();
+                let boundary_ok = match prev_char {
+                    Some(c) => {
+                        !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/' | '.')
+                    }
+                    None => false,
+                };
+                if !boundary_ok {
+                    continue;
+                }
+                let sub = &inner[idx..];
+                if let Some(res) = resolve_missing_core(sub, ctx) {
+                    return Some(MissingWithRange {
+                        target: res.target,
+                        start: w_start + idx + res.start,
+                        end: w_start + idx + res.end,
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn trim_missing_trailing_prose(s: &str) -> &str {
+    let mut cur = s;
+    if !cur.contains('#') {
+        if let Some(delim_idx) =
+            cur.find(|c: char| matches!(c, '，' | '。' | '、' | '；' | '！' | '？'))
+        {
+            if delim_idx > 0 {
+                cur = &cur[..delim_idx];
+            }
+        }
+    }
+    loop {
+        let Some(last) = cur.chars().next_back() else {
+            break;
+        };
+        if is_trailing_peelable_punct(last) {
+            cur = &cur[..cur.len() - last.len_utf8()];
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+fn resolve_missing_core(s: &str, ctx: &ResolveContext) -> Option<MissingWithRange> {
+    if s.is_empty() || is_passthrough_url(s) || s.starts_with('-') {
+        return None;
+    }
+
+    let trimmed = trim_missing_trailing_prose(s);
+    if trimmed.is_empty() || is_passthrough_url(trimmed) || trimmed.starts_with('-') {
+        return None;
+    }
+    let matched_len = trimmed.len();
+
+    // A. `file://` URL (non-existent local target)
+    if trimmed.to_ascii_lowercase().starts_with("file://") {
+        let url = Url::parse(trimmed).ok()?;
+        if url.scheme() != "file" {
+            return None;
+        }
+        let mut without_frag = url.clone();
+        without_frag.set_fragment(None);
+        without_frag.set_query(None);
+        let file_path = without_frag.to_file_path().ok()?;
+        let path_str = file_path.to_str()?;
+        if is_rejected_bare_path(path_str, false) {
+            return None;
+        }
+        let (base_str, loc) = parse_location_suffix(path_str);
+        let candidate_path = normalize_path(Path::new(base_str));
+        if candidate_path.components().count() <= 1 || fs::metadata(&candidate_path).is_ok() {
+            return None;
+        }
+        let (existing_ancestor, ancestor_is_parent) = find_existing_ancestor(&candidate_path, None);
+        let display = format_display(
+            &candidate_path,
+            ctx,
+            loc.line,
+            loc.column,
+            loc.anchor.as_deref(),
+        );
+        return Some(MissingWithRange {
+            target: MissingPathTarget {
+                raw: trimmed.to_string(),
+                candidate_path,
+                display,
+                existing_ancestor,
+                ancestor_is_parent,
+                span_utf16: (0, 0),
+            },
+            start: 0,
+            end: matched_len,
+        });
+    }
+
+    // Parse optional `:line:col`, `(line,col)`, `#anchor` suffix first so path validation works on base.
+    let (base_raw, loc) = parse_location_suffix(trimmed);
+    let unescaped_owned = unescape_shell_path(base_raw);
+    let path_str = unescaped_owned.as_deref().unwrap_or(base_raw);
+
+    if is_rejected_bare_path(path_str, false)
+        || path_str.starts_with('-')
+        || !path_str.contains('/')
+        || path_str.contains("://")
+        || path_str.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+
+    // B. Explicit tilde prefix `~/...`
+    if let Some(rest) = path_str.strip_prefix("~/") {
+        let rest_trimmed = rest.trim_end_matches('/');
+        if rest_trimmed.is_empty() || rest_trimmed.chars().all(|c| c == '.' || c == '/') {
+            return None;
+        }
+        let home = ctx.home.clone().or_else(dirs::home_dir)?;
+        let home_norm = normalize_path(&home);
+        let candidate_path = normalize_path(&home_norm.join(rest));
+        if candidate_path.components().count() <= 1 || fs::metadata(&candidate_path).is_ok() {
+            return None;
+        }
+        let floors = [home_norm];
+        let (existing_ancestor, ancestor_is_parent) =
+            find_existing_ancestor(&candidate_path, Some(&floors));
+        let display = format_display(
+            &candidate_path,
+            ctx,
+            loc.line,
+            loc.column,
+            loc.anchor.as_deref(),
+        );
+        return Some(MissingWithRange {
+            target: MissingPathTarget {
+                raw: trimmed.to_string(),
+                candidate_path,
+                display,
+                existing_ancestor,
+                ancestor_is_parent,
+                span_utf16: (0, 0),
+            },
+            start: 0,
+            end: matched_len,
+        });
+    }
+
+    // C. Explicit relative prefix `./...` or `../...`
+    if path_str.starts_with("./") || path_str.starts_with("../") {
+        let stripped = path_str
+            .trim_start_matches("./")
+            .trim_start_matches("../")
+            .trim_end_matches('/');
+        if stripped.is_empty() || stripped.chars().all(|c| c == '.' || c == '/') {
+            return None;
+        }
+        let bases = ordered_base_dirs(ctx);
+        let primary = bases.first()?.clone();
+        let candidate_path = normalize_path(&primary.join(path_str));
+        if candidate_path.components().count() <= 1 || fs::metadata(&candidate_path).is_ok() {
+            return None;
+        }
+        let mut floors = bases;
+        if let Some(ref h) = ctx.home.clone().or_else(dirs::home_dir) {
+            let hn = normalize_path(h);
+            if !floors.contains(&hn) {
+                floors.push(hn);
+            }
+        }
+        // For `../...`, allow ancestor search up to the parent directory resolved by the `..` prefix.
+        let floor_slice = if path_str.starts_with("../") {
+            None
+        } else {
+            Some(floors.as_slice())
+        };
+        let (existing_ancestor, ancestor_is_parent) =
+            find_existing_ancestor(&candidate_path, floor_slice);
+        let display = format_display(
+            &candidate_path,
+            ctx,
+            loc.line,
+            loc.column,
+            loc.anchor.as_deref(),
+        );
+        return Some(MissingWithRange {
+            target: MissingPathTarget {
+                raw: trimmed.to_string(),
+                candidate_path,
+                display,
+                existing_ancestor,
+                ancestor_is_parent,
+                span_utf16: (0, 0),
+            },
+            start: 0,
+            end: matched_len,
+        });
+    }
+
+    // D. Absolute path `/...`
+    if path_str.starts_with('/') {
+        // Reject `//...` comments or URL-less protocol-relative paths
+        if path_str.starts_with("//") {
+            return None;
+        }
+        let segments: Vec<&str> = path_str.split('/').filter(|s| !s.is_empty()).collect();
+        // Reject single-segment slash commands like `/swarm`, `/plan`, `/compact`
+        if segments.len() < 2 || is_all_numeric_segments(&segments) {
+            return None;
+        }
+        let candidate_path = normalize_path(Path::new(path_str));
+        if candidate_path.components().count() <= 1 || fs::metadata(&candidate_path).is_ok() {
+            return None;
+        }
+        let (existing_ancestor, ancestor_is_parent) = find_existing_ancestor(&candidate_path, None);
+        if existing_ancestor.is_none() && !has_common_file_extension(path_str) {
+            return None;
+        }
+        let display = format_display(
+            &candidate_path,
+            ctx,
+            loc.line,
+            loc.column,
+            loc.anchor.as_deref(),
+        );
+        return Some(MissingWithRange {
+            target: MissingPathTarget {
+                raw: trimmed.to_string(),
+                candidate_path,
+                display,
+                existing_ancestor,
+                ancestor_is_parent,
+                span_utf16: (0, 0),
+            },
+            start: 0,
+            end: matched_len,
+        });
+    }
+
+    // E. Multi-segment bare relative path (contains `/`, does not start with `/`)
+    let segments: Vec<&str> = path_str.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 || is_all_numeric_segments(&segments) {
+        return None;
+    }
+
+    let bases = ordered_base_dirs(ctx);
+    if bases.is_empty() {
+        return None;
+    }
+
+    let mut floors = bases.clone();
+    if let Some(ref h) = ctx.home.clone().or_else(dirs::home_dir) {
+        let hn = normalize_path(h);
+        if !floors.contains(&hn) {
+            floors.push(hn);
+        }
+    }
+
+    // E1. Check if any base directory yields an existing ancestor strictly deeper than that base itself
+    let mut best_deep: Option<(PathBuf, PathBuf, bool, usize)> = None;
+    for base in &bases {
+        let base_norm = normalize_path(base);
+        let cand = normalize_path(&base_norm.join(path_str));
+        if cand.components().count() <= 1 || fs::metadata(&cand).is_ok() {
+            continue;
+        }
+        let (anc, is_parent) = find_existing_ancestor(&cand, Some(&floors));
+        if let Some(anc_path) = anc {
+            if anc_path.starts_with(&base_norm) && anc_path != base_norm {
+                let depth = anc_path.components().count();
+                let replace = best_deep
+                    .as_ref()
+                    .is_none_or(|(_, _, _, best_d)| depth > *best_d);
+                if replace {
+                    best_deep = Some((cand, anc_path, is_parent, depth));
+                }
+            }
+        }
+    }
+
+    if let Some((candidate_path, existing_ancestor, ancestor_is_parent, _)) = best_deep {
+        let display = format_display(
+            &candidate_path,
+            ctx,
+            loc.line,
+            loc.column,
+            loc.anchor.as_deref(),
+        );
+        return Some(MissingWithRange {
+            target: MissingPathTarget {
+                raw: trimmed.to_string(),
+                candidate_path,
+                display,
+                existing_ancestor: Some(existing_ancestor),
+                ancestor_is_parent,
+                span_utf16: (0, 0),
+            },
+            start: 0,
+            end: matched_len,
+        });
+    }
+
+    // E2. Otherwise require >= 2 slashes (3+ segments) AND a common file extension
+    if segments.len() >= 3 && has_common_file_extension(path_str) {
+        let primary = normalize_path(&bases[0]);
+        let candidate_path = normalize_path(&primary.join(path_str));
+        if candidate_path.components().count() <= 1 || fs::metadata(&candidate_path).is_ok() {
+            return None;
+        }
+        let (existing_ancestor, ancestor_is_parent) =
+            find_existing_ancestor(&candidate_path, Some(&floors));
+        let display = format_display(
+            &candidate_path,
+            ctx,
+            loc.line,
+            loc.column,
+            loc.anchor.as_deref(),
+        );
+        return Some(MissingWithRange {
+            target: MissingPathTarget {
+                raw: trimmed.to_string(),
+                candidate_path,
+                display,
+                existing_ancestor,
+                ancestor_is_parent,
+                span_utf16: (0, 0),
+            },
+            start: 0,
+            end: matched_len,
+        });
+    }
+
+    None
 }
