@@ -519,6 +519,26 @@ impl RexClient {
         ])
     }
 
+    pub(crate) fn build_close_block_payload(session_id: &str, block_id: &str) -> Value {
+        json!({
+            "session_id": session_id,
+            "block_id": block_id,
+        })
+    }
+
+    pub fn close_block(&self, session_id: &str, block_id: &str) -> Result<Value> {
+        let payload = Self::build_close_block_payload(session_id, block_id);
+        let payload_str = serde_json::to_string(&payload)?;
+        self.run_json(&[
+            "api",
+            "call",
+            "-s",
+            session_id,
+            "block.close",
+            &payload_str,
+        ])
+    }
+
     pub fn find_window_for_block(
         &self,
         session_id: &str,
@@ -936,6 +956,18 @@ mod tests {
                 "session_id=session:abc",
                 "window_id=window:w1"
             ]
+        );
+    }
+
+    #[test]
+    fn close_block_payload_matches_rex_api_schema() {
+        let payload = RexClient::build_close_block_payload("session:abc", "block:123");
+        assert_eq!(
+            payload,
+            json!({
+                "session_id": "session:abc",
+                "block_id": "block:123"
+            })
         );
     }
 }

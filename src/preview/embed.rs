@@ -76,13 +76,217 @@ pub fn effective_mode(req: &PreviewRequest, cfg: &Config) -> PreviewMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EmbedToggleAction {
+    /// Target window already displays a matching embedded pane -> close it (Toggle Off).
+    CloseInCurrentWindow { to_close: Vec<(String, String)> },
+    /// Matching embedded pane(s) exist only in other windows/sessions -> close them, then open here (Move Here).
+    MoveToCurrentWindow { to_close: Vec<(String, String)> },
+    /// No matching embedded pane exists anywhere -> open fresh (Toggle On).
+    OpenFresh,
+}
+
+/// Allowlist of RexKit-managed embedded pane labels so ordinary user terminals are never closed.
+pub(crate) fn is_managed_embed_label(label: &str) -> bool {
+    label == "hub-dashboard"
+        || label == "hub-history"
+        || label.starts_with("md:")
+        || label.starts_with("mermaid:")
+        || label.starts_with("diff:")
+}
+
+/// Decide whether invoking an embedded preview should Toggle Off, Move Here, or Open Fresh.
+pub(crate) fn decide_embed_toggle_action(
+    blocks: &[FlatBlock],
+    target_session_id: &str,
+    target_window_id: Option<&str>,
+    label: &str,
+) -> EmbedToggleAction {
+    if !is_managed_embed_label(label) {
+        return EmbedToggleAction::OpenFresh;
+    }
+
+    let matching: Vec<&FlatBlock> = blocks.iter().filter(|b| b.block_label == label).collect();
+    if matching.is_empty() {
+        return EmbedToggleAction::OpenFresh;
+    }
+
+    let is_in_current = |b: &FlatBlock| -> bool {
+        if b.session_id != target_session_id {
+            return false;
+        }
+        match target_window_id {
+            Some(wid) if !wid.is_empty() => b.window_id == wid,
+            _ => b.is_active_window,
+        }
+    };
+
+    let has_in_current = matching.iter().any(|b| is_in_current(b));
+    let all_pairs: Vec<(String, String)> = matching
+        .iter()
+        .map(|b| (b.session_id.clone(), b.block_id.clone()))
+        .collect();
+
+    if has_in_current {
+        EmbedToggleAction::CloseInCurrentWindow {
+            to_close: all_pairs,
+        }
+    } else {
+        EmbedToggleAction::MoveToCurrentWindow {
+            to_close: all_pairs,
+        }
+    }
+}
+
+struct EmbedToggleLockGuard {
+    #[cfg(unix)]
+    _file: fs::File,
+}
+
+impl EmbedToggleLockGuard {
+    fn acquire() -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            const LOCK_EX: i32 = 2;
+
+            let dir = Config::data_dir();
+            let _ = fs::create_dir_all(&dir);
+            let lock_path = dir.join("embed-toggle.lock");
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .ok()?;
+            let _ = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+            Some(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {})
+        }
+    }
+}
+
+fn preview_embed_label(req: &PreviewRequest) -> Option<String> {
+    match req {
+        PreviewRequest::MarkdownFile { path, title, .. } => {
+            let abs = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let file_title = title.clone().unwrap_or_else(|| {
+                abs.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Markdown")
+                    .to_string()
+            });
+            Some(format!("md:{file_title}"))
+        }
+        PreviewRequest::MarkdownContent { title, .. } => Some(format!("md:{title}")),
+        PreviewRequest::Mermaid { title, .. } => Some(format!("mermaid:{title}")),
+        PreviewRequest::HubDashboard { .. } => Some("hub-dashboard".into()),
+        PreviewRequest::DiffReview { path, title, .. } => {
+            let abs = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let resolved_title = title.clone().unwrap_or_else(|| {
+                let name = abs
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Diff");
+                format!("Diff · {name}")
+            });
+            Some(format!("diff:{resolved_title}"))
+        }
+        PreviewRequest::Focus => None,
+    }
+}
+
 fn try_open_embedded(
     req: &PreviewRequest,
     mode: PreviewMode,
     cfg: &Config,
 ) -> Result<PreviewResult> {
+    // Serialize rapid shortcut presses to prevent duplicate split/float panes.
+    let _lock = EmbedToggleLockGuard::acquire();
+
     let rex = RexClient::new();
-    let (session_id, block_id) = resolve_rex_anchor(&rex, req.session_id(), req.block_id())?;
+    let (session_id, mut block_id) = resolve_rex_anchor(&rex, req.session_id(), req.block_id())?;
+    let all_blocks = rex.list_all_blocks().unwrap_or_default();
+
+    let target_window_id: Option<String> = block_id
+        .as_deref()
+        .and_then(|bid| {
+            all_blocks
+                .iter()
+                .find(|b| b.block_id == bid)
+                .map(|b| b.window_id.clone())
+        })
+        .or_else(|| {
+            all_blocks
+                .iter()
+                .find(|b| b.session_id == session_id && b.is_active_window && b.is_focused)
+                .or_else(|| {
+                    all_blocks
+                        .iter()
+                        .find(|b| b.session_id == session_id && b.is_active_window)
+                })
+                .map(|b| b.window_id.clone())
+        })
+        .or_else(|| {
+            block_id
+                .as_deref()
+                .and_then(|bid| rex.find_window_for_block(&session_id, bid).ok().flatten())
+        });
+
+    if let Some(planned_label) = preview_embed_label(req) {
+        match decide_embed_toggle_action(
+            &all_blocks,
+            &session_id,
+            target_window_id.as_deref(),
+            &planned_label,
+        ) {
+            EmbedToggleAction::CloseInCurrentWindow { to_close } => {
+                let mut last_closed = String::new();
+                for (sid, bid) in to_close {
+                    let _ = rex.close_block(&sid, &bid);
+                    last_closed = bid;
+                }
+                return Ok(PreviewResult {
+                    ok: true,
+                    tab_id: last_closed,
+                    mode: "closed".into(),
+                    url: None,
+                    message: Some(format!("已关闭当前显示的 {planned_label}")),
+                });
+            }
+            EmbedToggleAction::MoveToCurrentWindow { to_close } => {
+                let closed_ids: std::collections::HashSet<&str> =
+                    to_close.iter().map(|(_, bid)| bid.as_str()).collect();
+                for (sid, bid) in &to_close {
+                    let _ = rex.close_block(sid, bid);
+                }
+                if let Some(ref cur_bid) = block_id
+                    && closed_ids.contains(cur_bid.as_str())
+                {
+                    block_id = all_blocks
+                        .iter()
+                        .find(|b| {
+                            b.session_id == session_id
+                                && target_window_id
+                                    .as_deref()
+                                    .map(|w| b.window_id == w)
+                                    .unwrap_or(b.is_active_window)
+                                && !closed_ids.contains(b.block_id.as_str())
+                        })
+                        .map(|b| b.block_id.clone());
+                }
+            }
+            EmbedToggleAction::OpenFresh => {}
+        }
+    }
+
     let exe = std::env::current_exe()
         .context("failed to resolve current rexkit executable")?
         .to_string_lossy()
@@ -99,21 +303,14 @@ fn try_open_embedded(
             &command,
             cwd.as_deref(),
         )?,
-        PreviewMode::Float => {
-            let window_id = if let Some(ref bid) = block_id {
-                rex.find_window_for_block(&session_id, bid).ok().flatten()
-            } else {
-                None
-            };
-            rex.new_floating_layer(
-                &session_id,
-                window_id.as_deref(),
-                cfg.preview.float_bounds,
-                &label,
-                &command,
-                cwd.as_deref(),
-            )?
-        }
+        PreviewMode::Float => rex.new_floating_layer(
+            &session_id,
+            target_window_id.as_deref(),
+            cfg.preview.float_bounds,
+            &label,
+            &command,
+            cwd.as_deref(),
+        )?,
         PreviewMode::Window => unreachable!("handled by caller"),
     };
 
@@ -1260,6 +1457,70 @@ mod tests {
         assert_eq!(
             entries.iter().filter(|p| **p == PathBuf::from("/usr/bin")).count(),
             1
+        );
+    }
+
+    #[test]
+    fn decide_embed_toggle_handles_close_move_open_and_unmanaged_labels() {
+        let mk = |sid: &str, wid: &str, bid: &str, label: &str, active: bool| FlatBlock {
+            session_id: sid.into(),
+            session_label: sid.into(),
+            window_id: wid.into(),
+            window_label: wid.into(),
+            block_id: bid.into(),
+            block_label: label.into(),
+            flavor: "com.superlogical.terminal.shell".into(),
+            is_active_window: active,
+            is_focused: active,
+        };
+
+        // 1. Absent -> OpenFresh
+        let base_blocks = vec![mk("s1", "w1", "b1", "shell", true)];
+        assert_eq!(
+            decide_embed_toggle_action(&base_blocks, "s1", Some("w1"), "hub-dashboard"),
+            EmbedToggleAction::OpenFresh
+        );
+
+        // 2. Present in current window -> CloseInCurrentWindow (Toggle Off)
+        let with_hub_w1 = vec![
+            mk("s1", "w1", "b1", "shell", true),
+            mk("s1", "w1", "b_hub", "hub-dashboard", true),
+            mk("s1", "w2", "b2", "shell", false),
+        ];
+        assert_eq!(
+            decide_embed_toggle_action(&with_hub_w1, "s1", Some("w1"), "hub-dashboard"),
+            EmbedToggleAction::CloseInCurrentWindow {
+                to_close: vec![("s1".into(), "b_hub".into())],
+            }
+        );
+
+        // 3. Present only in another window (w1), invoked in w2 -> MoveToCurrentWindow
+        assert_eq!(
+            decide_embed_toggle_action(&with_hub_w1, "s1", Some("w2"), "hub-dashboard"),
+            EmbedToggleAction::MoveToCurrentWindow {
+                to_close: vec![("s1".into(), "b_hub".into())],
+            }
+        );
+
+        // 4. Present only in another session (s1), invoked in s2 -> MoveToCurrentWindow
+        assert_eq!(
+            decide_embed_toggle_action(&with_hub_w1, "s2", Some("w9"), "hub-dashboard"),
+            EmbedToggleAction::MoveToCurrentWindow {
+                to_close: vec![("s1".into(), "b_hub".into())],
+            }
+        );
+
+        // 5. Ordinary user terminal label is NEVER closed
+        assert!(!is_managed_embed_label("shell"));
+        assert!(!is_managed_embed_label("my-workspace"));
+        assert!(is_managed_embed_label("hub-dashboard"));
+        assert!(is_managed_embed_label("hub-history"));
+        assert!(is_managed_embed_label("md:README.md"));
+        assert!(is_managed_embed_label("mermaid:Flow"));
+        assert!(is_managed_embed_label("diff:Diff · repo"));
+        assert_eq!(
+            decide_embed_toggle_action(&with_hub_w1, "s1", Some("w1"), "shell"),
+            EmbedToggleAction::OpenFresh
         );
     }
 }
