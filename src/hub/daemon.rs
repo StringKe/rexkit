@@ -1,3 +1,4 @@
+use crate::hub::approval::ApprovalsRequest;
 use crate::hub::discovery::{ConversationState, ConversationSummary};
 use crate::hub::sessions::UserIntervention;
 use crate::hub::store::HubEvent;
@@ -108,6 +109,11 @@ pub fn run_daemon(
         state: None,
         include_shell: true,
     });
+    let _ = service.list_or_process_approvals(ApprovalsRequest {
+        session: opts.session.clone(),
+        auto_approve: service.config().hub.approval.auto_approve_safe,
+        wake_coordinator: None,
+    });
 
     if opts.max_cycles == Some(1) {
         return Ok(());
@@ -213,6 +219,11 @@ pub fn run_daemon(
                     state: None,
                     include_shell: true,
                 });
+                let _ = service.list_or_process_approvals(ApprovalsRequest {
+                    session: opts.session.clone(),
+                    auto_approve: service.config().hub.approval.auto_approve_safe,
+                    wake_coordinator: None,
+                });
                 last_refresh = Instant::now();
                 cycles += 1;
             }
@@ -223,6 +234,11 @@ pub fn run_daemon(
                         engine: None,
                         state: None,
                         include_shell: true,
+                    });
+                    let _ = service.list_or_process_approvals(ApprovalsRequest {
+                        session: opts.session.clone(),
+                        auto_approve: service.config().hub.approval.auto_approve_safe,
+                        wake_coordinator: None,
                     });
                     last_refresh = Instant::now();
                     cycles += 1;

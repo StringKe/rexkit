@@ -1,3 +1,5 @@
+use crate::config::ApprovalConfig;
+use crate::hub::approval::{ApprovalPrompt, extract_approval_prompt};
 use crate::hub::worktree::WorktreeCheckpoint;
 use crate::rex_client::{
     FlatBlock, ProcessInfo, ProgramStatusRecord, ResumeRecord, RexClient, TerminalProcess,
@@ -321,6 +323,8 @@ pub struct ConversationSummary {
     pub unread_mail_count: usize,
     #[serde(default)]
     pub has_new_intervention: bool,
+    #[serde(default)]
+    pub approval_prompt: Option<ApprovalPrompt>,
 }
 
 fn approval_regex() -> &'static Regex {
@@ -935,6 +939,7 @@ fn resolve_git_path(cwd: &Path, raw: &str) -> PathBuf {
 pub(crate) fn discover_blocks(
     rex: &RexClient,
     session_filter: Option<&str>,
+    approval_cfg: &ApprovalConfig,
 ) -> Result<Vec<ConversationSummary>> {
     let mut blocks = rex.list_all_blocks()?;
     if let Some(sf) = session_filter {
@@ -1042,6 +1047,12 @@ pub(crate) fn discover_blocks(
 
         let last_activity_at = osc.as_ref().and_then(|o| o.updated_at.clone());
 
+        let approval_prompt = if state == ConversationState::AwaitingApproval {
+            extract_approval_prompt(&screen_tail, approval_cfg)
+        } else {
+            None
+        };
+
         let mut item = ConversationSummary {
             session_id: flat.session_id,
             session_label: flat.session_label,
@@ -1078,6 +1089,7 @@ pub(crate) fn discover_blocks(
             open_gates_count: 0,
             unread_mail_count: 0,
             has_new_intervention: false,
+            approval_prompt,
         };
         item.triage = classify_triage(&item);
         out.push(item);
@@ -1128,7 +1140,7 @@ fn probe_single_block(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| rex.terminal_format(sid, bid, true, true, false).ok())
         .unwrap_or_default();
-    let screen_tail = tail_non_empty_lines(&screen, 30);
+    let screen_tail = tail_non_empty_lines(&screen, 45);
 
     Some((b.clone(), proc, osc, resume_records, title, pwd, screen_tail))
 }

@@ -234,6 +234,31 @@ impl HubStore {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_diff_annotations_repo ON diff_annotations(repo_root, resolved);
+
+            -- Approval audit logs & fingerprint wake deduplication
+            CREATE TABLE IF NOT EXISTS approval_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                block_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                command TEXT NOT NULL,
+                reason TEXT,
+                safety_level TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                note TEXT,
+                fingerprint TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_approval_audit_created ON approval_audit_logs(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_approval_audit_fp ON approval_audit_logs(block_id, fingerprint);
+
+            CREATE TABLE IF NOT EXISTS approval_notified_fingerprints (
+                block_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                notified_at TEXT NOT NULL,
+                PRIMARY KEY (block_id, fingerprint)
+            );
             ",
         )?;
         self.migrate_schema()?;

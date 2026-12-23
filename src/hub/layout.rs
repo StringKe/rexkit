@@ -1,3 +1,4 @@
+use crate::config::ApprovalConfig;
 use crate::hub::delivery::{detect_self_label, resolve_target_block};
 use crate::hub::discovery::{Engine, discover_blocks};
 use crate::rex_client::{FlatBlock, RexClient};
@@ -410,7 +411,7 @@ pub fn restart_conversation(rex: &RexClient, req: &RestartRequest) -> Result<Lay
             target_label = old.block_label.clone();
         }
         if detected_engine.is_none() || detected_cwd.is_none() {
-            if let Ok(discovered) = discover_blocks(rex, Some(&old.session_id))
+            if let Ok(discovered) = discover_blocks(rex, Some(&old.session_id), &ApprovalConfig::default())
                 && let Some(d) = discovered
                     .into_iter()
                     .find(|d| d.block_id == old.block_id)
@@ -451,7 +452,7 @@ pub fn close_conversation(rex: &RexClient, req: &CloseRequest) -> Result<LayoutR
     };
 
     if !req.force {
-        if let Ok(discovered) = discover_blocks(rex, Some(&block.session_id))
+        if let Ok(discovered) = discover_blocks(rex, Some(&block.session_id), &ApprovalConfig::default())
             && let Some(d) = discovered
                 .into_iter()
                 .find(|d| d.block_id == block.block_id)
@@ -737,7 +738,7 @@ pub fn parse_groups_file(path: &Path) -> Result<Vec<GroupSpec>> {
 /// then by live-detected engine (`claude`, `agy`, `codex`, `opencode`, `shell`, `other`), then label.
 pub fn sort_tabs(rex: &RexClient, req: &SortTabsRequest) -> Result<SortTabsResult> {
     let sid = resolve_session_id(rex, req.session.as_deref())?;
-    let discovered = discover_blocks(rex, Some(&sid))?;
+    let discovered = discover_blocks(rex, Some(&sid), &ApprovalConfig::default())?;
 
     let default_pinned = ["coordinator", "hub", "总控"];
 

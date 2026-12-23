@@ -1512,7 +1512,7 @@ pub fn resolve_mail_recipients(rex: &RexClient, to: &str) -> Result<Vec<String>>
     if !to.starts_with('@') {
         return Ok(vec![to.to_string()]);
     }
-    let blocks = discover_blocks(rex, None).unwrap_or_default();
+    let blocks = discover_blocks(rex, None, &crate::config::ApprovalConfig::default()).unwrap_or_default();
     let mut out = Vec::new();
     let lower = to.to_ascii_lowercase();
 

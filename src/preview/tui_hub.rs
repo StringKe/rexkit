@@ -2,7 +2,7 @@ use crate::config::{Config, PreviewMode};
 use crate::hub::{
     ConversationState, ConversationSummary, DashboardSnapshot, Engine, HistoryEntry,
     HistoryResumeRequest, HistorySearchRequest, HistorySearchResponse, HubService, InspectDepth,
-    InspectRequest, InspectResponse, TriageBucket,
+    InspectRequest, InspectResponse, SafetyVerdict, TriageBucket,
 };
 use crate::preview::tui_md::truncate_display;
 use crate::preview::{
@@ -970,9 +970,20 @@ fn draw_triage_list<W: Write>(
     Ok(())
 }
 
+fn approval_safety_badge(verdict: &SafetyVerdict) -> (&'static str, Color) {
+    match verdict {
+        SafetyVerdict::SafeWhitelist { .. } => ("[白名单可放行]", Color::Rgb { r: 63, g: 185, b: 80 }),
+        SafetyVerdict::NeedsReview { .. } => ("[需审阅]", Color::Rgb { r: 240, g: 160, b: 32 }),
+        SafetyVerdict::HighRiskBlocked { .. } => ("[高危拦截]", Color::Rgb { r: 248, g: 81, b: 73 }),
+    }
+}
+
 fn build_item_badges(item: &ConversationSummary) -> Vec<(String, Color)> {
     let mut out = Vec::new();
-    if item.state == ConversationState::AwaitingApproval {
+    if let Some(ref ap) = item.approval_prompt {
+        let (lbl, col) = approval_safety_badge(&ap.safety);
+        out.push((lbl.into(), col));
+    } else if item.state == ConversationState::AwaitingApproval {
         out.push(("[待审批]".into(), Color::Rgb { r: 240, g: 160, b: 32 }));
     } else if item.state == ConversationState::Error {
         out.push(("[报错]".into(), Color::Rgb { r: 248, g: 81, b: 73 }));
@@ -1057,6 +1068,37 @@ fn draw_detail_pane<W: Write>(
             false,
             format!("目录: {}", shorten_home(cwd)),
         ));
+    }
+
+    // Pending Approval Command Summary (up to 2 lines) + Safety Verdict
+    if let Some(ref ap) = conv.approval_prompt {
+        let (badge_lbl, badge_col) = approval_safety_badge(&ap.safety);
+        let head = match ap.title.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(t) => format!("待确认: {t}  {badge_lbl}"),
+            None => format!("待确认命令  {badge_lbl}"),
+        };
+        lines.push((badge_col, true, head));
+        let cmd_text = ap.command.trim();
+        if !cmd_text.is_empty() {
+            for wl in wrap_plain(cmd_text, width.saturating_sub(4)).into_iter().take(2) {
+                lines.push((
+                    Color::Rgb { r: 245, g: 222, b: 179 },
+                    false,
+                    format!("  $ {wl}"),
+                ));
+            }
+        }
+        if let Some(ref reason) = ap.reason
+            && !reason.trim().is_empty()
+        {
+            for wl in wrap_plain(reason.trim(), width.saturating_sub(4)).into_iter().take(1) {
+                lines.push((
+                    Color::Rgb { r: 195, g: 175, b: 155 },
+                    false,
+                    format!("  原因: {wl}"),
+                ));
+            }
+        }
     }
 
     // Orca Task / Checkpoint / Gates
@@ -1466,7 +1508,41 @@ mod tests {
             open_gates_count: 0,
             unread_mail_count: 0,
             has_new_intervention: false,
+            approval_prompt: None,
         }
+    }
+
+    #[test]
+    fn approval_prompt_badges_map_all_three_safety_verdicts() {
+        use crate::hub::ApprovalPrompt;
+
+        let mk_prompt = |safety: SafetyVerdict| ApprovalPrompt {
+            kind: "bash".into(),
+            title: Some("Bash command".into()),
+            command: "cargo test".into(),
+            reason: None,
+            options: vec!["1. Yes".into(), "2. No".into()],
+            fingerprint: "fp-1".into(),
+            safety,
+        };
+
+        let mut safe_conv = dummy_conv("a", TriageBucket::NeedsYou, ConversationState::AwaitingApproval);
+        safe_conv.approval_prompt = Some(mk_prompt(SafetyVerdict::SafeWhitelist {
+            matched_commands: vec!["cargo test".into()],
+        }));
+        assert_eq!(build_item_badges(&safe_conv)[0].0, "[白名单可放行]");
+
+        let mut review_conv = dummy_conv("b", TriageBucket::NeedsYou, ConversationState::AwaitingApproval);
+        review_conv.approval_prompt = Some(mk_prompt(SafetyVerdict::NeedsReview {
+            reasons: vec!["unknown command".into()],
+        }));
+        assert_eq!(build_item_badges(&review_conv)[0].0, "[需审阅]");
+
+        let mut risk_conv = dummy_conv("c", TriageBucket::NeedsYou, ConversationState::AwaitingApproval);
+        risk_conv.approval_prompt = Some(mk_prompt(SafetyVerdict::HighRiskBlocked {
+            matched_rules: vec!["rm".into()],
+        }));
+        assert_eq!(build_item_badges(&risk_conv)[0].0, "[高危拦截]");
     }
 
     #[test]

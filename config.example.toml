@@ -42,3 +42,13 @@ poll_interval_secs = 15
 summary_user_turns = 5
 # 默认投递等待超时（秒）
 deliver_timeout_secs = 20
+
+[hub.approval]
+# 是否允许总控（coordinator）通过 `hub approve` 审批确认框（安全默认 false）
+allow_coordinator_approve = false
+# 是否对静态分析命中严格白名单的只读/测试命令自动放行（安全默认 false）
+auto_approve_safe = false
+# 可选追加只读/构建白名单命令头
+extra_allow_commands = []
+# 可选追加高危黑名单匹配模式
+extra_deny_patterns = []

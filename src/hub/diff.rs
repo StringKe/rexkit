@@ -324,7 +324,7 @@ pub fn diff_collect(
 
     let annotations = list_annotations_for_repo(store, &repo_root)?;
 
-    let active_agents: Vec<DiffAgentTarget> = discover_blocks(rex, None)
+    let active_agents: Vec<DiffAgentTarget> = discover_blocks(rex, None, &crate::config::ApprovalConfig::default())
         .unwrap_or_default()
         .into_iter()
         .filter(|c| {
@@ -379,7 +379,7 @@ fn resolve_diff_directory(rex: &RexClient, target_or_path: &str) -> Result<PathB
         return Ok(parent.to_path_buf());
     }
     // Otherwise resolve as a Rex conversation label / block_id and use its cwd
-    let blocks = discover_blocks(rex, None)?;
+    let blocks = discover_blocks(rex, None, &crate::config::ApprovalConfig::default())?;
     if let Some(found) = blocks.into_iter().find(|c| {
         c.label == trimmed
             || c.block_id == trimmed

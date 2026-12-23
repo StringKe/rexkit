@@ -1457,6 +1457,7 @@
         openGatesCount: raw.open_gates_count || 0,
         unreadMailCount: raw.unread_mail_count || 0,
         hasNewIntervention: Boolean(raw.has_new_intervention),
+        approvalPrompt: raw.approval_prompt || null,
         updatedAt: raw.last_activity_at || raw.updated_at || (osc && osc.updated_at) || "",
       };
     });
@@ -1650,6 +1651,25 @@
     }
   }
 
+  function safetyBadgeInfo(safety) {
+    const level = safety && safety.level ? String(safety.level).toLowerCase() : "";
+    if (level === "safe_whitelist") return { label: "白名单可放行", cls: "ok" };
+    if (level === "high_risk_blocked") return { label: "高危拦截", cls: "err" };
+    if (level === "needs_review") return { label: "需审阅", cls: "warn" };
+    return null;
+  }
+
+  function formatCommandPreview(cmd, maxLines = 2, maxChars = 180) {
+    if (!cmd) return "";
+    const lines = String(cmd)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const sliced = lines.slice(0, maxLines).join("\n");
+    const clipped = sliced.length > maxChars ? `${sliced.slice(0, maxChars - 1)}…` : sliced;
+    return lines.length > maxLines && !clipped.endsWith("…") ? `${clipped} …` : clipped;
+  }
+
   function buildHubCard(item) {
     const card = document.createElement("div");
     card.className = `hub-card triage-${item.triage} state-${item.state}`;
@@ -1693,7 +1713,16 @@
 
     // Orca action badges
     const tags = [];
-    if (item.state === "awaiting_approval") tags.push(`<span class="hub-mini-tag warn">待审批</span>`);
+    if (item.approvalPrompt) {
+      const sb = safetyBadgeInfo(item.approvalPrompt.safety);
+      if (sb) {
+        tags.push(`<span class="hub-mini-tag ${sb.cls}">${sb.label}</span>`);
+      } else {
+        tags.push(`<span class="hub-mini-tag warn">待审批</span>`);
+      }
+    } else if (item.state === "awaiting_approval") {
+      tags.push(`<span class="hub-mini-tag warn">待审批</span>`);
+    }
     if (item.openGatesCount > 0) tags.push(`<span class="hub-mini-tag gate">Gate ${item.openGatesCount}</span>`);
     if (item.hasNewIntervention) tags.push(`<span class="hub-mini-tag warn">新插话</span>`);
     if (item.unreadMailCount > 0) tags.push(`<span class="hub-mini-tag info">未读邮件 ${item.unreadMailCount}</span>`);
@@ -1707,7 +1736,21 @@
       card.appendChild(row);
     }
 
-    if (item.blocker || item.state === "awaiting_approval" || item.state === "error") {
+    if (item.approvalPrompt) {
+      const ap = item.approvalPrompt;
+      const sb = safetyBadgeInfo(ap.safety);
+      const isHighRisk = sb && sb.cls === "err";
+      const box = document.createElement("div");
+      box.className = `hub-blocker${isHighRisk ? " is-error" : ""}`;
+      const cmdSummary = formatCommandPreview(ap.command || ap.title || "", 2, 200);
+      const headerLabel = [ap.title || "待确认命令", sb ? `[${sb.label}]` : ""].filter(Boolean).join(" ");
+      box.innerHTML = `
+        <div class="hub-snippet-label" style="color:inherit;opacity:0.85">${escapeHtml(headerLabel)}</div>
+        ${cmdSummary ? `<div style="font-family:var(--font-mono);font-size:11.5px;white-space:pre-wrap;word-break:break-all">${escapeHtml(cmdSummary)}</div>` : ""}
+        ${ap.reason ? `<div style="margin-top:3px;font-size:11px;opacity:0.85">${escapeHtml(String(ap.reason).slice(0, 140))}</div>` : ""}
+      `;
+      card.appendChild(box);
+    } else if (item.blocker || item.state === "awaiting_approval" || item.state === "error") {
       const text = item.blocker || item.statusMsg || (item.state === "awaiting_approval" ? "检测到确认框，等待人工确认" : "检测到异常或拦截");
       const box = document.createElement("div");
       box.className = `hub-blocker${item.state === "error" ? " is-error" : ""}`;

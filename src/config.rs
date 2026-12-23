@@ -77,12 +77,22 @@ pub struct PreviewConfig {
     pub watch_files: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalConfig {
+    pub allow_coordinator_approve: bool,
+    pub auto_approve_safe: bool,
+    pub extra_allow_commands: Vec<String>,
+    pub extra_deny_patterns: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HubConfig {
     pub poll_interval_secs: u64,
     pub summary_user_turns: usize,
     pub deliver_timeout_secs: u64,
+    pub approval: ApprovalConfig,
 }
 
 impl Default for Config {
@@ -138,6 +148,7 @@ impl Default for HubConfig {
             poll_interval_secs: 15,
             summary_user_turns: 5,
             deliver_timeout_secs: 20,
+            approval: ApprovalConfig::default(),
         }
     }
 }
@@ -229,6 +240,16 @@ impl Config {
                 _ => {}
             }
         }
+        if let Ok(v) = std::env::var("REXKIT_ALLOW_COORDINATOR_APPROVE")
+            && let Some(b) = parse_env_bool(&v)
+        {
+            self.hub.approval.allow_coordinator_approve = b;
+        }
+        if let Ok(v) = std::env::var("REXKIT_AUTO_APPROVE_SAFE")
+            && let Some(b) = parse_env_bool(&v)
+        {
+            self.hub.approval.auto_approve_safe = b;
+        }
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -243,6 +264,14 @@ impl Config {
     }
 }
 
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +282,20 @@ mod tests {
         assert_eq!(cfg.preview.mode, PreviewMode::Split);
         assert!((cfg.preview.split_ratio - 0.55).abs() < f64::EPSILON);
         assert_eq!(cfg.preview.float_bounds, [0.10, 0.08, 0.80, 0.84]);
+        assert!(!cfg.hub.approval.allow_coordinator_approve);
+        assert!(!cfg.hub.approval.auto_approve_safe);
+        assert!(cfg.hub.approval.extra_allow_commands.is_empty());
+        assert!(cfg.hub.approval.extra_deny_patterns.is_empty());
+    }
+
+    #[test]
+    fn parse_env_bool_handles_truthy_and_falsy() {
+        assert_eq!(parse_env_bool("true"), Some(true));
+        assert_eq!(parse_env_bool("1"), Some(true));
+        assert_eq!(parse_env_bool("YES"), Some(true));
+        assert_eq!(parse_env_bool("false"), Some(false));
+        assert_eq!(parse_env_bool("0"), Some(false));
+        assert_eq!(parse_env_bool("off"), Some(false));
+        assert_eq!(parse_env_bool("maybe"), None);
     }
 }

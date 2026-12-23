@@ -7,13 +7,14 @@ use std::path::PathBuf;
 
 use rexkit::config::{Config, PreviewMode};
 use rexkit::hub::{
-    AskRequest, CheckpointSetRequest, CloseRequest, DiffAnnotateAddRequest, DiffSendBatchRequest,
-    DispatchRequest, FocusRequest, GateCreateRequest, GateResolveRequest, GroupRequest,
-    HistoryResumeRequest, HistorySearchRequest, HubService, InspectDepth, InspectRequest,
-    InterventionsRequest, ListFilter, MailCheckRequest, MailSendRequest, PatrolRequest,
-    RegroupRequest, RestartRequest, RunCreateRequest, SendRequest, SortTabsRequest, SpawnRequest,
-    TaskCreateRequest, TaskUpdateRequest, UngroupRequest, WaitEventsRequest, WorkerDoneRequest,
-    WorkerStartRequest, WorktreeCleanRequest, WorktreeCreateRequest,
+    ApprovalsRequest, ApproveRequest, AskRequest, CheckpointSetRequest, CloseRequest, DenyRequest,
+    DiffAnnotateAddRequest, DiffSendBatchRequest, DispatchRequest, FocusRequest, GateCreateRequest,
+    GateResolveRequest, GroupRequest, HistoryResumeRequest, HistorySearchRequest, HubService,
+    InspectDepth, InspectRequest, InterventionsRequest, ListFilter, MailCheckRequest,
+    MailSendRequest, PatrolRequest, RegroupRequest, RestartRequest, RunCreateRequest, SendRequest,
+    SortTabsRequest, SpawnRequest, TaskCreateRequest, TaskUpdateRequest, UngroupRequest,
+    WaitEventsRequest, WorkerDoneRequest, WorkerStartRequest, WorktreeCleanRequest,
+    WorktreeCreateRequest,
 };
 use rexkit::install::{InstallOptions, UninstallOptions};
 use rexkit::opener::{HitTarget, ResolveContext};
@@ -723,6 +724,53 @@ enum HubCommands {
         #[arg(long)]
         json: bool,
     },
+    /// 列出或按严格白名单自动处理待确认命令弹窗
+    Approvals {
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        /// 按严格白名单自动放行 SafeWhitelist 弹窗（高危与未知命令仍拦截/待审）
+        #[arg(long)]
+        auto: bool,
+        /// 遇到需审阅或高危弹窗时自动唤醒指定协调者（label 或 block_id）
+        #[arg(long)]
+        wake_coordinator: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 审批放行指定对话的待确认命令（高危命令默认硬拒绝，需 --force）
+    Approve {
+        target: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 取消指定对话的待确认弹窗，并可选发送替代命令建议
+    Deny {
+        target: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long, short = 's')]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看审批与拦截审计日志
+    #[command(name = "approval-log")]
+    ApprovalLog {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// 一键全局巡视异常、空闲与用户插话
     Patrol {
         #[arg(long, short = 's')]
@@ -731,6 +779,8 @@ enum HubCommands {
         consumer: String,
         #[arg(long)]
         advance: bool,
+        #[arg(long)]
+        auto_approve: bool,
         #[arg(long)]
         json: bool,
     },
@@ -2002,16 +2052,67 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             })?;
             print_json(&resp)?;
         }
+        HubCommands::Approvals {
+            session,
+            auto,
+            wake_coordinator,
+            json: _,
+        } => {
+            let resp = svc.list_or_process_approvals(ApprovalsRequest {
+                session,
+                auto_approve: auto,
+                wake_coordinator,
+            })?;
+            print_json(&resp)?;
+        }
+        HubCommands::Approve {
+            target,
+            reason,
+            force,
+            actor,
+            session,
+            json: _,
+        } => {
+            let resp = svc.approve_conversation(ApproveRequest {
+                target,
+                session,
+                reason,
+                force,
+                actor,
+            })?;
+            print_json(&resp)?;
+        }
+        HubCommands::Deny {
+            target,
+            reason,
+            actor,
+            session,
+            json: _,
+        } => {
+            let resp = svc.deny_conversation(DenyRequest {
+                target,
+                session,
+                reason,
+                actor,
+            })?;
+            print_json(&resp)?;
+        }
+        HubCommands::ApprovalLog { limit, json: _ } => {
+            let entries = svc.approval_log(limit)?;
+            print_json(&entries)?;
+        }
         HubCommands::Patrol {
             session,
             consumer,
             advance,
+            auto_approve,
             json: _,
         } => {
             let resp = svc.patrol(PatrolRequest {
                 session,
                 consumer,
                 advance_cursor: advance,
+                auto_approve,
             })?;
             print_json(&resp)?;
         }

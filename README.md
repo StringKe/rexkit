@@ -17,7 +17,8 @@
   - **四态分诊看板**：按 **需我处理（Needs You）→ 运行中（Working）→ 已完成（Done）→ 空闲（Idle，默认折叠）** 分组展示，清晰呈现分支、检查点、任务注记、未解 Gate 与新插话。
   - **全引擎历史 FTS5 检索与一键 Resume**：增量索引本地 Claude / Codex / Antigravity / OpenCode 历史会话，`hub search` 秒级全文搜索，`hub resume` 直接按原目录在 Rex 恢复会话。
   - **AI Diff 行级批注审阅**：`hub diff` 审阅相对基准分支的改动，在单行或多行留批注，一键批量打包发回目标 Agent 修订。
-- **统一 MCP Server**：通过 `rexkit mcp` 向所有 Agent 暴露 50 个标准 stdio JSON-RPC 2.0 MCP 工具。
+  - **三层安全审批引擎（Approvals）**：自动从卡住的确认框提取完整待执行命令，按「硬黑名单拦截（`high_risk_blocked`）> 静态白名单只读/测试命令校验（`safe_whitelist`）> 人工/总控审阅（`needs_review`）」分级评估，支持 `hub approvals`、`hub approve`、`hub deny`（取消并附替代建议）与 SQLite 审计日志 `hub approval-log`（默认关闭自动放行与总控审批，按需显式开启）。
+- **统一 MCP Server**：通过 `rexkit mcp` 向所有 Agent 暴露 54 个标准 stdio JSON-RPC 2.0 MCP 工具。
 
 ## 快速开始
 
@@ -129,9 +130,18 @@ rexkit hub diff --base origin/main
 rexkit hub diff-note add --repo . --file src/main.rs --start 10 --end 18 --comment "补充错误处理"
 rexkit hub diff-note send --repo . --target <agent_label>
 
+# 安全审批确认框（查看评级、白名单自动处理、放行/拒绝与审计日志）
+rexkit hub approvals --json
+rexkit hub approvals --auto --json
+rexkit hub approve <target> --reason "只读检查命令，已核验安全"
+rexkit hub deny <target> --reason "请改用标准 POSIX 管道拆分命令，避免 zsh 展开语法"
+rexkit hub approval-log --limit 20 --json
+
 # 实时看板、基础巡视与 MCP Server
 rexkit hub dashboard
 rexkit hub ls
 rexkit hub patrol --json
 rexkit mcp
 ```
+
+> **减少确认弹窗建议**：通过 Bash 工具执行命令时，避免使用 zsh 专有展开语法（如 `${(f)"$(...)"}`、`(${...})`、多层嵌套 `eval`），优先使用标准 POSIX 管道、`while IFS= read -r` 或拆步执行，可避免触发 Claude Code Bash 解析器的保守确认弹窗。

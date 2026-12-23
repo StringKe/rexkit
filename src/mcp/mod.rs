@@ -6,13 +6,13 @@ use std::path::PathBuf;
 
 use crate::config::{Config, PreviewMode};
 use crate::hub::{
-    AskRequest, CheckpointSetRequest, CloseRequest, DiffAnnotateAddRequest, DiffSendBatchRequest,
-    DispatchRequest, FocusRequest, GateCreateRequest, GateResolveRequest, GroupRequest,
-    HistoryResumeRequest, HistorySearchRequest, HubService, InspectDepth, InspectRequest,
-    InterventionsRequest, ListFilter, MailCheckRequest, MailSendRequest, PatrolRequest,
-    RestartRequest, RunCreateRequest, SendRequest, SortTabsRequest, SpawnRequest,
-    TaskCreateRequest, TaskUpdateRequest, UngroupRequest, WaitEventsRequest, WorkerDoneRequest,
-    WorkerStartRequest, WorktreeCleanRequest, WorktreeCreateRequest,
+    ApprovalsRequest, ApproveRequest, AskRequest, CheckpointSetRequest, CloseRequest, DenyRequest,
+    DiffAnnotateAddRequest, DiffSendBatchRequest, DispatchRequest, FocusRequest, GateCreateRequest,
+    GateResolveRequest, GroupRequest, HistoryResumeRequest, HistorySearchRequest, HubService,
+    InspectDepth, InspectRequest, InterventionsRequest, ListFilter, MailCheckRequest,
+    MailSendRequest, PatrolRequest, RestartRequest, RunCreateRequest, SendRequest, SortTabsRequest,
+    SpawnRequest, TaskCreateRequest, TaskUpdateRequest, UngroupRequest, WaitEventsRequest,
+    WorkerDoneRequest, WorkerStartRequest, WorktreeCleanRequest, WorktreeCreateRequest,
 };
 use crate::opener::{HitTarget, ResolveContext};
 use crate::preview::{PreviewOpenOptions, PreviewRequest};
@@ -708,6 +708,62 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        // --- Safe Approval Engine ---
+        json!({
+            "name": "hub_approvals",
+            "description": "列出所有处于 awaiting_approval 确认框卡住的对话、提取的完整待执行命令与安全评级（safe_whitelist/needs_review/high_risk_blocked），可选按严格白名单自动放行并唤醒协调者。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "可选，仅检查指定 Rex session" },
+                    "auto_approve": { "type": "boolean", "description": "是否对 SafeWhitelist 命令自动放行并记审计（高危/未知绝不自动放行）" },
+                    "wake_coordinator": { "type": "string", "description": "可选，遇到需审阅或高危弹窗时自动唤醒指定协调者（label 或 block_id）" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "hub_approve",
+            "description": "安全审批放行指定对话的待确认命令弹窗（受 allow_coordinator_approve 开关保护，硬黑名单高危命令拒绝放行除非显式 force，并记录审计日志）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "目标对话 label 或 block_id" },
+                    "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
+                    "reason": { "type": "string", "description": "审批说明（写入审计日志）" },
+                    "force": { "type": "boolean", "description": "强制覆盖高危拦截（极度谨慎，默认 false）" },
+                    "actor": { "type": "string", "description": "审批操作者标识（默认 coordinator）" }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "hub_deny",
+            "description": "取消指定对话的待确认弹窗（发送 Escape），并可选注入替代建议（例如改用标准 POSIX 管道拆分命令），记录审计日志。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "目标对话 label 或 block_id" },
+                    "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
+                    "reason": { "type": "string", "description": "拒绝原因或给子对话的替代命令建议" },
+                    "actor": { "type": "string", "description": "操作者标识（默认 coordinator）" }
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "hub_approval_log",
+            "description": "查询 SQLite 中的命令审批与高危拦截审计日志。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "最大返回条数（默认 20）" }
+                },
+                "additionalProperties": false
+            }
+        }),
         // --- Core Discovery, Patrol, Delivery & Layout ---
         json!({
             "name": "hub_list",
@@ -744,13 +800,14 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hub_patrol",
-            "description": "一键全局巡视：汇总报错/拦截、等待确认框、空闲待派对话，以及跨引擎（Claude/AGY/Codex）用户新插话。",
+            "description": "一键全局巡视：汇总报错/拦截、等待确认框（含提取的待确认命令与安全评级）、空闲待派对话，以及跨引擎用户新插话。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string", "description": "可选，仅巡视指定 Rex session" },
                     "consumer": { "type": "string", "description": "游标消费者名称（默认 default）" },
-                    "advance_cursor": { "type": "boolean", "description": "巡视后是否推进该消费者的用户插话游标（默认 false）" }
+                    "advance_cursor": { "type": "boolean", "description": "巡视后是否推进该消费者的用户插话游标（默认 false）" },
+                    "auto_approve": { "type": "boolean", "description": "巡视时是否对命中严格白名单的确认框自动放行（默认 false）" }
                 },
                 "additionalProperties": false
             }
@@ -1441,6 +1498,44 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 },
             )?)?)
         }
+        // --- Safe Approval Engine ---
+        "hub_approvals" => {
+            let svc = HubService::new(cfg.clone())?;
+            Ok(serde_json::to_value(svc.list_or_process_approvals(
+                ApprovalsRequest {
+                    session: opt_str(args, "session"),
+                    auto_approve: opt_bool(args, "auto_approve").unwrap_or(false),
+                    wake_coordinator: opt_str(args, "wake_coordinator"),
+                },
+            )?)?)
+        }
+        "hub_approve" => {
+            let svc = HubService::new(cfg.clone())?;
+            Ok(serde_json::to_value(svc.approve_conversation(
+                ApproveRequest {
+                    target: req_str(args, "target")?,
+                    session: opt_str(args, "session"),
+                    reason: opt_str(args, "reason"),
+                    force: opt_bool(args, "force").unwrap_or(false),
+                    actor: Some(opt_str(args, "actor").unwrap_or_else(|| "coordinator".into())),
+                },
+            )?)?)
+        }
+        "hub_deny" => {
+            let svc = HubService::new(cfg.clone())?;
+            Ok(serde_json::to_value(svc.deny_conversation(DenyRequest {
+                target: req_str(args, "target")?,
+                session: opt_str(args, "session"),
+                reason: opt_str(args, "reason"),
+                actor: Some(opt_str(args, "actor").unwrap_or_else(|| "coordinator".into())),
+            })?)?)
+        }
+        "hub_approval_log" => {
+            let svc = HubService::new(cfg.clone())?;
+            Ok(serde_json::to_value(
+                svc.approval_log(opt_usize(args, "limit").unwrap_or(20))?,
+            )?)
+        }
         // --- Core Discovery, Patrol, Delivery & Layout ---
         "hub_list" => {
             let svc = HubService::new(cfg.clone())?;
@@ -1474,6 +1569,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 session: opt_str(args, "session"),
                 consumer: opt_str(args, "consumer").unwrap_or_else(|| "default".into()),
                 advance_cursor: opt_bool(args, "advance_cursor").unwrap_or(false),
+                auto_approve: opt_bool(args, "auto_approve").unwrap_or(false),
             };
             Ok(serde_json::to_value(svc.patrol(req)?)?)
         }
@@ -1630,7 +1726,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tools_list_exposes_all_50_tools_with_valid_schemas() {
+    fn mcp_tools_list_exposes_all_54_tools_with_valid_schemas() {
         let cfg = Config::default();
         let resp = handle_raw_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
@@ -1638,7 +1734,7 @@ mod tests {
         )
         .expect("tools/list response");
         let tools = resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 50);
+        assert_eq!(tools.len(), 54);
 
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
@@ -1646,6 +1742,10 @@ mod tests {
             "preview_markdown",
             "preview_mermaid",
             "hub_dashboard",
+            "hub_approvals",
+            "hub_approve",
+            "hub_deny",
+            "hub_approval_log",
             "hub_run_create",
             "hub_run_list",
             "hub_run_show",

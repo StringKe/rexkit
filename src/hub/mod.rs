@@ -1,3 +1,4 @@
+pub mod approval;
 pub mod daemon;
 pub mod delivery;
 pub mod diff;
@@ -19,6 +20,12 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+pub use approval::{
+    ApprovalAuditEntry, ApprovalPrompt, ApprovalsRequest, ApprovalsResponse, ApproveRequest,
+    ApproveResult, DenyRequest, DenyResult, PendingApprovalItem, SafetyVerdict,
+    compute_fingerprint, evaluate_command_safety, extract_approval_prompt,
+};
 
 pub use daemon::{DaemonOptions, WaitEventsRequest, WaitEventsResult};
 pub use delivery::{
@@ -133,6 +140,8 @@ pub struct PatrolRequest {
     pub consumer: String,
     #[serde(default)]
     pub advance_cursor: bool,
+    #[serde(default)]
+    pub auto_approve: bool,
 }
 
 fn default_patrol_consumer() -> String {
@@ -145,6 +154,7 @@ impl Default for PatrolRequest {
             session: None,
             consumer: default_patrol_consumer(),
             advance_cursor: false,
+            auto_approve: false,
         }
     }
 }
@@ -161,6 +171,8 @@ pub struct PatrolReport {
     pub working: Vec<ConversationSummary>,
     pub unknown: Vec<ConversationSummary>,
     pub open_gates: Vec<OrchGate>,
+    #[serde(default)]
+    pub auto_approved: Vec<PendingApprovalItem>,
     pub user_interventions: InterventionsResponse,
 }
 
@@ -293,7 +305,7 @@ impl HubService {
         Vec<ConversationSummary>,
         Vec<(ConversationSummary, Option<ParsedSession>)>,
     )> {
-        let discovered = discovery::discover_blocks(&self.rex, session_filter)?;
+        let discovered = discovery::discover_blocks(&self.rex, session_filter, &self.config.hub.approval)?;
 
         let open_files_by_pid = if enrich_sessions {
             let pids: Vec<u32> = discovered
@@ -538,6 +550,21 @@ impl HubService {
     }
 
     pub fn patrol(&self, req: PatrolRequest) -> Result<PatrolReport> {
+        let mut auto_approved = Vec::new();
+        if req.auto_approve || self.config.hub.approval.auto_approve_safe {
+            if let Ok(proc_res) = self.list_or_process_approvals(ApprovalsRequest {
+                session: req.session.clone(),
+                auto_approve: true,
+                wake_coordinator: None,
+            }) {
+                auto_approved = proc_res
+                    .items
+                    .into_iter()
+                    .filter(|i| i.action_taken.as_deref() == Some("auto_approved"))
+                    .collect();
+            }
+        }
+
         let (_, with_parsed) = self.discover_enriched(req.session.as_deref(), true, &[])?;
         let self_bid = self.self_block_id();
 
@@ -599,6 +626,7 @@ impl HubService {
             working,
             unknown,
             open_gates,
+            auto_approved,
             user_interventions: InterventionsResponse {
                 consumer,
                 since,
@@ -873,6 +901,30 @@ impl HubService {
     pub fn diff_send_batch(&self, req: DiffSendBatchRequest) -> Result<DiffSendBatchResult> {
         let store = self.open_store()?;
         diff::diff_send_batch(&self.rex, &self.config, &store, &req)
+    }
+
+    // -----------------------------------------------------------------------
+    // Layered Approval Engine (Approvals / Approve / Deny / Audit Log)
+    // -----------------------------------------------------------------------
+
+    pub fn list_or_process_approvals(&self, req: ApprovalsRequest) -> Result<ApprovalsResponse> {
+        let store = self.open_store()?;
+        approval::list_or_process_approvals(&self.rex, &self.config, &store, &req)
+    }
+
+    pub fn approve_conversation(&self, req: ApproveRequest) -> Result<ApproveResult> {
+        let store = self.open_store()?;
+        approval::approve_conversation(&self.rex, &self.config, &store, &req)
+    }
+
+    pub fn deny_conversation(&self, req: DenyRequest) -> Result<DenyResult> {
+        let store = self.open_store()?;
+        approval::deny_conversation(&self.rex, &self.config, &store, &req)
+    }
+
+    pub fn approval_log(&self, limit: usize) -> Result<Vec<ApprovalAuditEntry>> {
+        let store = self.open_store()?;
+        approval::approval_log(&store, limit)
     }
 
     // -----------------------------------------------------------------------

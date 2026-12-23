@@ -1,3 +1,4 @@
+use crate::config::ApprovalConfig;
 use crate::hub::discovery::discover_blocks;
 use crate::hub::layout::{LayoutResult, SpawnRequest, spawn_conversation};
 use crate::hub::store::HubStore;
@@ -432,7 +433,7 @@ pub fn wt_list(rex: &RexClient, store: &HubStore, repo: Option<&Path>) -> Result
     let repo_root = find_git_toplevel(&base_dir)?;
     let porcelain = git_stdout(&repo_root, &["worktree", "list", "--porcelain"])?;
 
-    let active_blocks_all = discover_blocks(rex, None).unwrap_or_default();
+    let active_blocks_all = discover_blocks(rex, None, &ApprovalConfig::default()).unwrap_or_default();
     let checkpoints = list_all_checkpoints(store).unwrap_or_default();
 
     let mut entries = Vec::new();
