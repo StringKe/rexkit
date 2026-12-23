@@ -799,7 +799,7 @@ enum HubCommands {
         #[arg(long)]
         json: bool,
     },
-    /// 原子发送消息（含确认框保护与投递回执）
+    /// 原子发送消息（含确认框与用户输入草稿保护及投递回执）
     Tell {
         target: String,
         message: String,
@@ -807,6 +807,9 @@ enum HubCommands {
         session: Option<String>,
         #[arg(long, default_value_t = 0)]
         wait_approval: u64,
+        /// 目标输入框有用户未提交草稿时最多礼貌等待秒数（默认 15s）
+        #[arg(long, default_value_t = 15)]
+        wait_typing: u64,
         #[arg(long)]
         force: bool,
         #[arg(long)]
@@ -831,6 +834,9 @@ enum HubCommands {
         reply_file: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
         wait_approval: u64,
+        /// 目标输入框有用户未提交草稿时最多礼貌等待秒数（默认 15s）
+        #[arg(long, default_value_t = 15)]
+        wait_typing: u64,
         #[arg(long)]
         json: bool,
     },
@@ -2138,6 +2144,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             message,
             session,
             wait_approval,
+            wait_typing,
             force,
             timeout,
             json: _,
@@ -2147,6 +2154,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 message,
                 session,
                 wait_approval_secs: wait_approval,
+                wait_typing_secs: wait_typing,
                 force,
                 timeout_secs: timeout,
             })?;
@@ -2161,6 +2169,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             swarm,
             reply_file,
             wait_approval,
+            wait_typing,
             json: _,
         } => {
             let resp = svc.dispatch(DispatchRequest {
@@ -2172,6 +2181,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 swarm,
                 reply_file,
                 wait_approval_secs: wait_approval,
+                wait_typing_secs: wait_typing,
             })?;
             print_json(&resp)?;
         }

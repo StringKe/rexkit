@@ -553,6 +553,7 @@ fn dispatch_prompt_and_inline_task_persistence() {
         from_label: Some("coordinator".to_string()),
         swarm: true,
         wait_approval_secs: 0,
+        wait_typing_secs: 15,
     };
 
     let (task_path, reply_path) = prepare_dispatch_files(&req, &tasks_dir).unwrap();
@@ -1998,4 +1999,277 @@ fn large_jsonl_uses_head_tail_window_preserving_goal_latest_conclusion_and_activ
     );
     assert_eq!(parsed_full.active_errors.len(), 1);
     assert!(parsed_full.active_errors[0].contains("latest tail unrecovered error"));
+}
+
+// ---------------------------------------------------------------------------
+// 17. User Input Draft Hard Protection & Dual-Sample Anti-Race
+// ---------------------------------------------------------------------------
+
+#[test]
+fn detect_prompt_draft_across_claude_agy_codex_and_markdown_quotes() {
+    use rexkit::hub::discovery::detect_prompt_draft;
+
+    // 1. Real empty input boxes MUST return None across all three engines
+    let claude_empty_nbsp = "\
+✻ Worked for 1m 10s · done 14:01
+───────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+───────────────────────────────────────────────────────────────────────────────
+  worker-a | repo | git main 1 changed | Claude Brain · routing group medium | ctx 40%
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+    assert_eq!(detect_prompt_draft(claude_empty_nbsp), None);
+
+    let claude_empty_placeholder = "\
+───────────────────────────────────────────────────────────────────────────────
+❯ Try \"refactor auth.rs\"
+───────────────────────────────────────────────────────────────────────────────
+  worker-a | repo | git main | ctx 12%";
+    assert_eq!(detect_prompt_draft(claude_empty_placeholder), None);
+
+    let agy_empty_bare_with_swarm = "\
+● Explored 2 files (Cargo.toml, lib.rs)
+⣻ Editing files...
+───────────────────────────────────────────────────────────────────────────────
+>
+───────────────────────────────────────────────────────────────────────────────
+  ● Swarm(sample multi-agent run)  coordinator: @hub working
+  ● Agent(worker: verifier)  Working · 27s
+  ● Agent(worker: integrator)  Working · 27s
+───────────────────────────────────────────────────────────────────────────────
+esc to cancel";
+    assert_eq!(detect_prompt_draft(agy_empty_bare_with_swarm), None);
+
+    let agy_empty_auto_mode = "\
+───────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+───────────────────────────────────────────────────────────────────────────────
+esc to cancel";
+    assert_eq!(detect_prompt_draft(agy_empty_auto_mode), None);
+
+    let agy_empty_plan_mode = "\
+───────────────────────────────────────────────────────────────────────────────
+> Plan mode: read-only research (shift+tab to cycle)
+───────────────────────────────────────────────────────────────────────────────";
+    assert_eq!(detect_prompt_draft(agy_empty_plan_mode), None);
+
+    let agy_empty_type_msg = "> Type a message...";
+    assert_eq!(detect_prompt_draft(agy_empty_type_msg), None);
+
+    let codex_empty_placeholder = "\
+• Finished running tests.
+› Ask Codex to do anything
+  GPT-6.3-Astra · ~/demo-repo · 98% left
+  ← for agents · ? for shortcuts";
+    assert_eq!(detect_prompt_draft(codex_empty_placeholder), None);
+
+    let codex_empty_bare = "\
+› 
+  gpt-5.3-codex · ~/demo-repo · 100% context left";
+    assert_eq!(detect_prompt_draft(codex_empty_bare), None);
+
+    // 2. Partial Chinese / English drafts MUST be caught across all three engines
+    let claude_draft = "\
+✻ Whisking… (2m 10s · ↓ 4.2k tokens)
+───────────────────────────────────────────────────────────────────────────────
+❯ 先别提交，我看下这个接口
+───────────────────────────────────────────────────────────────────────────────
+  worker-a | repo | git main
+  ⏵⏵ bypass permissions on · esc to interrupt";
+    assert_eq!(
+        detect_prompt_draft(claude_draft).as_deref(),
+        Some("先别提交，我看下这个接口")
+    );
+
+    let agy_draft_with_swarm = "\
+───────────────────────────────────────────────────────────────────────────────
+> wait hold on, let me inspect the diff first
+───────────────────────────────────────────────────────────────────────────────
+  ● Swarm(sample run)  Working
+───────────────────────────────────────────────────────────────────────────────
+esc to cancel";
+    assert_eq!(
+        detect_prompt_draft(agy_draft_with_swarm).as_deref(),
+        Some("wait hold on, let me inspect the diff first")
+    );
+
+    let codex_draft = "\
+• Running tool
+› fix the timeout in delivery.rs
+  GPT-6.3-Astra · ~/demo-repo · 92% left";
+    assert_eq!(
+        detect_prompt_draft(codex_draft).as_deref(),
+        Some("fix the timeout in delivery.rs")
+    );
+
+    // 3. Multi-line continuation drafts and `[Pasted text ...]` pills MUST be caught
+    let claude_multiline_draft = "\
+───────────────────────────────────────────────────────────────────────────────
+❯ 第一行草稿
+  第二行补充说明
+───────────────────────────────────────────────────────────────────────────────
+  worker-a | repo | git main";
+    assert_eq!(
+        detect_prompt_draft(claude_multiline_draft).as_deref(),
+        Some("第一行草稿\n第二行补充说明")
+    );
+
+    let claude_paste_pill = "\
+───────────────────────────────────────────────────────────────────────────────
+❯ [Pasted text #1 +5 lines]
+───────────────────────────────────────────────────────────────────────────────
+  worker-a | repo | git main";
+    assert_eq!(
+        detect_prompt_draft(claude_paste_pill).as_deref(),
+        Some("[Pasted text #1 +5 lines]")
+    );
+
+    let codex_multiline_draft = "\
+› first line of draft
+  second line of draft
+  gpt-5.3-codex · ~/demo-repo · 90% left";
+    assert_eq!(
+        detect_prompt_draft(codex_multiline_draft).as_deref(),
+        Some("first line of draft\nsecond line of draft")
+    );
+
+    // 4. Markdown blockquotes (`> quote`) in conversation output MUST NOT false-trigger
+    let md_quote_above_empty_claude = "\
+⏺ Here is the specification note:
+> Never mutate shared database tables directly.
+> Always go through the authorized service API.
+✻ Worked for 12s · done 14:01
+───────────────────────────────────────────────────────────────────────────────
+❯\u{00a0}
+───────────────────────────────────────────────────────────────────────────────
+  worker-a | repo | git main";
+    assert_eq!(detect_prompt_draft(md_quote_above_empty_claude), None);
+
+    let md_quote_above_empty_agy = "\
+● Summary of review:
+> Important: keep backward compatibility with existing configs.
+───────────────────────────────────────────────────────────────────────────────
+>
+───────────────────────────────────────────────────────────────────────────────
+esc to cancel";
+    assert_eq!(detect_prompt_draft(md_quote_above_empty_agy), None);
+
+    let md_quote_without_prompt_box = "\
+## Review Summary
+> Note: this is a markdown blockquote inside output.
+Next we will run the full unit test suite.
+All checks passed cleanly.";
+    assert_eq!(detect_prompt_draft(md_quote_without_prompt_box), None);
+
+    let md_multiline_blockquote_tail = "\
+## Notes
+> First quoted line
+> Second quoted line";
+    assert_eq!(detect_prompt_draft(md_multiline_blockquote_tail), None);
+
+    // 5. Approval confirmation menus are handled by approval protection, NOT draft detection
+    let approval_screen = "\
+Do you want to proceed?
+❯ 1. Yes
+  2. Yes, and don't ask again
+  3. No";
+    assert_eq!(detect_prompt_draft(approval_screen), None);
+}
+
+#[test]
+fn pre_send_user_input_guard_and_dual_sample_anti_race() {
+    use rexkit::hub::delivery::{
+        DeliveryStatus, SendRequest, default_wait_typing_secs, wait_for_clean_input_box,
+    };
+    use std::time::Duration;
+
+    // Serde checks: enum wire name and default wait_typing_secs == 15
+    assert_eq!(
+        serde_json::to_string(&DeliveryStatus::BlockedByUserInput).unwrap(),
+        "\"blocked_by_user_input\""
+    );
+    assert_eq!(default_wait_typing_secs(), 15);
+    let parsed_req: SendRequest =
+        serde_json::from_str(r#"{"target":"worker-a","message":"ping"}"#).unwrap();
+    assert_eq!(parsed_req.wait_typing_secs, 15);
+    assert_eq!(parsed_req.wait_approval_secs, 0);
+
+    let clean_screen = "─────\n❯\u{00a0}\n─────\n  tab | repo | git main";
+    let drafting_screen = "─────\n❯ 先别发，我在打字\n─────\n  tab | repo | git main";
+    let approval_screen = "Do you want to proceed?\n❯ 1. Yes\n  2. No";
+
+    // Case 1: Immediate abort when wait_typing_secs == 0 and draft is present
+    let mut calls = 0usize;
+    let err = wait_for_clean_input_box(
+        "worker-a",
+        0,
+        0,
+        Duration::from_millis(5),
+        Duration::from_millis(5),
+        Duration::from_millis(1),
+        || {
+            calls += 1;
+            (None, drafting_screen.to_string())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls, 1, "must abort on sample 1 without sleeping or pasting");
+    assert_eq!(err.0, DeliveryStatus::BlockedByUserInput);
+    assert!(err.1.contains("未提交用户输入"));
+    assert!(err.1.contains("先别发，我在打字"));
+
+    // Case 2: Dual-sample anti-race — sample 1 is clean, user starts typing during the 250ms gap!
+    let mut race_calls = 0usize;
+    let race_err = wait_for_clean_input_box(
+        "worker-a",
+        0,
+        0,
+        Duration::from_millis(5),
+        Duration::from_millis(5),
+        Duration::from_millis(1),
+        || {
+            race_calls += 1;
+            if race_calls == 1 {
+                (None, clean_screen.to_string())
+            } else {
+                (None, drafting_screen.to_string())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(race_calls, 2, "must re-sample after gap and catch race draft");
+    assert_eq!(race_err.0, DeliveryStatus::BlockedByUserInput);
+
+    // Case 3: Wait while user finishes typing -> succeeds once two consecutive samples are clean
+    let mut wait_calls = 0usize;
+    let ok = wait_for_clean_input_box(
+        "worker-a",
+        0,
+        2,
+        Duration::from_millis(5),
+        Duration::from_millis(5),
+        Duration::from_millis(1),
+        || {
+            wait_calls += 1;
+            if wait_calls <= 2 {
+                (None, drafting_screen.to_string())
+            } else {
+                (None, clean_screen.to_string())
+            }
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(wait_calls, 4, "2 drafting samples + 2 consecutive clean samples");
+
+    // Case 4: Approval prompt takes priority over draft guard -> BlockedByApproval
+    let appr_err = wait_for_clean_input_box(
+        "worker-a",
+        0,
+        5,
+        Duration::from_millis(5),
+        Duration::from_millis(5),
+        Duration::from_millis(1),
+        || (None, approval_screen.to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(appr_err.0, DeliveryStatus::BlockedByApproval);
 }

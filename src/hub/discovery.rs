@@ -367,13 +367,75 @@ fn queued_regex() -> &'static Regex {
     })
 }
 
+fn prompt_placeholder_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)^(Ask Codex to do anything|Ask Codex anything|Auto mode:.*|Plan mode:.*|Type a message.*|Type your message.*|Type a prompt.*|Ask anything.*|Ask a follow-up.*|Try ".*"|Enter a prompt.*|Send a message.*|Write a message.*|Queue a (message|follow-up).*|Add a follow-up.*)$"#,
+        )
+        .expect("valid prompt placeholder regex")
+    })
+}
+
 fn prompt_empty_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?m)^\s*(❯|>|›)\s*(Ask Codex to do anything|Auto mode:.*|Plan mode:.*|Type a message.*|Ask anything.*|Try ".*")?\s*$"#,
+            r#"(?m)^\s*(❯|>|›)\s*(Ask Codex to do anything|Ask Codex anything|Auto mode:.*|Plan mode:.*|Type a message.*|Type your message.*|Type a prompt.*|Ask anything.*|Ask a follow-up.*|Try ".*"|Enter a prompt.*|Send a message.*|Write a message.*|Queue a (message|follow-up).*|Add a follow-up.*)?\s*$"#,
         )
         .expect("valid prompt_empty regex")
+    })
+}
+
+fn tui_footer_line_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(^\s*esc to (cancel|interrupt)\b|^\s*⏵⏵|bypass permissions|shift\+tab to cycle|←\s*for agents|\?\s*for shortcuts|tab to queue|\b\d+%\s*(context\s*)?left\b|^\s*●\s*(Swarm|Agent)\(|alt\+[a-z]\s+(board|dismiss)|↓ to manage|^\s*(gpt-\S+|o[134]-\S+|claude-\S+|gemini-\S+|codex\S*)(\s*·.*)?\s*$|^\s*(gpt-|o[134]-|claude\b|gemini\b|codex\b).*·|\|\s*git\s+\S+|\|\s*ctx\s+\d+%)",
+        )
+        .expect("valid tui footer regex")
+    })
+}
+
+fn is_input_box_divider(line: &str) -> bool {
+    let t = line.trim();
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() < 4 {
+        return false;
+    }
+    if chars
+        .iter()
+        .all(|c| matches!(c, '─' | '━' | '═' | '╌' | '╍' | '┄' | '┅' | '▔' | '▁'))
+    {
+        return true;
+    }
+    let first = chars[0];
+    let last = chars[chars.len() - 1];
+    matches!(
+        (first, last),
+        ('╭', '╮') | ('╰', '╯') | ('┌', '┐') | ('└', '┘')
+    ) && chars[1..chars.len() - 1]
+        .iter()
+        .all(|c| matches!(c, '─' | '━' | '═'))
+}
+
+fn strip_prompt_glyph(line: &str) -> Option<(char, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with(">>") {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if matches!(first, '❯' | '›' | '>') {
+        Some((first, chars.as_str()))
+    } else {
+        None
+    }
+}
+
+fn trim_prompt_whitespace(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{00a0}' | '\u{200b}' | '\u{feff}')
     })
 }
 
@@ -423,6 +485,113 @@ pub fn is_screen_queued(screen: &str) -> bool {
 pub fn is_screen_prompt_empty(screen: &str) -> bool {
     let tail = tail_non_empty_lines(screen, 14);
     prompt_empty_regex().is_match(&tail)
+}
+
+/// Detect whether the bottom terminal input box currently holds an unsubmitted user draft
+/// (e.g. partial Chinese/English typing, multi-line continuation, or a `[Pasted text ...]` pill)
+/// across Claude Code (`❯`), Antigravity (`>`), and Codex (`›`).
+///
+/// Returns `None` for all known empty input boxes (including NBSP `\u{00a0}` and gray
+/// placeholder text), approval prompts (handled separately by `is_screen_confirming`),
+/// and historical Markdown blockquotes (`> quote`) outside the active input box.
+pub fn detect_prompt_draft(screen: &str) -> Option<String> {
+    if is_screen_confirming(screen) {
+        return None;
+    }
+
+    let tail = tail_non_empty_lines(screen, 22);
+    let lines: Vec<&str> = tail.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    // Pass 1: Framed input box (Claude Code / Antigravity) — highest confidence.
+    // Scan bottom-up for a prompt line immediately below a horizontal box divider (`───` / `━━━`).
+    let mut located: Option<(usize, bool)> = None;
+    for idx in (1..lines.len()).rev() {
+        if strip_prompt_glyph(lines[idx]).is_some() && is_input_box_divider(lines[idx - 1]) {
+            located = Some((idx, true));
+            break;
+        }
+    }
+
+    // Pass 2: Unframed bottom prompt (Codex `›`, minimal/unframed Claude/AGY, shell `❯`).
+    if located.is_none() {
+        let start = lines.len().saturating_sub(10);
+        // Prefer dedicated TUI prompt glyphs (`❯` / `›`) over ASCII `>`
+        for idx in (start..lines.len()).rev() {
+            if let Some((glyph, _)) = strip_prompt_glyph(lines[idx])
+                && matches!(glyph, '❯' | '›')
+            {
+                located = Some((idx, false));
+                break;
+            }
+        }
+        // Fallback to unframed ASCII `>` only if it is not a Markdown blockquote in output
+        if located.is_none() {
+            for idx in (start..lines.len()).rev() {
+                if let Some(('>', _)) = strip_prompt_glyph(lines[idx]) {
+                    // Reject consecutive `>` lines (multi-line Markdown blockquote)
+                    if idx > 0 && lines[idx - 1].trim_start().starts_with('>') {
+                        continue;
+                    }
+                    // Reject if followed by non-indented conversation prose before any divider/footer
+                    let mut looks_like_blockquote = false;
+                    for &after in &lines[idx + 1..] {
+                        if is_input_box_divider(after) || tui_footer_line_regex().is_match(after) {
+                            break;
+                        }
+                        if after.starts_with("  ")
+                            || after.starts_with('\t')
+                            || paste_pill_regex().is_match(after)
+                        {
+                            continue;
+                        }
+                        looks_like_blockquote = true;
+                        break;
+                    }
+                    if !looks_like_blockquote {
+                        located = Some((idx, false));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let (prompt_idx, framed) = located?;
+    let (_, rest) = strip_prompt_glyph(lines[prompt_idx])?;
+    let first_body = trim_prompt_whitespace(rest);
+
+    let mut parts: Vec<String> = Vec::new();
+    if !first_body.is_empty() && !prompt_placeholder_regex().is_match(first_body) {
+        parts.push(first_body.to_string());
+    }
+
+    let has_bottom_divider = framed
+        && lines[prompt_idx + 1..]
+            .iter()
+            .take(10)
+            .any(|l| is_input_box_divider(l));
+
+    for &line in lines[prompt_idx + 1..].iter().take(8) {
+        if is_input_box_divider(line) {
+            break;
+        }
+        if !has_bottom_divider && tui_footer_line_regex().is_match(line) {
+            break;
+        }
+        let cont = trim_prompt_whitespace(line);
+        if !cont.is_empty() {
+            parts.push(cont.to_string());
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&parts.join("\n"), 160))
+    }
 }
 
 /// Inspect the input prompt area (bottom ~12 non-empty lines around `❯` / `>` / `›`)

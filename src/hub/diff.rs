@@ -1,5 +1,7 @@
 use crate::config::Config;
-use crate::hub::delivery::{DeliveryResult, DeliveryStatus, SendRequest, send_message};
+use crate::hub::delivery::{
+    DeliveryResult, DeliveryStatus, SendRequest, default_wait_typing_secs, send_message,
+};
 use crate::hub::discovery::{discover_blocks, truncate_chars};
 use crate::hub::orchestration::{MailSendRequest, MailSendResult, mail_send};
 use crate::hub::store::HubStore;
@@ -644,6 +646,7 @@ pub fn diff_send_batch(
                 message: prompt.clone(),
                 session: req.session.clone(),
                 wait_approval_secs: 0,
+                wait_typing_secs: default_wait_typing_secs(),
                 force: false,
                 timeout_secs: None,
             },

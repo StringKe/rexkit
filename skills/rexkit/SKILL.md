@@ -46,9 +46,10 @@ description: 使用 rexkit 统一打开终端路径、在 Rex 窗格内嵌或独
 1. 创建命名空间：`hub_run_create`；拆分带依赖的任务图：`hub_task_create`（传入 `depends_on`）。
 2. 为 `ready` 任务派发隔离 Worker：`hub_worker_start`（`worktree_mode: "new"` 自动建 worktree 并注入标准回报 Preamble）。
 3. 消费进度与阻塞：`hub_mail_check`（FIFO 消费）+ `hub_gate_list` + `hub_patrol`；遇到阻塞提问时调用 `hub_gate_resolve` 解锁下游任务；遇到命令确认框卡住时，先用 `hub_approvals` 查看提取的完整命令与安全评级（`safe_whitelist` / `needs_review` / `high_risk_blocked`），确认安全后调 `hub_approve` 放行，或调 `hub_deny` 取消并附替代命令建议（高危命令默认硬拦截，绝不盲放）。
-4. **减少 Bash 确认弹窗（POSIX 优先）**：发给 Bash 工具的命令避免使用 zsh 专有展开语法（如 `${(f)"$(...)"}`、`(${...})`、多层嵌套 `eval`），优先用标准 POSIX 管道、`while IFS= read -r` 或拆步执行，避免触发 Claude Code Bash 解析器保守确认弹窗。
-5. Worker 完成后必须携带 `task_id` 与 `dispatch_id` 调 `hub_worker_done`（防旧重试错结新任务）；确认结果后调 `hub_worker_release` 归档输出并释放窗格，后续随时可 `hub_worker_read` 查阅。
-6. 审阅改动用 `hub_diff_review` 留行级批注，再 `hub_diff_send_batch` 一次性打包回传给目标 Agent 修订。
+4. **用户输入草稿保护**：发消息（`hub_send` / `hub_dispatch`）若返回 `blocked_by_user_input`，表示用户正在目标输入框打字，**不要强行传 `--force` 覆盖混发**，请礼貌等待用户发出后再重试，或改用持久化邮箱 `hub_mail_send` 投递。
+5. **减少 Bash 确认弹窗（POSIX 优先）**：发给 Bash 工具的命令避免使用 zsh 专有展开语法（如 `${(f)"$(...)"}`、`(${...})`、多层嵌套 `eval`），优先用标准 POSIX 管道、`while IFS= read -r` 或拆步执行，避免触发 Claude Code Bash 解析器保守确认弹窗。
+6. Worker 完成后必须携带 `task_id` 与 `dispatch_id` 调 `hub_worker_done`（防旧重试错结新任务）；确认结果后调 `hub_worker_release` 归档输出并释放窗格，后续随时可 `hub_worker_read` 查阅。
+7. 审阅改动用 `hub_diff_review` 留行级批注，再 `hub_diff_send_batch` 一次性打包回传给目标 Agent 修订。
 
 ## 标准接入与自检
 

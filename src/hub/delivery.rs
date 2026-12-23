@@ -1,7 +1,8 @@
 use crate::config::Config;
 use crate::hub::discovery::{
-    ConversationState, OscStatus, classify_state, has_unsubmitted_input_in_prompt, is_screen_busy,
-    is_screen_confirming, is_screen_prompt_empty, is_screen_queued, tail_non_empty_lines,
+    ConversationState, OscStatus, classify_state, detect_prompt_draft,
+    has_unsubmitted_input_in_prompt, is_screen_busy, is_screen_confirming, is_screen_prompt_empty,
+    is_screen_queued, tail_non_empty_lines, truncate_chars,
 };
 use crate::rex_client::{FlatBlock, RexClient};
 use anyhow::{Context, Result, anyhow};
@@ -12,12 +13,17 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub fn default_wait_typing_secs() -> u64 {
+    15
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
     Delivered,
     Queued,
     BlockedByApproval,
+    BlockedByUserInput,
     Timeout,
     NotFound,
 }
@@ -31,7 +37,11 @@ pub struct SendRequest {
     /// `0` refuses to send immediately (`BlockedByApproval`) to prevent mis-clicking.
     #[serde(default)]
     pub wait_approval_secs: u64,
-    /// When `true`, bypasses confirmation-box refusal (use with caution).
+    /// Seconds to wait if the target input box currently has an unsubmitted user draft.
+    /// Defaults to `15`; `0` aborts immediately (`BlockedByUserInput`) without pasting or pressing Enter.
+    #[serde(default = "default_wait_typing_secs")]
+    pub wait_typing_secs: u64,
+    /// When `true`, bypasses confirmation-box and user-draft refusal (use with caution).
     #[serde(default)]
     pub force: bool,
     /// Receipt verification timeout per submit cycle (defaults to `config.hub.deliver_timeout_secs`).
@@ -67,6 +77,8 @@ pub struct DispatchRequest {
     pub reply_file: Option<PathBuf>,
     #[serde(default)]
     pub wait_approval_secs: u64,
+    #[serde(default = "default_wait_typing_secs")]
+    pub wait_typing_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,7 +357,91 @@ pub fn evaluate_delivery_poll(
     None
 }
 
+/// Pre-send safety gate protecting both confirmation prompts and unsubmitted user drafts,
+/// with dual-sample anti-race confirmation (`dual_sample_gap`, 250ms in production) so an agent
+/// never pastes into a human's half-typed input and presses Enter.
+pub fn wait_for_clean_input_box<F>(
+    label: &str,
+    wait_approval_secs: u64,
+    wait_typing_secs: u64,
+    approval_poll: Duration,
+    typing_poll: Duration,
+    dual_sample_gap: Duration,
+    mut sample_fn: F,
+) -> std::result::Result<(Option<OscStatus>, String), (DeliveryStatus, String)>
+where
+    F: FnMut() -> (Option<OscStatus>, String),
+{
+    let approval_deadline = Instant::now() + Duration::from_secs(wait_approval_secs);
+    let typing_deadline = Instant::now() + Duration::from_secs(wait_typing_secs);
+
+    let format_draft_abort = |draft: &str| {
+        let preview = truncate_chars(draft, 60);
+        format!(
+            "目标输入框中有未提交用户输入（「{preview}」），已中止发送以避免混发；请稍后重试或改用 hub mail send"
+        )
+    };
+    let format_approval_abort = || {
+        format!(
+            "target `{label}` is awaiting confirmation/approval; refused to send to avoid selecting a prompt option"
+        )
+    };
+
+    loop {
+        // Sample 1
+        let (osc1, screen1) = sample_fn();
+        if is_awaiting_approval(osc1.as_ref(), &screen1) {
+            if wait_approval_secs == 0 || Instant::now() >= approval_deadline {
+                return Err((DeliveryStatus::BlockedByApproval, format_approval_abort()));
+            }
+            let remaining = approval_deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(approval_poll));
+            continue;
+        }
+        if let Some(draft) = detect_prompt_draft(&screen1) {
+            if wait_typing_secs == 0 || Instant::now() >= typing_deadline {
+                return Err((
+                    DeliveryStatus::BlockedByUserInput,
+                    format_draft_abort(&draft),
+                ));
+            }
+            let remaining = typing_deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(typing_poll));
+            continue;
+        }
+
+        // Dual-sample anti-race verification: pause briefly and re-verify input box is still clean
+        if !dual_sample_gap.is_zero() {
+            thread::sleep(dual_sample_gap);
+        }
+        let (osc2, screen2) = sample_fn();
+        if is_awaiting_approval(osc2.as_ref(), &screen2) {
+            if wait_approval_secs == 0 || Instant::now() >= approval_deadline {
+                return Err((DeliveryStatus::BlockedByApproval, format_approval_abort()));
+            }
+            let remaining = approval_deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(approval_poll));
+            continue;
+        }
+        if let Some(draft2) = detect_prompt_draft(&screen2) {
+            if wait_typing_secs == 0 || Instant::now() >= typing_deadline {
+                return Err((
+                    DeliveryStatus::BlockedByUserInput,
+                    format_draft_abort(&draft2),
+                ));
+            }
+            let remaining = typing_deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(typing_poll));
+            continue;
+        }
+
+        // Both consecutive samples confirmed clean; return Sample 2 directly to minimize race gap
+        return Ok((osc2, screen2));
+    }
+}
+
 /// Reliably deliver a message to a Rex terminal block with confirmation-box protection,
+/// unsubmitted user-draft hard protection (dual-sample anti-race),
 /// two-phase `paste -> settle -> enter` submission, and busy-safe multi-signal receipt verification.
 pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<DeliveryResult> {
     if req.message.trim().is_empty() {
@@ -373,34 +469,35 @@ pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<
         block.block_label.clone()
     };
 
-    // 1. Confirmation box protection (wait up to `wait_approval_secs`, or refuse unless `force`)
-    if !req.force {
-        let approval_deadline = Instant::now() + Duration::from_secs(req.wait_approval_secs);
-        loop {
-            let (osc, screen) = read_live_osc_and_screen(rex, &sid, &bid);
-            if !is_awaiting_approval(osc.as_ref(), &screen) {
-                break;
-            }
-            if req.wait_approval_secs == 0 || Instant::now() >= approval_deadline {
+    // 1. Pre-send hard protection (approval box + user input draft + 250ms dual-sample anti-race)
+    let (pre_osc, pre_screen) = if req.force {
+        read_live_osc_and_screen(rex, &sid, &bid)
+    } else {
+        match wait_for_clean_input_box(
+            &label,
+            req.wait_approval_secs,
+            req.wait_typing_secs,
+            Duration::from_secs(3),
+            Duration::from_millis(1500),
+            Duration::from_millis(250),
+            || read_live_osc_and_screen(rex, &sid, &bid),
+        ) {
+            Ok(snapshot) => snapshot,
+            Err((status, message)) => {
                 return Ok(DeliveryResult {
-                    status: DeliveryStatus::BlockedByApproval,
+                    status,
                     target: req.target.clone(),
                     session_id: Some(sid),
                     block_id: Some(bid),
                     label: Some(label.clone()),
                     attempts: 0,
-                    message: format!(
-                        "target `{label}` is awaiting confirmation/approval; refused to send to avoid selecting a prompt option"
-                    ),
+                    message,
                     delivered_text: None,
                 });
             }
-            thread::sleep(Duration::from_secs(3));
         }
-    }
+    };
 
-    // Snapshot pre-submit state
-    let (pre_osc, pre_screen) = read_live_osc_and_screen(rex, &sid, &bid);
     let was_busy = is_working_signal(pre_osc.as_ref(), &pre_screen);
 
     // 2. Two-phase submit: paste -> adaptive settle -> capture post-paste -> enter
@@ -529,6 +626,7 @@ pub fn dispatch_task(
         message: prompt_text.clone(),
         session: req.session.clone(),
         wait_approval_secs: req.wait_approval_secs,
+        wait_typing_secs: req.wait_typing_secs,
         force: false,
         timeout_secs: None,
     };

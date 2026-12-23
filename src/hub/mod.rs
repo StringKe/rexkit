@@ -30,7 +30,7 @@ pub use approval::{
 pub use daemon::{DaemonOptions, WaitEventsRequest, WaitEventsResult};
 pub use delivery::{
     DeliveryResult, DeliveryStatus, DispatchRequest, DispatchResult, SendRequest,
-    build_dispatch_prompt, derive_reply_path,
+    build_dispatch_prompt, default_wait_typing_secs, derive_reply_path,
 };
 pub use diff::{
     DiffAgentTarget, DiffAnnotateAddRequest, DiffAnnotation, DiffFile, DiffHunk, DiffLine,
@@ -39,7 +39,7 @@ pub use diff::{
 };
 pub use discovery::{
     ConversationState, ConversationSummary, Engine, GitMetadata, OscStatus, TriageBucket,
-    TriageCounts, classify_state, classify_triage, collect_git_metadata,
+    TriageCounts, classify_state, classify_triage, collect_git_metadata, detect_prompt_draft,
 };
 pub use history::{
     HistoryEntry, HistoryResumeRequest, HistorySearchRequest, HistorySearchResponse,

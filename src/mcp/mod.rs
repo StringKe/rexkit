@@ -829,7 +829,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hub_send",
-            "description": "向指定 Rex 对话原子发送消息（paste + enter），带确认框保护与投递回执校验。",
+            "description": "向指定 Rex 对话原子发送消息（paste + enter），带确认框保护、用户输入草稿防混发保护与投递回执校验。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -837,7 +837,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "message": { "type": "string", "description": "要发送的消息正文" },
                     "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
                     "wait_approval_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "若目标在等待确认框，最多等待秒数" },
-                    "force": { "type": "boolean", "description": "跳过确认框保护强制投递（谨慎使用）" },
+                    "wait_typing_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "若目标输入框存在用户未提交草稿，最多礼貌等待秒数（默认 15）" },
+                    "force": { "type": "boolean", "description": "跳过确认框与草稿保护强制投递（谨慎使用）" },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "投递回执等待超时秒数" }
                 },
                 "required": ["target", "message"],
@@ -857,7 +858,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
                     "swarm": { "type": "boolean", "description": "是否自动添加 /swarm 前缀" },
                     "reply_file": { "type": "string", "description": "可选回报文件路径（默认 <task_file>.reply.md）" },
-                    "wait_approval_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "遇到确认框时最多等待秒数" }
+                    "wait_approval_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "遇到确认框时最多等待秒数" },
+                    "wait_typing_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "遇到用户未提交草稿时最多礼貌等待秒数（默认 15）" }
                 },
                 "required": ["target"],
                 "additionalProperties": false
@@ -1591,6 +1593,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 message: req_str(args, "message")?,
                 session: opt_str(args, "session"),
                 wait_approval_secs: opt_u64(args, "wait_approval_secs").unwrap_or(0),
+                wait_typing_secs: opt_u64(args, "wait_typing_secs").unwrap_or(15),
                 force: opt_bool(args, "force").unwrap_or(false),
                 timeout_secs: opt_u64(args, "timeout_secs"),
             };
@@ -1607,6 +1610,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 swarm: opt_bool(args, "swarm").unwrap_or(false),
                 reply_file: opt_str(args, "reply_file").map(PathBuf::from),
                 wait_approval_secs: opt_u64(args, "wait_approval_secs").unwrap_or(0),
+                wait_typing_secs: opt_u64(args, "wait_typing_secs").unwrap_or(15),
             };
             Ok(serde_json::to_value(svc.dispatch(req)?)?)
         }
