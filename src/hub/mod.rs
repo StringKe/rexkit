@@ -308,9 +308,10 @@ impl HubService {
         let discovered = discovery::discover_blocks(&self.rex, session_filter, &self.config.hub.approval)?;
 
         let open_files_by_pid = if enrich_sessions {
+            // Skip `lsof` for Claude blocks that already have a direct `--resume <uuid>` session ID!
             let pids: Vec<u32> = discovered
                 .iter()
-                .filter(|d| d.engine.is_ai_agent())
+                .filter(|d| needs_lsof_for_session(d))
                 .flat_map(|d| {
                     let mut p = d.candidate_pids.clone();
                     if let Some(main_pid) = d.pid
@@ -344,75 +345,48 @@ impl HubService {
             )
         };
 
+        // Parse session logs concurrently (fast Head+Tail window + in-process cache)
+        let parsed_list: Vec<Option<ParsedSession>> = if enrich_sessions {
+            let log_roots = &self.log_roots;
+            let open_ref = &open_files_by_pid;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = discovered
+                    .iter()
+                    .map(|summary| {
+                        scope.spawn(move || {
+                            if summary.engine.is_ai_agent() {
+                                sessions::resolve_and_parse_session(
+                                    summary,
+                                    log_roots,
+                                    open_ref,
+                                    exclude_prefixes,
+                                )
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().ok().flatten())
+                    .collect()
+            })
+        } else {
+            vec![None; discovered.len()]
+        };
+
         let mut summaries = Vec::with_capacity(discovered.len());
         let mut with_parsed = Vec::with_capacity(discovered.len());
 
-        for mut summary in discovered {
-            let parsed = if enrich_sessions && summary.engine.is_ai_agent() {
-                sessions::resolve_and_parse_session(
-                    &summary,
-                    &self.log_roots,
-                    &open_files_by_pid,
-                    exclude_prefixes,
-                )
-            } else {
-                None
-            };
-
-            if let Some(ref p) = parsed {
-                summary.session_file = Some(p.session_file.to_string_lossy().into_owned());
-                if summary.model.is_none() {
-                    summary.model = p.model.clone();
-                }
-                if let Some(last_u) = p.user_messages.last() {
-                    summary.last_user_message = Some(discovery::truncate_chars(&last_u.text, 160));
-                    if !last_u.timestamp.is_empty()
-                        && last_u.timestamp.as_str() >= patrol_since.as_str()
-                    {
-                        summary.has_new_intervention = true;
-                    }
-                }
-                if let Some(last_a) = p.turns.iter().rev().find(|t| t.role == "assistant") {
-                    summary.last_assistant_summary =
-                        Some(discovery::truncate_chars(&last_a.text, 200));
-                }
-                if let Some(ref ts) = p.last_activity_at {
-                    let replace = summary
-                        .last_activity_at
-                        .as_deref()
-                        .map(|cur| ts.as_str() > cur)
-                        .unwrap_or(true);
-                    if replace {
-                        summary.last_activity_at = Some(ts.clone());
-                    }
-                }
-            }
-
-            // Attach worktree checkpoint by matching cwd or git repo_root
-            if let Some(ref cwd) = summary.cwd {
-                let norm_cwd = worktree::normalize_path_key(Path::new(cwd));
-                if let Some(cp) = checkpoints.get(&norm_cwd) {
-                    summary.checkpoint = Some(cp.clone());
-                } else if let Some(ref g) = summary.git {
-                    let norm_root = worktree::normalize_path_key(Path::new(&g.repo_root));
-                    if let Some(cp) = checkpoints.get(&norm_root) {
-                        summary.checkpoint = Some(cp.clone());
-                    }
-                }
-            }
-
-            // Attach active orchestration task/note/gates/mail
-            if let Some(octx) = orch_contexts.get(&summary.block_id) {
-                summary.active_task_id = octx.task_id.clone();
-                summary.active_task_title = octx.task_title.clone();
-                summary.task_note = octx.task_note.clone();
-                summary.open_gates_count = octx.open_gates_count;
-                summary.unread_mail_count = octx.unread_mail_count;
-            }
-
-            // Recompute final 4-bucket triage with all enriched signals
-            summary.triage = classify_triage(&summary);
-
+        for (mut summary, parsed) in discovered.into_iter().zip(parsed_list.into_iter()) {
+            apply_enrichment(
+                &mut summary,
+                parsed.as_ref(),
+                &checkpoints,
+                &orch_contexts,
+                &patrol_since,
+            );
             summaries.push(summary.clone());
             with_parsed.push((summary, parsed));
         }
@@ -472,14 +446,74 @@ impl HubService {
     }
 
     pub fn inspect(&self, req: InspectRequest) -> Result<InspectResponse> {
-        let block = delivery::resolve_target_block(&self.rex, &req.target, req.session.as_deref())?
+        // Resolve ONLY the single target block (never probe unrelated blocks in the session!)
+        let mut all_blocks = self.rex.list_all_blocks()?;
+        if let Some(sf) = req.session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            all_blocks.retain(|b| b.session_id == sf || b.session_label == sf);
+        }
+        let block = delivery::resolve_target_from_list(&all_blocks, &req.target)?
             .ok_or_else(|| anyhow!("conversation not found: `{}`", req.target))?;
+        let is_grouped = all_blocks
+            .iter()
+            .filter(|b| b.window_id == block.window_id)
+            .count()
+            > 1;
 
-        let (_, with_parsed) = self.discover_enriched(Some(&block.session_id), true, &[])?;
-        let (conv, parsed) = with_parsed
-            .into_iter()
-            .find(|(c, _)| c.block_id == block.block_id)
-            .ok_or_else(|| anyhow!("failed to inspect block `{}`", block.block_id))?;
+        let mut conv = discovery::probe_single_conversation(
+            &self.rex,
+            &block,
+            is_grouped,
+            &self.config.hub.approval,
+        );
+
+        let open_files_by_pid = if needs_lsof_for_session(&conv) {
+            let mut pids = conv.candidate_pids.clone();
+            if let Some(main_pid) = conv.pid
+                && !pids.contains(&main_pid)
+            {
+                pids.push(main_pid);
+            }
+            sessions::collect_open_files_for_pids(&pids)
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        let full_scan = req.depth == InspectDepth::Errors;
+        let parsed = if conv.engine.is_ai_agent() {
+            sessions::resolve_and_parse_session_with_mode(
+                &conv,
+                &self.log_roots,
+                &open_files_by_pid,
+                &[],
+                full_scan,
+            )
+        } else {
+            None
+        };
+
+        let (checkpoints, orch_contexts, patrol_since) = if let Ok(store) = self.open_store() {
+            let cps = worktree::list_all_checkpoints(&store).unwrap_or_default();
+            let octx = orchestration::load_active_block_orch_contexts(&store);
+            let cursor = store
+                .get_cursor("patrol")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| (Utc::now() - Duration::minutes(30)).to_rfc3339());
+            (cps, octx, cursor)
+        } else {
+            (
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+                (Utc::now() - Duration::minutes(30)).to_rfc3339(),
+            )
+        };
+        apply_enrichment(
+            &mut conv,
+            parsed.as_ref(),
+            &checkpoints,
+            &orch_contexts,
+            &patrol_since,
+        );
 
         let raw_screen = match req.depth {
             InspectDepth::RawScreen | InspectDepth::Errors => {
@@ -931,6 +965,58 @@ impl HubService {
     // Native Dashboard Snapshot (TUI & WKWebView)
     // -----------------------------------------------------------------------
 
+    /// Instant (<5ms) SQLite-only cached dashboard snapshot for zero-latency first-frame rendering.
+    pub fn cached_dashboard_snapshot(&self, session: Option<&str>) -> Result<DashboardSnapshot> {
+        let store = self.open_store()?;
+        let mut conversations = store.list_cached_conversations()?;
+        if let Some(sf) = session.map(str::trim).filter(|s| !s.is_empty()) {
+            conversations.retain(|c| c.session_id == sf || c.session_label == sf);
+        }
+        conversations.sort_by(|a, b| {
+            b.triage
+                .priority_rank()
+                .cmp(&a.triage.priority_rank())
+                .then_with(|| b.state.priority_rank().cmp(&a.state.priority_rank()))
+                .then_with(|| a.engine.sort_rank().cmp(&b.engine.sort_rank()))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+
+        let counts = StateCounts::from_conversations(&conversations);
+        let triage_counts = TriageCounts::from_conversations(&conversations);
+        let mut by_engine: BTreeMap<String, usize> = BTreeMap::new();
+        for c in &conversations {
+            *by_engine.entry(c.engine.as_str().to_string()).or_insert(0) += 1;
+        }
+        let awaiting_approval = conversations
+            .iter()
+            .filter(|c| c.state == ConversationState::AwaitingApproval)
+            .cloned()
+            .collect();
+        let errors = conversations
+            .iter()
+            .filter(|c| c.state == ConversationState::Error)
+            .cloned()
+            .collect();
+        let recent_events = store.recent_events(30, None).unwrap_or_default();
+        let runs_summary = orchestration::run_list(&store).unwrap_or_default();
+        let open_gates = orchestration::gate_list(&store, None, true).unwrap_or_default();
+
+        Ok(DashboardSnapshot {
+            generated_at: Utc::now().to_rfc3339(),
+            total: conversations.len(),
+            counts,
+            triage_counts,
+            by_engine,
+            conversations,
+            awaiting_approval,
+            errors,
+            recent_interventions: Vec::new(),
+            recent_events,
+            runs_summary,
+            open_gates,
+        })
+    }
+
     pub fn dashboard_snapshot(&self) -> Result<DashboardSnapshot> {
         self.dashboard_snapshot_for_session(None)
     }
@@ -1005,6 +1091,70 @@ impl HubService {
             open_gates,
         })
     }
+}
+
+fn needs_lsof_for_session(conv: &ConversationSummary) -> bool {
+    match conv.engine {
+        Engine::Agy | Engine::Codex => true,
+        Engine::Claude => conv.resume_session_id.is_none(),
+        _ => false,
+    }
+}
+
+fn apply_enrichment(
+    summary: &mut ConversationSummary,
+    parsed: Option<&ParsedSession>,
+    checkpoints: &std::collections::HashMap<String, WorktreeCheckpoint>,
+    orch_contexts: &std::collections::HashMap<String, orchestration::ActiveBlockOrchContext>,
+    patrol_since: &str,
+) {
+    if let Some(p) = parsed {
+        summary.session_file = Some(p.session_file.to_string_lossy().into_owned());
+        if summary.model.is_none() {
+            summary.model = p.model.clone();
+        }
+        if let Some(last_u) = p.user_messages.last() {
+            summary.last_user_message = Some(discovery::truncate_chars(&last_u.text, 160));
+            if !last_u.timestamp.is_empty() && last_u.timestamp.as_str() >= patrol_since {
+                summary.has_new_intervention = true;
+            }
+        }
+        if let Some(last_a) = p.turns.iter().rev().find(|t| t.role == "assistant") {
+            summary.last_assistant_summary = Some(discovery::truncate_chars(&last_a.text, 200));
+        }
+        if let Some(ref ts) = p.last_activity_at {
+            let replace = summary
+                .last_activity_at
+                .as_deref()
+                .map(|cur| ts.as_str() > cur)
+                .unwrap_or(true);
+            if replace {
+                summary.last_activity_at = Some(ts.clone());
+            }
+        }
+    }
+
+    if let Some(ref cwd) = summary.cwd {
+        let norm_cwd = worktree::normalize_path_key(Path::new(cwd));
+        if let Some(cp) = checkpoints.get(&norm_cwd) {
+            summary.checkpoint = Some(cp.clone());
+        } else if let Some(ref g) = summary.git {
+            let norm_root = worktree::normalize_path_key(Path::new(&g.repo_root));
+            if let Some(cp) = checkpoints.get(&norm_root) {
+                summary.checkpoint = Some(cp.clone());
+            }
+        }
+    }
+
+    if let Some(octx) = orch_contexts.get(&summary.block_id) {
+        summary.active_task_id = octx.task_id.clone();
+        summary.active_task_title = octx.task_title.clone();
+        summary.task_note = octx.task_note.clone();
+        summary.open_gates_count = octx.open_gates_count;
+        summary.unread_mail_count = octx.unread_mail_count;
+    }
+
+    summary.triage = classify_triage(summary);
 }
 
 fn is_same_block(a: &str, b: &str) -> bool {

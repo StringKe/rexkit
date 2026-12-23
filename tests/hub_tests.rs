@@ -1896,3 +1896,106 @@ fn worker_preamble_is_natural_and_avoids_prompt_injection_keywords() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 16. Large (>2MB) JSONL Head+Tail Sliding Window & In-Process Cache
+// ---------------------------------------------------------------------------
+
+#[test]
+fn large_jsonl_uses_head_tail_window_preserving_goal_latest_conclusion_and_active_errors() {
+    use rexkit::hub::sessions::parse_claude_jsonl_with_mode;
+    use std::io::Write;
+    use std::time::Instant;
+
+    let dir = TempDir::new().unwrap();
+    let big_file = dir.path().join("big-session.jsonl");
+    {
+        let mut f = fs::File::create(&big_file).unwrap();
+        // Head: session metadata + original user goal + an old early tool error
+        writeln!(
+            f,
+            r#"{{"type":"user","isMeta":false,"timestamp":"2026-05-03T08:00:00Z","sessionId":"big-session","cwd":"/tmp/big-repo","agentName":"big-worker","message":{{"role":"user","content":"Initial goal: optimize hub dashboard startup latency"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","isMeta":false,"timestamp":"2026-05-03T08:00:10Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"old1","is_error":true,"content":"Exit code 1: ancient head error"}}]}}}}"#
+        )
+        .unwrap();
+
+        // Middle filler (~4.1 MiB) with an intermediate historical error at ~1.0 MiB (strictly in skipped gap between 128 KiB head and 2 MiB tail)
+        let padding = "x".repeat(4000);
+        for i in 0..1000 {
+            if i == 250 {
+                writeln!(
+                    f,
+                    r#"{{"type":"user","isMeta":false,"timestamp":"2026-05-03T09:00:00Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"mid1","is_error":true,"content":"Exit code 1: middle skipped historical error"}}]}}}}"#
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    f,
+                    r#"{{"type":"assistant","timestamp":"2026-05-03T09:00:01Z","message":{{"model":"claude-opus-4-6","content":[{{"type":"text","text":"middle turn {i} {padding}"}}]}}}}"#
+                )
+                .unwrap();
+            }
+        }
+
+        // Tail: latest assistant conclusion + latest unrecovered tool error
+        writeln!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-05-03T10:00:00Z","message":{{"model":"claude-opus-4-6","content":[{{"type":"text","text":"Implemented Head+Tail window and committed commit 1a2b3c4d."}}]}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","isMeta":false,"timestamp":"2026-05-03T10:01:00Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"tail1","is_error":true,"content":"Exit code 1: latest tail unrecovered error"}}]}}}}"#
+        )
+        .unwrap();
+    }
+
+    let file_len = fs::metadata(&big_file).unwrap().len();
+    assert!(file_len > 3 * 1024 * 1024, "test fixture must be > 3MB (got {file_len})");
+
+    // Fast Head+Tail parse: preserves head goal + tail conclusion + ONLY tail active error
+    let parsed_fast = parse_claude_jsonl(&big_file, "big-worker", Some("block:big"), &[]).unwrap();
+    assert_eq!(parsed_fast.session_id.as_deref(), Some("big-session"));
+    assert_eq!(parsed_fast.cwd.as_deref(), Some("/tmp/big-repo"));
+    assert!(
+        parsed_fast
+            .current_goal
+            .as_deref()
+            .unwrap()
+            .contains("optimize hub dashboard startup latency")
+    );
+    assert!(parsed_fast.detected_commits.contains(&"1a2b3c4d".to_string()));
+    assert_eq!(parsed_fast.active_errors.len(), 1);
+    assert!(parsed_fast.active_errors[0].contains("latest tail unrecovered error"));
+    assert!(
+        !parsed_fast
+            .errors
+            .iter()
+            .any(|e| e.contains("middle skipped historical error")),
+        "fast Head+Tail window must skip middle filler"
+    );
+
+    // Second call hits in-process `(path, len, mtime)` cache cleanly and fast
+    let t0 = Instant::now();
+    let parsed_cached = parse_claude_jsonl(&big_file, "big-worker", Some("block:big"), &[]).unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(parsed_cached.current_goal, parsed_fast.current_goal);
+    assert!(elapsed_ms < 50, "in-process cache hit should be <50ms, took {elapsed_ms}ms");
+
+    // Explicit `full_scan = true` (used by InspectDepth::Errors) still sees middle historical error
+    let parsed_full =
+        parse_claude_jsonl_with_mode(&big_file, "big-worker", Some("block:big"), &[], true)
+            .unwrap();
+    assert!(
+        parsed_full
+            .errors
+            .iter()
+            .any(|e| e.contains("middle skipped historical error"))
+    );
+    assert_eq!(parsed_full.active_errors.len(), 1);
+    assert!(parsed_full.active_errors[0].contains("latest tail unrecovered error"));
+}

@@ -857,19 +857,35 @@ pub fn collect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
     if !cwd.exists() {
         return None;
     }
-    let cwd_str = cwd.to_string_lossy();
-    let out = Command::new("git")
-        .args([
-            "-C",
-            &cwd_str,
-            "rev-parse",
-            "--show-toplevel",
-            "--git-dir",
-            "--git-common-dir",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let cwd_str = cwd.to_string_lossy().into_owned();
+
+    // Run `rev-parse` and `status --porcelain=v2 --branch` in parallel (2 git spawns instead of 4 sequential!)
+    let (rev_out, status_out) = std::thread::scope(|s| {
+        let h_rev = s.spawn(|| {
+            Command::new("git")
+                .args([
+                    "-C",
+                    &cwd_str,
+                    "rev-parse",
+                    "--show-toplevel",
+                    "--git-dir",
+                    "--git-common-dir",
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .ok()
+        });
+        let h_st = s.spawn(|| {
+            Command::new("git")
+                .args(["-C", &cwd_str, "status", "--porcelain=v2", "--branch"])
+                .stdin(Stdio::null())
+                .output()
+                .ok()
+        });
+        (h_rev.join().ok().flatten(), h_st.join().ok().flatten())
+    });
+
+    let out = rev_out?;
     if !out.status.success() {
         return None;
     }
@@ -888,37 +904,29 @@ pub fn collect_git_metadata(cwd: &Path) -> Option<GitMetadata> {
         None
     };
 
-    let branch = Command::new("git")
-        .args(["-C", &cwd_str, "branch", "--show-current"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|b| !b.is_empty());
+    let mut branch: Option<String> = None;
+    let mut head_short_sha: Option<String> = None;
+    let mut dirty_count: usize = 0;
 
-    let head_short_sha = Command::new("git")
-        .args(["-C", &cwd_str, "rev-parse", "--short", "HEAD"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let dirty_count = Command::new("git")
-        .args(["-C", &cwd_str, "status", "--porcelain"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .count()
-        })
-        .unwrap_or(0);
+    if let Some(st) = status_out
+        && st.status.success()
+    {
+        for line in String::from_utf8_lossy(&st.stdout).lines() {
+            if let Some(rest) = line.strip_prefix("# branch.oid ") {
+                let oid = rest.trim();
+                if !oid.is_empty() && oid != "(initial)" {
+                    head_short_sha = Some(oid.chars().take(7).collect());
+                }
+            } else if let Some(rest) = line.strip_prefix("# branch.head ") {
+                let head = rest.trim();
+                if !head.is_empty() && head != "(detached)" {
+                    branch = Some(head.to_string());
+                }
+            } else if !line.starts_with('#') && !line.trim().is_empty() {
+                dirty_count += 1;
+            }
+        }
+    }
 
     Some(GitMetadata {
         repo_root,
@@ -1098,6 +1106,104 @@ pub(crate) fn discover_blocks(
     Ok(out)
 }
 
+/// Targeted single-block probe used by `HubService::inspect()` so inspecting 1 conversation
+/// never scans or probes any other unrelated blocks in the session.
+pub(crate) fn probe_single_conversation(
+    rex: &RexClient,
+    flat: &FlatBlock,
+    is_grouped: bool,
+    approval_cfg: &ApprovalConfig,
+) -> ConversationSummary {
+    let (_, proc, osc, resume_records, title, pwd, screen_tail) =
+        probe_single_block(rex, flat).unwrap_or_else(|| {
+            (
+                flat.clone(),
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                String::new(),
+            )
+        });
+
+    let cwd = extract_best_cwd(proc.as_ref(), pwd.as_deref());
+    let git = cwd
+        .as_deref()
+        .and_then(|c| collect_git_metadata(Path::new(c)));
+    let (engine, pid, process_name, candidate_pids) = detect_engine_from_signals(
+        proc.as_ref(),
+        osc.as_ref(),
+        &resume_records,
+        title.as_deref(),
+        &screen_tail,
+    );
+    let (state, state_reason) = classify_state(osc.as_ref(), &screen_tail, engine);
+    let resume_session_id = extract_resume_session_id(&resume_records);
+    let label = if flat.block_label.trim().is_empty() {
+        flat.window_label.clone()
+    } else {
+        flat.block_label.clone()
+    };
+    let effective_grouped =
+        is_grouped || (!flat.window_label.is_empty() && flat.window_label != label);
+    let screen_tail_hint = {
+        let t = tail_non_empty_lines(&screen_tail, 4);
+        if t.is_empty() {
+            None
+        } else {
+            Some(truncate_chars(&t, 280))
+        }
+    };
+    let last_activity_at = osc.as_ref().and_then(|o| o.updated_at.clone());
+    let approval_prompt = if state == ConversationState::AwaitingApproval {
+        extract_approval_prompt(&screen_tail, approval_cfg)
+    } else {
+        None
+    };
+
+    let mut item = ConversationSummary {
+        session_id: flat.session_id.clone(),
+        session_label: flat.session_label.clone(),
+        window_id: flat.window_id.clone(),
+        window_label: flat.window_label.clone(),
+        block_id: flat.block_id.clone(),
+        label,
+        flavor: flat.flavor.clone(),
+        is_grouped: effective_grouped,
+        is_active_window: flat.is_active_window,
+        is_focused: flat.is_focused,
+        engine,
+        state,
+        state_reason,
+        triage: TriageBucket::Idle,
+        pid,
+        candidate_pids,
+        process_name,
+        cwd,
+        terminal_title: title,
+        osc_status: osc,
+        resume_session_id,
+        session_file: None,
+        git,
+        model: None,
+        last_user_message: None,
+        last_assistant_summary: None,
+        last_activity_at,
+        screen_tail_hint,
+        checkpoint: None,
+        active_task_id: None,
+        active_task_title: None,
+        task_note: None,
+        open_gates_count: 0,
+        unread_mail_count: 0,
+        has_new_intervention: false,
+        approval_prompt,
+    };
+    item.triage = classify_triage(&item);
+    item
+}
+
 fn probe_single_block(
     rex: &RexClient,
     b: &FlatBlock,
@@ -1115,31 +1221,50 @@ fn probe_single_block(
         return Some((b.clone(), None, None, Vec::new(), None, None, String::new()));
     }
 
-    let sid = &b.session_id;
-    let bid = &b.block_id;
+    let sid = b.session_id.as_str();
+    let bid = b.block_id.as_str();
 
-    let proc = rex.terminal_process(sid, bid).ok();
-    let osc = rex
-        .terminal_program_status(sid, bid)
-        .ok()
-        .and_then(|resp| pick_latest_osc_status(resp.records));
-    let resume_records = rex
-        .terminal_resume_records(sid, bid)
-        .map(|r| r.records)
-        .unwrap_or_default();
-    let title = rex
-        .terminal_title(sid, bid)
-        .ok()
-        .map(|t| t.title)
-        .filter(|t| !t.trim().is_empty());
-    let pwd = rex.terminal_pwd(sid, bid).ok().and_then(|p| p.pwd);
+    // Execute independent Rex terminal RPCs concurrently for this block
+    let (proc, osc, resume_records, title, screen) = std::thread::scope(|s| {
+        let h_proc = s.spawn(|| rex.terminal_process(sid, bid).ok());
+        let h_osc = s.spawn(|| {
+            rex.terminal_program_status(sid, bid)
+                .ok()
+                .and_then(|resp| pick_latest_osc_status(resp.records))
+        });
+        let h_resume = s.spawn(|| {
+            rex.terminal_resume_records(sid, bid)
+                .map(|r| r.records)
+                .unwrap_or_default()
+        });
+        let h_title = s.spawn(|| {
+            rex.terminal_title(sid, bid)
+                .ok()
+                .map(|t| t.title)
+                .filter(|t| !t.trim().is_empty())
+        });
+        let h_screen = s.spawn(|| {
+            rex.terminal_format(sid, bid, true, true, true)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| rex.terminal_format(sid, bid, true, true, false).ok())
+                .unwrap_or_default()
+        });
+        (
+            h_proc.join().ok().flatten(),
+            h_osc.join().ok().flatten(),
+            h_resume.join().ok().unwrap_or_default(),
+            h_title.join().ok().flatten(),
+            h_screen.join().ok().unwrap_or_default(),
+        )
+    });
 
-    let screen = rex
-        .terminal_format(sid, bid, true, true, true)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| rex.terminal_format(sid, bid, true, true, false).ok())
-        .unwrap_or_default();
+    // Skip `terminal_pwd` RPC when `process` already yielded a cwd
+    let pwd = if extract_best_cwd(proc.as_ref(), None).is_some() {
+        None
+    } else {
+        rex.terminal_pwd(sid, bid).ok().and_then(|p| p.pwd)
+    };
     let screen_tail = tail_non_empty_lines(&screen, 45);
 
     Some((b.clone(), proc, osc, resume_records, title, pwd, screen_tail))

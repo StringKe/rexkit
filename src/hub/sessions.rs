@@ -8,12 +8,163 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::OnceLock;
-use std::time::SystemTime;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const FAST_PARSE_HEAD_BYTES: usize = 128 * 1024;
+const FAST_PARSE_TAIL_BYTES: usize = 2 * 1024 * 1024;
+const FAST_PARSE_FULL_THRESHOLD: u64 = (FAST_PARSE_HEAD_BYTES + FAST_PARSE_TAIL_BYTES) as u64;
+const SESSION_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionCacheKey {
+    path: PathBuf,
+    full_scan: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedParsedSession {
+    len: u64,
+    mtime_nanos: u128,
+    parsed: ParsedSession,
+}
+
+fn session_parse_cache() -> &'static Mutex<HashMap<SessionCacheKey, CachedParsedSession>> {
+    static CACHE: OnceLock<Mutex<HashMap<SessionCacheKey, CachedParsedSession>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_signature(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_nanos))
+}
+
+fn cache_get(
+    path: &Path,
+    full_scan: bool,
+    default_label: &str,
+    block_id: Option<&str>,
+    exclude_prefixes: &[String],
+) -> Option<ParsedSession> {
+    if !exclude_prefixes.is_empty() {
+        return None;
+    }
+    let (len, mtime_nanos) = file_signature(path)?;
+    let key = SessionCacheKey {
+        path: path.to_path_buf(),
+        full_scan,
+    };
+    let guard = session_parse_cache().lock().ok()?;
+    let entry = guard.get(&key)?;
+    if entry.len == len && entry.mtime_nanos == mtime_nanos {
+        let mut parsed = entry.parsed.clone();
+        // Stamp caller-specific label/block_id if the cached entry came from another block view
+        for m in &mut parsed.user_messages {
+            if !default_label.is_empty() && m.label.is_empty() {
+                m.label = default_label.to_string();
+            }
+            if let Some(bid) = block_id {
+                m.block_id = Some(bid.to_string());
+            }
+        }
+        return Some(parsed);
+    }
+    None
+}
+
+fn cache_put(path: &Path, full_scan: bool, exclude_prefixes: &[String], parsed: &ParsedSession) {
+    if !exclude_prefixes.is_empty() {
+        return;
+    }
+    let Some((len, mtime_nanos)) = file_signature(path) else {
+        return;
+    };
+    if let Ok(mut guard) = session_parse_cache().lock() {
+        if guard.len() >= SESSION_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(
+            SessionCacheKey {
+                path: path.to_path_buf(),
+                full_scan,
+            },
+            CachedParsedSession {
+                len,
+                mtime_nanos,
+                parsed: parsed.clone(),
+            },
+        );
+    }
+}
+
+struct WindowedLines {
+    /// `(line_idx, is_tail_segment, line_text)`
+    lines: Vec<(usize, bool, String)>,
+    /// True when the middle of a large file (>2.125 MiB) was skipped between head and tail.
+    has_gap: bool,
+}
+
+/// Read JSONL lines with Head (128 KiB) + Tail (2 MiB) sliding window for files larger than 2.125 MiB,
+/// or full file scan when `full_scan == true` or file is <= 2.125 MiB.
+fn read_jsonl_window_lines(path: &Path, full_scan: bool) -> Result<WindowedLines> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+
+    if full_scan || file_len <= FAST_PARSE_FULL_THRESHOLD {
+        let reader = BufReader::new(file);
+        let mut lines = Vec::new();
+        for (idx, line_res) in reader.lines().enumerate() {
+            if let Ok(line) = line_res {
+                lines.push((idx, false, line));
+            }
+        }
+        return Ok(WindowedLines {
+            lines,
+            has_gap: false,
+        });
+    }
+
+    // Large file (> 2.125 MiB): read first 128 KiB + last 2 MiB on clean UTF-8 newline boundaries
+    let mut head_buf = vec![0u8; FAST_PARSE_HEAD_BYTES];
+    let head_read = file.read(&mut head_buf)?;
+    head_buf.truncate(head_read);
+
+    let mut lines = Vec::new();
+    if let Some(last_nl) = head_buf.iter().rposition(|&b| b == b'\n') {
+        let head_str = String::from_utf8_lossy(&head_buf[..last_nl]);
+        for (idx, line) in head_str.lines().enumerate() {
+            lines.push((idx, false, line.to_string()));
+        }
+    }
+
+    file.seek(SeekFrom::End(-(FAST_PARSE_TAIL_BYTES as i64)))?;
+    let mut tail_buf = Vec::with_capacity(FAST_PARSE_TAIL_BYTES + 1024);
+    file.read_to_end(&mut tail_buf)?;
+
+    let tail_slice = match tail_buf.iter().position(|&b| b == b'\n') {
+        Some(first_nl) => &tail_buf[first_nl + 1..],
+        None => &tail_buf[..],
+    };
+    let tail_str = String::from_utf8_lossy(tail_slice);
+    for (idx, line) in tail_str.lines().enumerate() {
+        lines.push((1_000_000 + idx, true, line.to_string()));
+    }
+
+    Ok(WindowedLines {
+        lines,
+        has_gap: true,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,22 +301,32 @@ pub fn collect_open_files_for_pids(pids: &[u32]) -> HashMap<u32, Vec<PathBuf>> {
         return map;
     }
 
-    // Also include direct children of these PIDs (e.g. agy CLI -> language_server_macos)
+    // Discover direct children in a single fast `ps -eo pid=,ppid=` snapshot (avoids 2*N pgrep forks)
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    let unique_set: HashSet<u32> = unique.iter().copied().collect();
+    if let Ok(ps_out) = Command::new("ps")
+        .args(["-eo", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .output()
+        && ps_out.status.success()
+    {
+        for line in String::from_utf8_lossy(&ps_out.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(pid_s), Some(ppid_s)) = (parts.next(), parts.next())
+                && let (Ok(pid), Ok(ppid)) = (pid_s.parse::<u32>(), ppid_s.parse::<u32>())
+                && unique_set.contains(&ppid)
+            {
+                children_by_parent.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+
     let mut expanded = unique.clone();
     let mut seen: HashSet<u32> = unique.iter().copied().collect();
-    for &pid in &unique {
-        if let Ok(out) = Command::new("pgrep")
-            .args(["-P", &pid.to_string()])
-            .stdin(Stdio::null())
-            .output()
-            && out.status.success()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Ok(child_pid) = line.trim().parse::<u32>()
-                    && seen.insert(child_pid)
-                {
-                    expanded.push(child_pid);
-                }
+    for kids in children_by_parent.values() {
+        for &child_pid in kids {
+            if seen.insert(child_pid) {
+                expanded.push(child_pid);
             }
         }
     }
@@ -197,37 +358,39 @@ pub fn collect_open_files_for_pids(pids: &[u32]) -> HashMap<u32, Vec<PathBuf>> {
         }
     }
 
-    // Propagate child PIDs' open files back to parent PIDs for easy lookup
-    for &parent in &unique {
-        if let Ok(out) = Command::new("pgrep")
-            .args(["-P", &parent.to_string()])
-            .stdin(Stdio::null())
-            .output()
-            && out.status.success()
-        {
-            let mut extra = Vec::new();
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Ok(child_pid) = line.trim().parse::<u32>()
-                    && let Some(files) = map.get(&child_pid)
-                {
-                    extra.extend(files.iter().cloned());
-                }
+    // Propagate child PIDs' open files back to parent PIDs using the already-collected map
+    for (&parent, kids) in &children_by_parent {
+        let mut extra = Vec::new();
+        for &child_pid in kids {
+            if let Some(files) = map.get(&child_pid) {
+                extra.extend(files.iter().cloned());
             }
-            if !extra.is_empty() {
-                map.entry(parent).or_default().extend(extra);
-            }
+        }
+        if !extra.is_empty() {
+            map.entry(parent).or_default().extend(extra);
         }
     }
 
     map
 }
 
-/// Resolve and parse the 1:1 session log file for a discovered conversation.
+/// Resolve and parse the 1:1 session log file for a discovered conversation (fast Head+Tail window).
 pub fn resolve_and_parse_session(
     conv: &ConversationSummary,
     roots: &EngineLogRoots,
     open_files_by_pid: &HashMap<u32, Vec<PathBuf>>,
     exclude_prefixes: &[String],
+) -> Option<ParsedSession> {
+    resolve_and_parse_session_with_mode(conv, roots, open_files_by_pid, exclude_prefixes, false)
+}
+
+/// Resolve and parse the 1:1 session log file; set `full_scan = true` for exhaustive history (e.g. `InspectDepth::Errors`).
+pub fn resolve_and_parse_session_with_mode(
+    conv: &ConversationSummary,
+    roots: &EngineLogRoots,
+    open_files_by_pid: &HashMap<u32, Vec<PathBuf>>,
+    exclude_prefixes: &[String],
+    full_scan: bool,
 ) -> Option<ParsedSession> {
     let open_files = gather_open_files_for_conv(conv, open_files_by_pid);
     match conv.engine {
@@ -239,11 +402,12 @@ pub fn resolve_and_parse_session(
                 &open_files,
                 &roots.claude_projects_dir,
             )?;
-            parse_claude_jsonl(
+            parse_claude_jsonl_with_mode(
                 &path,
                 &conv.label,
                 Some(&conv.block_id),
                 exclude_prefixes,
+                full_scan,
             )
             .ok()
         }
@@ -259,11 +423,12 @@ pub fn resolve_and_parse_session(
                 title_hint,
                 conv.cwd.as_deref(),
             )?;
-            parse_agy_transcript(
+            parse_agy_transcript_with_mode(
                 &path,
                 &conv.label,
                 Some(&conv.block_id),
                 exclude_prefixes,
+                full_scan,
             )
             .ok()
         }
@@ -273,11 +438,12 @@ pub fn resolve_and_parse_session(
                 conv.cwd.as_deref(),
                 &roots.codex_sessions_dir,
             )?;
-            parse_codex_rollout(
+            parse_codex_rollout_with_mode(
                 &path,
                 &conv.label,
                 Some(&conv.block_id),
                 exclude_prefixes,
+                full_scan,
             )
             .ok()
         }
@@ -423,8 +589,21 @@ pub fn parse_claude_jsonl(
     block_id: Option<&str>,
     exclude_prefixes: &[String],
 ) -> Result<ParsedSession> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    parse_claude_jsonl_with_mode(path, default_label, block_id, exclude_prefixes, false)
+}
+
+pub fn parse_claude_jsonl_with_mode(
+    path: &Path,
+    default_label: &str,
+    block_id: Option<&str>,
+    exclude_prefixes: &[String],
+    full_scan: bool,
+) -> Result<ParsedSession> {
+    if let Some(hit) = cache_get(path, full_scan, default_label, block_id, exclude_prefixes) {
+        return Ok(hit);
+    }
+
+    let windowed = read_jsonl_window_lines(path, full_scan)?;
 
     let mut session_id: Option<String> = path
         .file_stem()
@@ -442,11 +621,13 @@ pub fn parse_claude_jsonl(
     let mut input_tokens: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
     let mut seen_user_keys: HashSet<String> = HashSet::new();
+    let mut crossed_gap = false;
 
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let Ok(line) = line_res else {
-            continue;
-        };
+    for (line_idx, is_tail, line) in windowed.lines {
+        if windowed.has_gap && is_tail && !crossed_gap {
+            crossed_gap = true;
+            active_errors.clear();
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -633,7 +814,7 @@ pub fn parse_claude_jsonl(
         .first()
         .map(|m| truncate_chars(&m.text, 200));
 
-    Ok(ParsedSession {
+    let parsed = ParsedSession {
         engine: Engine::Claude,
         session_id,
         session_file: path.to_path_buf(),
@@ -652,7 +833,9 @@ pub fn parse_claude_jsonl(
         output_tokens,
         has_user_explicit: !earliest_user_timestamp.is_none(),
         earliest_user_timestamp,
-    })
+    };
+    cache_put(path, full_scan, exclude_prefixes, &parsed);
+    Ok(parsed)
 }
 
 fn extract_claude_user_text(content: &Value) -> Option<String> {
@@ -841,9 +1024,23 @@ pub fn resolve_agy_session_file(
     // 3. Earliest `USER_INPUT` timestamp (root/main conversation rather than newly spawned subagent)
     let mut scored: Vec<(i32, bool, String, PathBuf)> = Vec::new();
     for path in candidates {
+        // In fallback mode (no lsof hits), pre-filter cheaply on cwd/title in first 20 lines
+        // BEFORE parsing up to 2MB of transcript JSONL!
+        let cwd_hit = cwd_hint
+            .filter(|cw| !cw.is_empty())
+            .map(|cw| agy_transcript_mentions_cwd(&path, cw))
+            .unwrap_or(false);
+        let title_quick_hit = title_hint
+            .filter(|th| !th.trim().is_empty())
+            .map(|th| agy_transcript_mentions_text(&path, th.trim()))
+            .unwrap_or(false);
+        if !from_lsof && !cwd_hit && !title_quick_hit {
+            continue;
+        }
+
         if let Ok(parsed) = parse_agy_transcript(&path, "", None, &[]) {
             let mut score = 0i32;
-            let mut matched_hint = false;
+            let mut matched_hint = cwd_hit || title_quick_hit;
             if parsed.has_user_explicit {
                 score += 100;
             }
@@ -851,14 +1048,15 @@ pub fn resolve_agy_session_file(
                 && !th.trim().is_empty()
             {
                 let th_l = th.to_ascii_lowercase();
-                let matches_title = parsed
-                    .title
-                    .as_deref()
-                    .map(|t| {
-                        let tl = t.to_ascii_lowercase();
-                        tl.contains(&th_l) || th_l.contains(&tl)
-                    })
-                    .unwrap_or(false)
+                let matches_title = title_quick_hit
+                    || parsed
+                        .title
+                        .as_deref()
+                        .map(|t| {
+                            let tl = t.to_ascii_lowercase();
+                            tl.contains(&th_l) || th_l.contains(&tl)
+                        })
+                        .unwrap_or(false)
                     || parsed
                         .user_messages
                         .iter()
@@ -870,13 +1068,11 @@ pub fn resolve_agy_session_file(
             }
             if let Some(cw) = cwd_hint
                 && !cw.is_empty()
+                && (cwd_hit || parsed.cwd.as_deref() == Some(cw))
             {
-                if parsed.cwd.as_deref() == Some(cw) || agy_transcript_mentions_cwd(&path, cw) {
-                    score += 40;
-                    matched_hint = true;
-                }
+                score += 40;
+                matched_hint = true;
             }
-            // In fallback mode (no lsof hits), require an actual title or cwd match
             if !from_lsof && !matched_hint {
                 continue;
             }
@@ -892,12 +1088,17 @@ pub fn resolve_agy_session_file(
 }
 
 fn agy_transcript_mentions_cwd(path: &Path, cwd: &str) -> bool {
+    agy_transcript_mentions_text(path, cwd)
+}
+
+fn agy_transcript_mentions_text(path: &Path, needle: &str) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
+    let needle_l = needle.to_ascii_lowercase();
     let reader = BufReader::new(file);
     for line in reader.lines().take(20).flatten() {
-        if line.contains(cwd) {
+        if line.to_ascii_lowercase().contains(&needle_l) {
             return true;
         }
     }
@@ -942,8 +1143,21 @@ pub fn parse_agy_transcript(
     block_id: Option<&str>,
     exclude_prefixes: &[String],
 ) -> Result<ParsedSession> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    parse_agy_transcript_with_mode(path, default_label, block_id, exclude_prefixes, false)
+}
+
+pub fn parse_agy_transcript_with_mode(
+    path: &Path,
+    default_label: &str,
+    block_id: Option<&str>,
+    exclude_prefixes: &[String],
+    full_scan: bool,
+) -> Result<ParsedSession> {
+    if let Some(hit) = cache_get(path, full_scan, default_label, block_id, exclude_prefixes) {
+        return Ok(hit);
+    }
+
+    let windowed = read_jsonl_window_lines(path, full_scan)?;
 
     // Extract conversation UUID from `.../brain/<uuid>/.system_generated/logs/transcript.jsonl`
     let session_id = path
@@ -966,11 +1180,13 @@ pub fn parse_agy_transcript(
     let mut has_user_explicit = false;
     let mut earliest_user_timestamp: Option<String> = None;
     let mut title: Option<String> = None;
+    let mut crossed_gap = false;
 
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let Ok(line) = line_res else {
-            continue;
-        };
+    for (line_idx, is_tail, line) in windowed.lines {
+        if windowed.has_gap && is_tail && !crossed_gap {
+            crossed_gap = true;
+            active_errors.clear();
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -1109,7 +1325,7 @@ pub fn parse_agy_transcript(
         .first()
         .map(|m| truncate_chars(&m.text, 200));
 
-    Ok(ParsedSession {
+    let parsed = ParsedSession {
         engine: Engine::Agy,
         session_id,
         session_file: path.to_path_buf(),
@@ -1128,7 +1344,9 @@ pub fn parse_agy_transcript(
         output_tokens,
         has_user_explicit,
         earliest_user_timestamp,
-    })
+    };
+    cache_put(path, full_scan, exclude_prefixes, &parsed);
+    Ok(parsed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1278,8 +1496,21 @@ pub fn parse_codex_rollout(
     block_id: Option<&str>,
     exclude_prefixes: &[String],
 ) -> Result<ParsedSession> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    parse_codex_rollout_with_mode(path, default_label, block_id, exclude_prefixes, false)
+}
+
+pub fn parse_codex_rollout_with_mode(
+    path: &Path,
+    default_label: &str,
+    block_id: Option<&str>,
+    exclude_prefixes: &[String],
+    full_scan: bool,
+) -> Result<ParsedSession> {
+    if let Some(hit) = cache_get(path, full_scan, default_label, block_id, exclude_prefixes) {
+        return Ok(hit);
+    }
+
+    let windowed = read_jsonl_window_lines(path, full_scan)?;
 
     let mut session_id: Option<String> = None;
     let mut cwd: Option<String> = None;
@@ -1294,11 +1525,13 @@ pub fn parse_codex_rollout(
     let mut output_tokens: Option<u64> = None;
     let mut seen_user_texts: HashSet<String> = HashSet::new();
     let mut last_assistant_text: Option<String> = None;
+    let mut crossed_gap = false;
 
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let Ok(line) = line_res else {
-            continue;
-        };
+    for (line_idx, is_tail, line) in windowed.lines {
+        if windowed.has_gap && is_tail && !crossed_gap {
+            crossed_gap = true;
+            active_errors.clear();
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -1527,7 +1760,7 @@ pub fn parse_codex_rollout(
         .first()
         .map(|m| truncate_chars(&m.text, 200));
 
-    Ok(ParsedSession {
+    let parsed = ParsedSession {
         engine: Engine::Codex,
         session_id,
         session_file: path.to_path_buf(),
@@ -1546,7 +1779,9 @@ pub fn parse_codex_rollout(
         output_tokens,
         has_user_explicit,
         earliest_user_timestamp,
-    })
+    };
+    cache_put(path, full_scan, exclude_prefixes, &parsed);
+    Ok(parsed)
 }
 
 fn extract_codex_message_content(content: Option<&Value>) -> String {

@@ -1,8 +1,9 @@
 use crate::config::{Config, PreviewMode};
 use crate::hub::{
     ConversationState, ConversationSummary, DashboardSnapshot, Engine, HistoryEntry,
-    HistoryResumeRequest, HistorySearchRequest, HistorySearchResponse, HubService, InspectDepth,
-    InspectRequest, InspectResponse, SafetyVerdict, TriageBucket,
+    HistoryResumeRequest, HistorySearchRequest, HistorySearchResponse, HubService, HubStore,
+    InspectDepth, InspectRequest, InspectResponse, OrchGate, RunSummary, SafetyVerdict,
+    StateCounts, TriageBucket, TriageCounts,
 };
 use crate::preview::tui_md::{SyncTerm, format_footer_bar, truncate_display};
 use crate::preview::{
@@ -22,7 +23,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState, Wrap,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
@@ -73,16 +74,23 @@ pub fn run_embed_hub_with_view(
         ActiveView::Triage
     };
 
-    // Triage state
-    let mut snapshot: Option<DashboardSnapshot> = None;
+    // Triage state: load last SQLite cached snapshot immediately (<5ms) for instant first frame
+    let mut snapshot: Option<DashboardSnapshot> = if start_history {
+        None
+    } else {
+        load_cached_dashboard_snapshot(&cfg)
+    };
+    let mut is_refreshing = true;
     let mut details: HashMap<String, InspectResponse> = HashMap::new();
     let mut loading_details: HashSet<String> = HashSet::new();
     let mut selected_item_idx: usize = 0;
     let mut show_idle = false; // Idle collapsed by default; toggle with `i`
     let mut status_msg = if start_history {
         "正在索引历史会话...".to_string()
+    } else if snapshot.is_some() {
+        "已秒开缓存快照 · 刷新中…".to_string()
     } else {
-        "正在拉取 Orca 四态态势...".to_string()
+        "刷新中…".to_string()
     };
     let mut last_refresh = Instant::now();
     let refresh_interval = Duration::from_secs(cfg.hub.poll_interval_secs.max(5));
@@ -94,11 +102,7 @@ pub fn run_embed_hub_with_view(
     let mut history_indexed_total: usize = 0;
     let mut history_selected: usize = 0;
 
-    spawn_snapshot_fetch(cfg.clone(), tx.clone());
-    if start_history {
-        spawn_history_search(cfg.clone(), String::new(), true, tx.clone());
-    }
-
+    // Render first frame immediately before spawning background live refresh
     term.draw_sync(|f| {
         render_current_ui(
             f,
@@ -108,6 +112,8 @@ pub fn run_embed_hub_with_view(
             show_idle,
             selected_item_idx,
             &details,
+            &loading_details,
+            is_refreshing,
             &history_query,
             history_editing,
             &history_results,
@@ -117,6 +123,22 @@ pub fn run_embed_hub_with_view(
         );
     })?;
 
+    spawn_snapshot_fetch(cfg.clone(), tx.clone());
+    if start_history {
+        spawn_history_search(cfg.clone(), String::new(), true, tx.clone());
+    } else if let Some(first) =
+        visible_triage_items(snapshot.as_ref(), session.as_deref(), show_idle).first()
+    {
+        maybe_fetch_detail(
+            &cfg,
+            &first.session_id,
+            &first.block_id,
+            &details,
+            &mut loading_details,
+            &tx,
+        );
+    }
+
     loop {
         let mut dirty = false;
 
@@ -124,6 +146,7 @@ pub fn run_embed_hub_with_view(
             dirty = true;
             match msg {
                 BgUpdate::Snapshot(Ok(snap)) => {
+                    is_refreshing = false;
                     status_msg = format!(
                         "已更新 {} · 需处理:{} 运行:{} 完成:{} 空闲:{}",
                         Local::now().format("%H:%M:%S"),
@@ -152,6 +175,7 @@ pub fn run_embed_hub_with_view(
                     }
                 }
                 BgUpdate::Snapshot(Err(err)) => {
+                    is_refreshing = false;
                     status_msg = format!("拉取失败: {err}");
                     last_refresh = Instant::now();
                 }
@@ -177,7 +201,9 @@ pub fn run_embed_hub_with_view(
             }
         }
 
-        if view == ActiveView::Triage && last_refresh.elapsed() >= refresh_interval {
+        if view == ActiveView::Triage && !is_refreshing && last_refresh.elapsed() >= refresh_interval
+        {
+            is_refreshing = true;
             last_refresh = Instant::now();
             spawn_snapshot_fetch(cfg.clone(), tx.clone());
         }
@@ -192,6 +218,8 @@ pub fn run_embed_hub_with_view(
                     show_idle,
                     selected_item_idx,
                     &details,
+                    &loading_details,
+                    is_refreshing,
                     &history_query,
                     history_editing,
                     &history_results,
@@ -424,11 +452,21 @@ pub fn run_embed_hub_with_view(
                             }
                         }
                         KeyCode::Char('r') => {
-                            details.clear();
+                            // Keep existing cached details visible while refreshing to avoid blank flashes
                             loading_details.clear();
-                            status_msg = "正在刷新...".into();
+                            is_refreshing = true;
+                            status_msg = "刷新中…".into();
                             last_refresh = Instant::now();
                             spawn_snapshot_fetch(cfg.clone(), tx.clone());
+                            if let Some(item) = visible.get(selected_item_idx) {
+                                force_fetch_detail(
+                                    &cfg,
+                                    &item.session_id,
+                                    &item.block_id,
+                                    &mut loading_details,
+                                    &tx,
+                                );
+                            }
                         }
                         KeyCode::Enter => {
                             if let Some(item) = visible.get(selected_item_idx) {
@@ -465,6 +503,8 @@ pub fn run_embed_hub_with_view(
                 show_idle,
                 selected_item_idx,
                 &details,
+                &loading_details,
+                is_refreshing,
                 &history_query,
                 history_editing,
                 &history_results,
@@ -476,6 +516,77 @@ pub fn run_embed_hub_with_view(
     }
 
     Ok(())
+}
+
+/// Build an instant initial `DashboardSnapshot` strictly from local SQLite (`hub.db`)
+/// with zero Rex subprocess or `.jsonl` I/O so the TUI opens in < 10ms.
+fn load_cached_dashboard_snapshot(cfg: &Config) -> Option<DashboardSnapshot> {
+    let store = HubStore::open(&Config::hub_db_path()).ok()?;
+    let conversations = store.list_cached_conversations().ok()?;
+    if conversations.is_empty() {
+        return None;
+    }
+    let (runs_summary, open_gates) = HubService::new(cfg.clone())
+        .ok()
+        .map(|svc| {
+            (
+                svc.run_list().unwrap_or_default(),
+                svc.gate_list(None, true).unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+    Some(build_snapshot_from_cached_conversations(
+        conversations,
+        runs_summary,
+        open_gates,
+    ))
+}
+
+pub(crate) fn build_snapshot_from_cached_conversations(
+    mut conversations: Vec<ConversationSummary>,
+    runs_summary: Vec<RunSummary>,
+    open_gates: Vec<OrchGate>,
+) -> DashboardSnapshot {
+    conversations.sort_by(|a, b| {
+        b.triage
+            .priority_rank()
+            .cmp(&a.triage.priority_rank())
+            .then_with(|| b.state.priority_rank().cmp(&a.state.priority_rank()))
+            .then_with(|| a.engine.sort_rank().cmp(&b.engine.sort_rank()))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+
+    let counts = StateCounts::from_conversations(&conversations);
+    let triage_counts = TriageCounts::from_conversations(&conversations);
+    let mut by_engine: BTreeMap<String, usize> = BTreeMap::new();
+    for c in &conversations {
+        *by_engine.entry(c.engine.as_str().to_string()).or_insert(0) += 1;
+    }
+    let awaiting_approval = conversations
+        .iter()
+        .filter(|c| c.state == ConversationState::AwaitingApproval)
+        .cloned()
+        .collect();
+    let errors = conversations
+        .iter()
+        .filter(|c| c.state == ConversationState::Error)
+        .cloned()
+        .collect();
+
+    DashboardSnapshot {
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        total: conversations.len(),
+        counts,
+        triage_counts,
+        by_engine,
+        conversations,
+        awaiting_approval,
+        errors,
+        recent_interventions: Vec::new(),
+        recent_events: Vec::new(),
+        runs_summary,
+        open_gates,
+    }
 }
 
 fn spawn_snapshot_fetch(cfg: Config, tx: mpsc::Sender<BgUpdate>) {
@@ -511,6 +622,16 @@ fn maybe_fetch_detail(
     if details.contains_key(block_id) || loading.contains(block_id) {
         return;
     }
+    force_fetch_detail(cfg, session_id, block_id, loading, tx);
+}
+
+fn force_fetch_detail(
+    cfg: &Config,
+    session_id: &str,
+    block_id: &str,
+    loading: &mut HashSet<String>,
+    tx: &mpsc::Sender<BgUpdate>,
+) {
     loading.insert(block_id.to_string());
     let cfg = cfg.clone();
     let sid = session_id.to_string();
@@ -614,6 +735,8 @@ fn render_current_ui(
     show_idle: bool,
     selected_item_idx: usize,
     details: &HashMap<String, InspectResponse>,
+    loading_details: &HashSet<String>,
+    is_refreshing: bool,
     history_query: &str,
     history_editing: bool,
     history_results: &[HistoryEntry],
@@ -629,6 +752,8 @@ fn render_current_ui(
             show_idle,
             selected_item_idx,
             details,
+            loading_details,
+            is_refreshing,
             status_msg,
         ),
         ActiveView::History => render_history_ui(
@@ -651,6 +776,8 @@ fn render_triage_ui(
     show_idle: bool,
     selected_item_idx: usize,
     details: &HashMap<String, InspectResponse>,
+    loading_details: &HashSet<String>,
+    is_refreshing: bool,
     status_msg: &str,
 ) {
     let area = f.area();
@@ -664,20 +791,22 @@ fn render_triage_ui(
         .split(area);
 
     // Header bar
+    let refresh_tag = if is_refreshing { " · 刷新中…" } else { "" };
     let counts_str = if let Some(s) = snapshot {
         let idle_flag = if show_idle { "展开" } else { "折叠" };
         format!(
-            "◎ Rex Hub 四态分诊  需我处理:{}  运行中:{}  已完成:{}  空闲:{}({})  Runs:{}  Gates:{}",
+            "◎ Rex Hub 四态分诊  需我处理:{}  运行中:{}  已完成:{}  空闲:{}({})  Runs:{}  Gates:{}{}",
             s.triage_counts.needs_you,
             s.triage_counts.working,
             s.triage_counts.done,
             s.triage_counts.idle,
             idle_flag,
             s.runs_summary.len(),
-            s.open_gates.len()
+            s.open_gates.len(),
+            refresh_tag
         )
     } else {
-        "◎ Rex Hub 四态分诊  加载中...".into()
+        "◎ Rex Hub 四态分诊  刷新中…".into()
     };
     f.render_widget(
         Paragraph::new(format_footer_bar(&counts_str, "", area.width as usize)).style(
@@ -815,16 +944,25 @@ fn render_triage_ui(
     }
 
     // Right/Bottom Pane: Selected Conversation Detail
+    let is_loading_detail = selected_item
+        .map(|it| loading_details.contains(&it.block_id))
+        .unwrap_or(false);
     let detail_lines = build_detail_lines(
         snapshot,
         selected_item,
         selected_item.and_then(|it| details.get(&it.block_id)),
+        is_loading_detail,
     );
+    let detail_title = if is_loading_detail {
+        " 对话详情 (同步中…) "
+    } else {
+        " 对话详情 "
+    };
     let detail_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Rgb(65, 70, 86)))
-        .title(" 对话详情 ");
+        .title(detail_title);
     f.render_widget(
         Paragraph::new(detail_lines)
             .block(detail_block)
@@ -848,6 +986,7 @@ fn build_detail_lines(
     snapshot: Option<&DashboardSnapshot>,
     item: Option<&ConversationSummary>,
     detail: Option<&InspectResponse>,
+    is_loading_detail: bool,
 ) -> Vec<Line<'static>> {
     let Some(conv) = item else {
         return vec![Line::styled(
@@ -1072,6 +1211,12 @@ fn build_detail_lines(
             lines.push(Line::styled(
                 format!("  {a}"),
                 Style::default().fg(Color::Rgb(205, 214, 230)),
+            ));
+        }
+        if is_loading_detail {
+            lines.push(Line::styled(
+                "（后台同步详细摘要中…）",
+                Style::default().fg(Color::Rgb(130, 136, 155)),
             ));
         }
     }
@@ -1493,17 +1638,60 @@ mod tests {
         assert_eq!(all_ids, vec!["need-1", "work-1", "done-1", "idle-1"]);
     }
 
+    fn strip_ansi_sequences(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
     #[test]
     fn hub_triage_and_history_frames_use_sync_output_markers() {
         use crate::preview::tui_md::{SYNC_BEGIN, SYNC_END, render_ratatui_sync_frame};
 
         let details = HashMap::new();
-        let triage_frame = render_ratatui_sync_frame(100, 24, |f| {
-            render_triage_ui(f, None, None, false, 0, &details, "ready");
+        let loading = HashSet::new();
+        let cached_snap = build_snapshot_from_cached_conversations(
+            vec![dummy_conv(
+                "need-1",
+                TriageBucket::NeedsYou,
+                ConversationState::AwaitingApproval,
+            )],
+            Vec::new(),
+            Vec::new(),
+        );
+        let triage_frame = render_ratatui_sync_frame(120, 24, |f| {
+            render_triage_ui(
+                f,
+                Some(&cached_snap),
+                None,
+                false,
+                0,
+                &details,
+                &loading,
+                true,
+                "已载入本地缓存 · 正在刷新实时状态…",
+            );
         })
         .unwrap();
         assert!(triage_frame.starts_with(SYNC_BEGIN));
         assert!(triage_frame.ends_with(SYNC_END));
+        let plain = strip_ansi_sequences(&String::from_utf8_lossy(&triage_frame));
+        assert!(plain.contains("刷新中"), "expected header refresh tag, got: {plain}");
+        assert!(plain.contains("need-1"), "expected cached item rendered on first frame");
 
         let hist_frame = render_ratatui_sync_frame(100, 24, |f| {
             render_history_ui(f, "rexkit", false, &[], 0, 0, "ok");
@@ -1511,5 +1699,22 @@ mod tests {
         .unwrap();
         assert!(hist_frame.starts_with(SYNC_BEGIN));
         assert!(hist_frame.ends_with(SYNC_END));
+    }
+
+    #[test]
+    fn cached_snapshot_sorts_by_triage_priority_and_computes_counts() {
+        let convs = vec![
+            dummy_conv("idle-1", TriageBucket::Idle, ConversationState::Idle),
+            dummy_conv("need-1", TriageBucket::NeedsYou, ConversationState::AwaitingApproval),
+            dummy_conv("work-1", TriageBucket::Working, ConversationState::Working),
+        ];
+        let snap = build_snapshot_from_cached_conversations(convs, Vec::new(), Vec::new());
+        assert_eq!(snap.total, 3);
+        assert_eq!(snap.triage_counts.needs_you, 1);
+        assert_eq!(snap.triage_counts.working, 1);
+        assert_eq!(snap.triage_counts.idle, 1);
+        assert_eq!(snap.conversations[0].label, "need-1");
+        assert_eq!(snap.conversations[1].label, "work-1");
+        assert_eq!(snap.conversations[2].label, "idle-1");
     }
 }
