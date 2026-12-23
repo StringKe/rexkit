@@ -1740,3 +1740,260 @@ fn box_drawing_cjk_punctuation_adjacent_dirs_regression() {
     assert!(scanned_paths.contains(&abs_dir));
     assert!(scanned_paths.contains(&home_rel_dir));
 }
+
+// =============================================================================
+// 12. Long CJK Filename & TUI Continuation-Wrap Regression Suite
+// =============================================================================
+
+fn create_long_cjk_doc(fx: &Fixture) -> (PathBuf, String) {
+    let rel = ".local/work/sub-dir/prefix薪资调整确认文档-2026-12-23.md";
+    let full = fx.repo.join(rel);
+    fs::create_dir_all(full.parent().unwrap()).expect("mkdir .local/work/sub-dir");
+    fs::write(&full, "# 确认文档\n").expect("write cjk doc");
+    (full, rel.to_string())
+}
+
+#[test]
+fn cjk_long_filename_every_utf16_offset_single_line() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let (full, rel) = create_long_cjk_doc(&fx);
+    let abs_str = full.display().to_string();
+
+    // Case A: absolute path right after fullwidth colon `：`
+    let line_a = format!("  可以直接转发：{abs_str}");
+    let start_a = utf16_offset_of(&line_a, &abs_str);
+    let len_a = utf16_len(&abs_str);
+    for off in start_a..(start_a + len_a) {
+        let t = expect_path(detect_at_utf16(&line_a, off, None, &ctx, false));
+        assert_eq!(t.path, full, "failed at utf16 offset {off} in line_a");
+        assert_eq!(t.kind, TargetKind::Markdown);
+        assert_eq!(
+            slice_by_utf16_span(&line_a, t.span_utf16.unwrap()),
+            abs_str,
+            "span mismatch at utf16 offset {off} in line_a"
+        );
+    }
+
+    // Case B: relative `.local/...` path followed by fullwidth period `。`
+    let line_b = format!("  1. 说明：文件是 {rel}。");
+    let start_b = utf16_offset_of(&line_b, &rel);
+    let len_b = utf16_len(&rel);
+    for off in start_b..(start_b + len_b) {
+        let t = expect_path(detect_at_utf16(&line_b, off, None, &ctx, false));
+        assert_eq!(t.path, full, "failed at utf16 offset {off} in line_b");
+        assert_eq!(t.kind, TargetKind::Markdown);
+        assert_eq!(
+            slice_by_utf16_span(&line_b, t.span_utf16.unwrap()),
+            rel,
+            "span mismatch at utf16 offset {off} in line_b"
+        );
+    }
+}
+
+#[test]
+fn wrapped_at_existing_parent_dir_boundary_upgrades_to_full_file() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let (full, _) = create_long_cjk_doc(&fx);
+    let dir_prefix = format!("{}/", full.parent().unwrap().display());
+    let filename = full.file_name().unwrap().to_str().unwrap();
+
+    // Line 0 ends cleanly at an EXISTING directory `.../sub-dir/`, line 1 holds the CJK filename.
+    let wrapped = format!("  可以直接转发：{dir_prefix}\n{filename}");
+
+    for cols in [None, Some(202)] {
+        // Hovering inside parent directory prefix on line 0 MUST upgrade to full `.md` file
+        let off0 = utf16_offset_of(&wrapped, "sub-dir");
+        let t0 = expect_path(detect_at_utf16(&wrapped, off0, cols, &ctx, false));
+        assert_eq!(t0.path, full, "line 0 failed with cols={cols:?}");
+        assert_eq!(t0.kind, TargetKind::Markdown);
+        let span0 = slice_by_utf16_span(&wrapped, t0.span_utf16.unwrap());
+        assert_eq!(span0.replace('\n', ""), full.display().to_string());
+
+        // Hovering inside CJK filename on line 1 MUST resolve full `.md` file
+        let off1 = utf16_offset_of(&wrapped, "薪资调整");
+        let t1 = expect_path(detect_at_utf16(&wrapped, off1, cols, &ctx, false));
+        assert_eq!(t1.path, full, "line 1 failed with cols={cols:?}");
+        assert_eq!(t1.kind, TargetKind::Markdown);
+    }
+}
+
+#[test]
+fn wrapped_mid_cjk_filename_with_trailing_padding() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let (full, _) = create_long_cjk_doc(&fx);
+    let abs_str = full.display().to_string();
+    let split_at = abs_str.find("确认文档").unwrap();
+    let (part1, part2) = abs_str.split_at(split_at);
+
+    // Non-last line also has trailing padding spaces
+    let wrapped = format!("  可以直接转发：{part1}   \n{part2}");
+
+    let off0 = utf16_offset_of(&wrapped, "薪资");
+    let t0 = expect_path(detect_at_utf16(&wrapped, off0, Some(202), &ctx, false));
+    assert_eq!(t0.path, full);
+    assert_eq!(t0.kind, TargetKind::Markdown);
+
+    let off1 = utf16_offset_of(&wrapped, "确认文档");
+    let t1 = expect_path(detect_at_utf16(&wrapped, off1, None, &ctx, false));
+    assert_eq!(t1.path, full);
+    assert_eq!(t1.kind, TargetKind::Markdown);
+}
+
+#[test]
+fn wrapped_with_two_and_five_space_tui_continuation_indent() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let (full, _) = create_long_cjk_doc(&fx);
+    let dir_prefix = format!("{}/", full.parent().unwrap().display());
+    let filename = full.file_name().unwrap().to_str().unwrap();
+
+    for indent in ["  ", "     "] {
+        let wrapped = format!("  1. 说明：可以直接转发：{dir_prefix}  \n{indent}{filename}");
+
+        let off0 = utf16_offset_of(&wrapped, ".local/work");
+        let t0 = expect_path(detect_at_utf16(&wrapped, off0, Some(180), &ctx, false));
+        assert_eq!(t0.path, full);
+        assert_eq!(t0.kind, TargetKind::Markdown);
+
+        let off1 = utf16_offset_of(&wrapped, "2026-12-23.md");
+        let t1 = expect_path(detect_at_utf16(&wrapped, off1, None, &ctx, false));
+        assert_eq!(t1.path, full);
+        assert_eq!(t1.kind, TargetKind::Markdown);
+
+        let span = slice_by_utf16_span(&wrapped, t1.span_utf16.unwrap());
+        assert!(span.starts_with(&dir_prefix));
+        assert!(span.ends_with(filename));
+
+        // Cursor sitting purely in the leading continuation whitespace on line 1 must NOT match
+        let line1_start = wrapped.find('\n').unwrap() + 1;
+        let indent_off = byte_to_utf16_offset(&wrapped, line1_start);
+        assert_eq!(detect_at_utf16(&wrapped, indent_off, None, &ctx, false), None);
+    }
+}
+
+#[test]
+fn wrapped_with_tui_box_gutter_and_blockquote_margins() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let (full, _) = create_long_cjk_doc(&fx);
+    let abs_str = full.display().to_string();
+    let split_at = abs_str.find("prefix薪资").unwrap();
+    let (part1, part2) = abs_str.split_at(split_at);
+
+    // Left gutter `│ ` only
+    let gutter_wrap = format!("│ 可直接转发：{part1}\n│ {part2}");
+    let off_g0 = utf16_offset_of(&gutter_wrap, "sub-dir");
+    let off_g1 = utf16_offset_of(&gutter_wrap, "确认文档");
+    assert_eq!(
+        expect_path(detect_at_utf16(&gutter_wrap, off_g0, None, &ctx, false)).path,
+        full
+    );
+    assert_eq!(
+        expect_path(detect_at_utf16(&gutter_wrap, off_g1, None, &ctx, false)).path,
+        full
+    );
+
+    // Framed box with both left and right `│` borders and padding spaces
+    let framed_wrap = format!("│ 可直接转发：{part1}   │\n│ {part2}    │");
+    let off_f0 = utf16_offset_of(&framed_wrap, "sub-dir");
+    let off_f1 = utf16_offset_of(&framed_wrap, "薪资调整");
+    assert_eq!(
+        expect_path(detect_at_utf16(&framed_wrap, off_f0, None, &ctx, false)).path,
+        full
+    );
+    assert_eq!(
+        expect_path(detect_at_utf16(&framed_wrap, off_f1, None, &ctx, false)).path,
+        full
+    );
+
+    // Blockquote `> ` margin
+    let quote_wrap = format!("> 可直接转发：{part1}\n> {part2}");
+    let off_q1 = utf16_offset_of(&quote_wrap, "确认文档");
+    assert_eq!(
+        expect_path(detect_at_utf16(&quote_wrap, off_q1, None, &ctx, false)).path,
+        full
+    );
+}
+
+#[test]
+fn wrapped_across_three_lines_with_continuation_indent() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let (full, _) = create_long_cjk_doc(&fx);
+    let abs_str = full.display().to_string();
+    let s1 = abs_str.find("sub-dir/").unwrap();
+    let s2 = abs_str.find("确认文档").unwrap();
+    let p0 = &abs_str[..s1];
+    let p1 = &abs_str[s1..s2];
+    let p2 = &abs_str[s2..];
+
+    let wrapped = format!("  路径：{p0}\n  {p1}\n  {p2}");
+
+    for needle in [".local/work", "薪资调整", "2026-12-23.md"] {
+        let off = utf16_offset_of(&wrapped, needle);
+        let t = expect_path(detect_at_utf16(&wrapped, off, Some(202), &ctx, false));
+        assert_eq!(t.path, full, "3-line wrap failed on needle {needle}");
+        assert_eq!(t.kind, TargetKind::Markdown);
+    }
+}
+
+#[test]
+fn independent_paths_on_adjacent_lines_never_false_merge() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+
+    // Case 1: bullet list items
+    let list_text = "  - ./a.md\n  - ./b.md";
+    let ta = expect_path(detect_at_utf16(
+        list_text,
+        utf16_offset_of(list_text, "./a.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    let tb = expect_path(detect_at_utf16(
+        list_text,
+        utf16_offset_of(list_text, "./b.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(ta.path, fx.repo.join("a.md"));
+    assert_eq!(tb.path, fx.repo.join("b.md"));
+
+    // Case 2: directory ending with `/` followed by an independent `./guide.md` or `- ./guide.md`
+    // Even if `./docs/guide.md` exists, an explicit `./` or `- ` on line 2 MUST NOT merge onto `./docs/`!
+    let dir_then_dot = "  ./docs/\n  ./a.md";
+    let td = expect_path(detect_at_utf16(
+        dir_then_dot,
+        utf16_offset_of(dir_then_dot, "./docs/"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(td.path, fx.repo.join("docs"));
+    assert_eq!(td.kind, TargetKind::Directory);
+    let ta2 = expect_path(detect_at_utf16(
+        dir_then_dot,
+        utf16_offset_of(dir_then_dot, "./a.md"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(ta2.path, fx.repo.join("a.md"));
+
+    // Even when `docs/guide.md` exists on disk, line 2 `- guide.md` is a new list item, NOT a wrap!
+    let dir_then_bullet = "  ./docs/\n  - guide.md";
+    let td2 = expect_path(detect_at_utf16(
+        dir_then_bullet,
+        utf16_offset_of(dir_then_bullet, "./docs/"),
+        None,
+        &ctx,
+        false,
+    ));
+    assert_eq!(td2.path, fx.repo.join("docs"));
+    assert_eq!(td2.kind, TargetKind::Directory);
+}

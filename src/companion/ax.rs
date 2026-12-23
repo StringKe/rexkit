@@ -1,3 +1,247 @@
+use crate::companion::overlay::ScreenRect;
+
+fn same_visual_line(a: &ScreenRect, b: &ScreenRect) -> bool {
+    let tol = (a.height.max(b.height) * 0.5).max(4.0);
+    (a.y - b.y).abs() <= tol
+}
+
+fn union_same_line(a: ScreenRect, b: ScreenRect, min_height: f64) -> ScreenRect {
+    let min_x = a.x.min(b.x);
+    let max_x = (a.x + a.width).max(b.x + b.width);
+    let min_y = a.y.min(b.y);
+    let max_y = (a.y + a.height).max(b.y + b.height);
+    ScreenRect::new(
+        min_x,
+        min_y,
+        (max_x - min_x).max(1.0),
+        (max_y - min_y).max(min_height),
+    )
+}
+
+fn is_wrap_indent_unit(u: u16) -> bool {
+    u == b' ' as u16 || u == b'\t' as u16 || u == b'>' as u16 || u == 0x2502 /* '│' */
+}
+
+fn is_trailing_pad_unit(u: u16) -> bool {
+    u == b' ' as u16 || u == b'\t' as u16 || u == b'\r' as u16
+}
+
+/// Resolve the bounding rect of the visual line containing `cursor_idx` within the UTF-16 span
+/// `[span_start, span_start + span_len)`.
+///
+/// Works reliably even when `AXBoundsForRange` on a multi-line range only returns the first line's
+/// rect (as observed in `Rex.app`) or when a single visual line spans 100+ characters.
+pub fn resolve_visual_line_span_rect<F>(
+    span_start: usize,
+    span_len: usize,
+    cursor_idx: usize,
+    char_bounds: F,
+) -> Option<ScreenRect>
+where
+    F: FnMut(usize) -> Option<ScreenRect>,
+{
+    resolve_visual_line_span_rect_with_text(span_start, span_len, cursor_idx, None, char_bounds)
+}
+
+/// Same as [`resolve_visual_line_span_rect`], with optional `text_window` (`(window_start_utf16,
+/// text)`) to trim physical-wrap leading indent / trailing padding spaces from the underlined
+/// segment on wrapped lines.
+pub fn resolve_visual_line_span_rect_with_text<F>(
+    span_start: usize,
+    span_len: usize,
+    cursor_idx: usize,
+    text_window: Option<(usize, &str)>,
+    mut char_bounds: F,
+) -> Option<ScreenRect>
+where
+    F: FnMut(usize) -> Option<ScreenRect>,
+{
+    if span_len == 0 {
+        return None;
+    }
+    let last_idx = span_start.saturating_add(span_len - 1);
+    let clamped_cursor = cursor_idx.clamp(span_start, last_idx);
+
+    // 1. Locate a valid anchor character rect at (or immediately adjacent to) the cursor.
+    let anchor_candidates = [
+        clamped_cursor,
+        clamped_cursor.saturating_sub(1).max(span_start),
+        (clamped_cursor + 1).min(last_idx),
+        span_start,
+        last_idx,
+    ];
+    let mut anchor: Option<(usize, ScreenRect)> = None;
+    for idx in anchor_candidates {
+        if let Some(r) = char_bounds(idx) {
+            anchor = Some((idx, r));
+            break;
+        }
+    }
+    let (anchor_idx, anchor_rect) = anchor?;
+
+    if span_start == last_idx {
+        return Some(anchor_rect);
+    }
+
+    // 2. Fast path: check both endpoints directly (3 AX calls total for any single-line span).
+    let start_probe = if span_start == anchor_idx {
+        Some((span_start, anchor_rect))
+    } else {
+        char_bounds(span_start).map(|r| (span_start, r))
+    };
+    let end_probe = if last_idx == anchor_idx {
+        Some((last_idx, anchor_rect))
+    } else {
+        char_bounds(last_idx)
+            .map(|r| (last_idx, r))
+            .or_else(|| {
+                // Handle UTF-16 trailing low surrogate whose bounds live on the high surrogate.
+                if last_idx > span_start {
+                    char_bounds(last_idx - 1).map(|r| (last_idx - 1, r))
+                } else {
+                    None
+                }
+            })
+    };
+
+    let start_same = start_probe
+        .as_ref()
+        .is_some_and(|(_, r)| same_visual_line(&anchor_rect, r));
+    let end_same = end_probe
+        .as_ref()
+        .is_some_and(|(_, r)| same_visual_line(&anchor_rect, r));
+
+    if start_same && end_same {
+        let (_, sr) = start_probe.unwrap();
+        let (_, er) = end_probe.unwrap();
+        let u = union_same_line(sr, er, anchor_rect.height);
+        return Some(union_same_line(u, anchor_rect, anchor_rect.height));
+    }
+
+    // 3. Multi-line span: binary-search left boundary on the cursor's visual line.
+    let (mut best_left, mut best_left_rect) = if start_same {
+        start_probe.unwrap()
+    } else {
+        let mut bl = anchor_idx;
+        let mut bl_rect = anchor_rect;
+        let mut lo = span_start.saturating_add(1);
+        let mut hi = anchor_idx;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let probed = char_bounds(mid).map(|r| (mid, r)).or_else(|| {
+                if mid > lo {
+                    char_bounds(mid - 1).map(|r| (mid - 1, r))
+                } else {
+                    None
+                }
+            });
+            if let Some((p_idx, p_rect)) = probed {
+                if same_visual_line(&anchor_rect, &p_rect) {
+                    if p_idx < bl {
+                        bl = p_idx;
+                        bl_rect = p_rect;
+                    }
+                    hi = p_idx;
+                    continue;
+                }
+            }
+            lo = mid + 1;
+        }
+        (bl, bl_rect)
+    };
+
+    // 4. Multi-line span: binary-search right boundary on the cursor's visual line.
+    let (best_right, mut best_right_rect) = if end_same {
+        end_probe.unwrap()
+    } else {
+        let mut br = anchor_idx;
+        let mut br_rect = anchor_rect;
+        let mut lo = anchor_idx.saturating_add(1);
+        let mut hi = last_idx;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let probed = char_bounds(mid).map(|r| (mid, r)).or_else(|| {
+                if mid < hi {
+                    char_bounds(mid + 1).map(|r| (mid + 1, r))
+                } else {
+                    None
+                }
+            });
+            if let Some((p_idx, p_rect)) = probed {
+                if same_visual_line(&anchor_rect, &p_rect) {
+                    if p_idx > br {
+                        br = p_idx;
+                        br_rect = p_rect;
+                    }
+                    lo = p_idx.saturating_add(1);
+                    continue;
+                }
+            }
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+        (br, br_rect)
+    };
+
+    // 5. Optional cleanup for physical-wrap indent/padding when text_window is available.
+    if let Some((win_start, text)) = text_window {
+        if best_left > span_start || best_right < last_idx {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            if best_left > span_start && best_left >= win_start {
+                let rel = best_left - win_start;
+                if rel > 0 && rel < units.len() && units[rel - 1] == b'\n' as u16 {
+                    let mut idx = best_left;
+                    while idx < anchor_idx {
+                        let r_idx = idx - win_start;
+                        if r_idx < units.len() && is_wrap_indent_unit(units[r_idx]) {
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if idx != best_left {
+                        if let Some(r) = char_bounds(idx) {
+                            if same_visual_line(&anchor_rect, &r) {
+                                best_left = idx;
+                                best_left_rect = r;
+                            }
+                        }
+                    }
+                }
+            }
+            if best_right < last_idx && best_right >= win_start {
+                let rel = best_right - win_start;
+                let before_newline = rel + 1 < units.len()
+                    && (units[rel + 1] == b'\n' as u16 || units[rel + 1] == b'\r' as u16);
+                if before_newline {
+                    let mut idx = best_right;
+                    while idx > anchor_idx {
+                        let r_idx = idx - win_start;
+                        if r_idx < units.len() && is_trailing_pad_unit(units[r_idx]) {
+                            idx -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if idx != best_right {
+                        if let Some(r) = char_bounds(idx) {
+                            if same_visual_line(&anchor_rect, &r) {
+                                best_right_rect = r;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = best_left;
+    let combined = union_same_line(best_left_rect, best_right_rect, anchor_rect.height);
+    Some(union_same_line(combined, anchor_rect, anchor_rect.height))
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use anyhow::Result;
@@ -439,15 +683,48 @@ mod macos {
         /// Map a relative `(start, len)` UTF-16 span inside `self.text_window` back to
         /// screen coordinates via `AXBoundsForRange`.
         ///
-        /// If the span covers a tall multi-line region (such as a large Mermaid fenced block),
-        /// falls back to the hovered line bounds so the underline sits cleanly under the cursor.
+        /// Always resolves the exact visual line containing `self.cursor_global_utf16` so that:
+        /// - Single-line long paths (100+ chars / >1000px) get full start-to-end bounds with no
+        ///   character truncation.
+        /// - Multi-line wrapped paths (soft-wrapped or physically wrapped) highlight the exact
+        ///   visual line currently under the cursor, even when `AXBoundsForRange` on a multi-line
+        ///   range only reports the first line's rect.
         pub fn bounds_for_relative_span(&self, span_utf16: (usize, usize)) -> Option<CGRect> {
             let (rel_start, rel_len) = span_utf16;
-            let global_loc = (self.window_start_utf16 + rel_start) as CFIndex;
-            let global_len = rel_len.max(1) as CFIndex;
+            let global_start = self.window_start_utf16 + rel_start;
+            let global_len = rel_len.max(1);
+
+            if let Some(sr) = super::resolve_visual_line_span_rect_with_text(
+                global_start,
+                global_len,
+                self.cursor_global_utf16,
+                Some((self.window_start_utf16, self.text_window.as_str())),
+                |idx| {
+                    self.ax_element
+                        .bounds_for_range(CFRange {
+                            location: idx as CFIndex,
+                            length: 1,
+                        })
+                        .map(|r| {
+                            crate::companion::overlay::ScreenRect::new(
+                                r.origin.x,
+                                r.origin.y,
+                                r.size.width,
+                                r.size.height,
+                            )
+                        })
+                },
+            ) {
+                return Some(CGRect::new(
+                    &CGPoint::new(sr.x, sr.y),
+                    &CGSize::new(sr.width, sr.height),
+                ));
+            }
+
+            let global_loc = global_start as CFIndex;
             let global_range = CFRange {
                 location: global_loc,
-                length: global_len,
+                length: global_len as CFIndex,
             };
 
             if let Some(rect) = self.ax_element.bounds_for_range(global_range) {
@@ -456,17 +733,17 @@ mod macos {
                 }
             }
 
-            // Fallback: clamp to the hovered line's range intersecting the span.
+            // Fallback: clamp to the hovered line's range intersecting the span (no 80-char cap).
             if let Some(line_range) = self.ax_element.range_for_line(self.line_index) {
                 let line_start = line_range.location;
                 let line_end = line_range.location + line_range.length;
-                let span_end = global_loc + global_len;
+                let span_end = global_loc + global_len as CFIndex;
                 let clamped_start = global_loc.max(line_start).min(line_end.saturating_sub(1));
                 let clamped_end = span_end.min(line_end).max(clamped_start + 1);
-                let trimmed_len = (clamped_end - clamped_start).min(80).max(1);
+                let full_len = (clamped_end - clamped_start).max(1);
                 if let Some(rect) = self.ax_element.bounds_for_range(CFRange {
                     location: clamped_start,
-                    length: trimmed_len,
+                    length: full_len,
                 }) {
                     return Some(rect);
                 }
@@ -863,3 +1140,188 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 pub use macos::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a simulated per-UTF-16-code-unit cell grid for a terminal string where CJK wide
+    /// characters occupy 2 cells and ASCII occupies 1 cell, wrapping softly at `max_cols` or on
+    /// `\n` (returning `None` for `\n`).
+    fn build_terminal_cells(
+        text: &str,
+        origin_x: f64,
+        origin_y: f64,
+        cell_w: f64,
+        line_h: f64,
+        max_cols: usize,
+    ) -> Vec<Option<ScreenRect>> {
+        let mut cells = Vec::new();
+        let mut col: usize = 0;
+        let mut row: usize = 0;
+        for ch in text.chars() {
+            let u16_len = ch.len_utf16();
+            if ch == '\n' {
+                cells.push(None);
+                col = 0;
+                row += 1;
+                continue;
+            }
+            let width_cells = if (ch as u32) >= 0x2E80 { 2 } else { 1 };
+            if col + width_cells > max_cols && col > 0 {
+                col = 0;
+                row += 1;
+            }
+            let rect = ScreenRect::new(
+                origin_x + (col as f64) * cell_w,
+                origin_y + (row as f64) * line_h,
+                (width_cells as f64) * cell_w,
+                line_h,
+            );
+            cells.push(Some(rect));
+            // Simulate macOS AX behavior where low surrogates carry no standalone rect.
+            for _ in 1..u16_len {
+                cells.push(None);
+            }
+            col += width_cells;
+        }
+        cells
+    }
+
+    #[test]
+    fn single_line_140_char_cjk_mixed_path_exceeds_1100px_without_truncation() {
+        // 140+ UTF-16 chars mixing ASCII and CJK (>1100px wide at 8.5px/cell).
+        let path = "/workspace/projects/company-docs/2026-annual-review/departments/engineering/sub-dir/薪资调整确认方案与绩效评估说明归档文档-v2-2026-12-23-final.md";
+        assert!(path.encode_utf16().count() >= 120);
+        let text = format!("  可以直接转发：{path}");
+        let prefix_u16 = "  可以直接转发：".encode_utf16().count();
+        let path_u16 = path.encode_utf16().count();
+
+        let cells = build_terminal_cells(&text, 100.0, 200.0, 8.5, 18.5, 220);
+        let mut queries = 0usize;
+        let rect = resolve_visual_line_span_rect(
+            prefix_u16,
+            path_u16,
+            prefix_u16 + path_u16 - 5,
+            |idx| {
+                queries += 1;
+                cells.get(idx).copied().flatten()
+            },
+        )
+        .expect("single-line long path rect");
+
+        let expected_start = cells[prefix_u16].unwrap();
+        let expected_end = cells[prefix_u16 + path_u16 - 1].unwrap();
+        let expected_w = (expected_end.x + expected_end.width) - expected_start.x;
+
+        assert!(expected_w > 1100.0, "expected >1100px, got {expected_w}");
+        assert!((rect.x - expected_start.x).abs() < 1e-6);
+        assert!((rect.width - expected_w).abs() < 1e-6);
+        assert!((rect.y - 200.0).abs() < 1e-6);
+        assert!(queries <= 4, "single-line fast path should use <=4 queries, used {queries}");
+    }
+
+    #[test]
+    fn two_line_soft_wrapped_path_highlights_hovered_line_1_or_line_2() {
+        let path = "/workspace/demo-repo/.local/work/sub-dir/prefix薪资调整确认文档-2026-12-23.md";
+        let text = format!("  可以直接转发：{path}");
+        let prefix_u16 = "  可以直接转发：".encode_utf16().count();
+        let path_u16 = path.encode_utf16().count();
+
+        // Wrap at 56 columns so the path spans 2 visual lines.
+        let cells = build_terminal_cells(&text, 40.0, 120.0, 9.0, 18.0, 56);
+        let line1_y = 120.0;
+        let line2_y = 138.0;
+
+        // Verify the span truly crosses 2 lines.
+        let first_r = cells[prefix_u16].unwrap();
+        let last_r = cells[prefix_u16 + path_u16 - 1].unwrap();
+        assert!((first_r.y - line1_y).abs() < 1e-6);
+        assert!((last_r.y - line2_y).abs() < 1e-6);
+
+        // Hover on line 1 (early in path).
+        let hover_l1 = prefix_u16 + 5;
+        let r1 = resolve_visual_line_span_rect(prefix_u16, path_u16, hover_l1, |idx| {
+            cells.get(idx).copied().flatten()
+        })
+        .expect("line 1 rect");
+        assert!((r1.y - line1_y).abs() < 1e-6);
+        assert!((r1.x - first_r.x).abs() < 1e-6);
+        // Line 1 segment should reach the last character on row 0.
+        let last_on_l1 = (prefix_u16..prefix_u16 + path_u16)
+            .filter_map(|i| cells[i])
+            .filter(|r| (r.y - line1_y).abs() < 1e-6)
+            .last()
+            .unwrap();
+        assert!(((r1.x + r1.width) - (last_on_l1.x + last_on_l1.width)).abs() < 1e-6);
+
+        // Hover on line 2 (near end of path, on CJK / suffix).
+        let hover_l2 = prefix_u16 + path_u16 - 6;
+        let r2 = resolve_visual_line_span_rect(prefix_u16, path_u16, hover_l2, |idx| {
+            cells.get(idx).copied().flatten()
+        })
+        .expect("line 2 rect");
+        assert!((r2.y - line2_y).abs() < 1e-6);
+        let first_on_l2 = (prefix_u16..prefix_u16 + path_u16)
+            .filter_map(|i| cells[i])
+            .find(|r| (r.y - line2_y).abs() < 1e-6)
+            .unwrap();
+        assert!((r2.x - first_on_l2.x).abs() < 1e-6);
+        assert!(((r2.x + r2.width) - (last_r.x + last_r.width)).abs() < 1e-6);
+        // Cursor cell must lie inside returned rect (ensuring hit_matches_point succeeds).
+        let cursor_cell = cells[hover_l2].unwrap();
+        assert!(r2.contains_padded(cursor_cell.x + 1.0, cursor_cell.y + 1.0, 0.0));
+    }
+
+    #[test]
+    fn three_line_wrapped_path_highlights_middle_line_accurately() {
+        let path = "/workspace/very-long-org-name/project-alpha/packages/core-runtime/src/modules/documentation/中文标题长路径测试文档-2026-12-23.md";
+        let path_u16 = path.encode_utf16().count();
+
+        // Wrap tightly at 45 columns so the path spans 3 visual lines.
+        let cells = build_terminal_cells(path, 20.0, 60.0, 8.0, 20.0, 45);
+        let line2_y = 80.0;
+
+        let line2_indices: Vec<usize> = (0..path_u16)
+            .filter(|&i| cells[i].is_some_and(|r| (r.y - line2_y).abs() < 1e-6))
+            .collect();
+        assert!(line2_indices.len() >= 10, "expected a substantial middle line");
+
+        let mid_cursor = line2_indices[line2_indices.len() / 2];
+        let rect = resolve_visual_line_span_rect(0, path_u16, mid_cursor, |idx| {
+            cells.get(idx).copied().flatten()
+        })
+        .expect("middle line rect");
+
+        let first_l2 = cells[*line2_indices.first().unwrap()].unwrap();
+        let last_l2 = cells[*line2_indices.last().unwrap()].unwrap();
+        assert!((rect.y - line2_y).abs() < 1e-6);
+        assert!((rect.x - first_l2.x).abs() < 1e-6);
+        assert!(((rect.x + rect.width) - (last_l2.x + last_l2.width)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn physical_wrapped_path_with_indent_trims_leading_spaces_on_line_2() {
+        let text = "  说明：/workspace/demo/sub-dir/  \n     薪资调整确认文档-2026-12-23.md";
+        let span_start = "  说明：".encode_utf16().count();
+        let span_len = text.encode_utf16().count() - span_start;
+        let cells = build_terminal_cells(text, 10.0, 100.0, 8.0, 18.0, 80);
+
+        let cjk_offset = text.find("薪资").unwrap();
+        let cjk_u16 = text[..cjk_offset].encode_utf16().count();
+        let rect = resolve_visual_line_span_rect_with_text(
+            span_start,
+            span_len,
+            cjk_u16 + 2,
+            Some((0, text)),
+            |idx| cells.get(idx).copied().flatten(),
+        )
+        .expect("physical wrap line 2 rect");
+
+        let expected_start = cells[cjk_u16].unwrap();
+        let expected_end = cells[text.encode_utf16().count() - 1].unwrap();
+        assert!((rect.y - expected_start.y).abs() < 1e-6);
+        assert!((rect.x - expected_start.x).abs() < 1e-6);
+        assert!(((rect.x + rect.width) - (expected_end.x + expected_end.width)).abs() < 1e-6);
+    }
+}

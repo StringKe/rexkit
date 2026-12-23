@@ -69,15 +69,72 @@ impl JoinedLine {
         for l in lines {
             let j_start = text.len();
             let slice = &orig[l.byte_start..l.byte_end];
-            text.push_str(slice);
-            segments.push((j_start, l.byte_start, slice.len()));
+            if !slice.is_empty() {
+                text.push_str(slice);
+                segments.push((j_start, l.byte_start, slice.len()));
+            }
         }
         Self { text, segments }
     }
 
+    /// Joins physical lines while trimming TUI soft-wrap artifacts:
+    /// - Trailing padding whitespace (and matching right-hand box border) on non-last lines
+    /// - Leading indentation and optional TUI continuation gutter (`│ `, `> `, `┃ `, `║ `) on non-first lines
+    ///
+    /// Returns `None` if any continuation line starts with an explicit independent path or list marker
+    /// (e.g. `./`, `../`, `~/`, `file://`, `- `) to prevent merging unrelated items across lines.
+    fn from_physical_trimmed_wrap(orig: &str, lines: &[PhysicalLine]) -> Option<Self> {
+        if lines.len() <= 1 {
+            return Some(Self::from_physical(orig, lines));
+        }
+
+        let total_len: usize = lines.iter().map(|l| l.byte_end - l.byte_start).sum();
+        let mut text = String::with_capacity(total_len);
+        let mut segments = Vec::with_capacity(lines.len());
+
+        for (idx, l) in lines.iter().enumerate() {
+            let raw_line = &orig[l.byte_start..l.byte_end];
+            let mut seg_start = l.byte_start;
+            let mut seg_end = l.byte_end;
+
+            if idx > 0 {
+                let skip = continuation_prefix_len(raw_line);
+                seg_start += skip;
+                let cont = &orig[seg_start..seg_end];
+                if cont.is_empty() || starts_with_independent_item(cont) {
+                    return None;
+                }
+            }
+
+            if idx + 1 < lines.len() {
+                let slice = &orig[seg_start..seg_end];
+                let mut trimmed = slice.trim_end_matches([' ', '\t']);
+                // If the line is framed by a left box border, also strip a matching right box border.
+                if let Some(left_border) = leading_box_border(raw_line) {
+                    if let Some(without_right) = trimmed.strip_suffix(left_border) {
+                        trimmed = without_right.trim_end_matches([' ', '\t']);
+                    }
+                }
+                seg_end = seg_start + trimmed.len();
+                if seg_end <= seg_start {
+                    return None;
+                }
+            }
+
+            let slice = &orig[seg_start..seg_end];
+            if !slice.is_empty() {
+                let j_start = text.len();
+                text.push_str(slice);
+                segments.push((j_start, seg_start, slice.len()));
+            }
+        }
+
+        Some(Self { text, segments })
+    }
+
     fn orig_to_joined(&self, orig_byte: usize) -> Option<usize> {
         for &(j_start, o_start, len) in &self.segments {
-            if orig_byte >= o_start && orig_byte <= o_start + len {
+            if orig_byte >= o_start && orig_byte < o_start + len {
                 return Some(j_start + (orig_byte - o_start));
             }
         }
@@ -120,11 +177,145 @@ impl JoinedLine {
     }
 }
 
+fn leading_box_border(line: &str) -> Option<char> {
+    let ch = line.trim_start_matches([' ', '\t']).chars().next()?;
+    matches!(ch, '│' | '┃' | '║').then_some(ch)
+}
+
+fn continuation_prefix_len(s: &str) -> usize {
+    let mut rest = s;
+    loop {
+        let after_ws = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_gutter) = after_ws
+            .strip_prefix('│')
+            .or_else(|| after_ws.strip_prefix('>'))
+            .or_else(|| after_ws.strip_prefix('┃'))
+            .or_else(|| after_ws.strip_prefix('║'))
+        {
+            rest = after_gutter;
+            continue;
+        }
+        rest = after_ws;
+        break;
+    }
+    s.len() - rest.len()
+}
+
+fn starts_with_independent_item(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("~/")
+        || lower.starts_with("file://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("ssh://")
+    {
+        return true;
+    }
+    // Markdown bullet / numbered list item marker (e.g. `- ./b.md`, `* foo`, `1. bar`)
+    if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") {
+        return true;
+    }
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &s[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return true;
+        }
+    }
+    false
+}
+
+fn hit_touches_line_boundary(text: &str, phys_lines: &[PhysicalLine], hit: &HitTarget) -> bool {
+    let HitTarget::Path(target) = hit else {
+        return false;
+    };
+    let Some((u16_start, u16_len)) = target.span_utf16 else {
+        return false;
+    };
+    if u16_len == 0 || phys_lines.len() <= 1 {
+        return false;
+    }
+
+    let orig_start = utf16_to_byte_offset(text, u16_start);
+    let orig_end = utf16_to_byte_offset(text, u16_start + u16_len);
+    let start_line = find_line_for_byte(phys_lines, orig_start);
+    let end_probe = orig_end.saturating_sub(1).max(orig_start);
+    let end_line = find_line_for_byte(phys_lines, end_probe);
+
+    let touches_start = if start_line > 0 {
+        let line_start = phys_lines[start_line].byte_start;
+        let prefix = &text[line_start..orig_start.max(line_start)];
+        continuation_prefix_len(prefix) == prefix.len()
+    } else {
+        false
+    };
+
+    let touches_end = if end_line + 1 < phys_lines.len() {
+        let line_end = phys_lines[end_line].byte_end;
+        let suffix = &text[orig_end.min(line_end)..line_end];
+        let trimmed = suffix.trim_end_matches([' ', '\t']);
+        let trimmed = if let Some(border) = leading_box_border(&text[phys_lines[end_line].byte_start..line_end]) {
+            trimmed
+                .strip_suffix(border)
+                .map(|s| s.trim_end_matches([' ', '\t']))
+                .unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        // Either nothing remains after the match on this line, or only glued non-whitespace chars
+        // (e.g. a trailing CJK segment peeled during single-line resolution).
+        trimmed.is_empty() || !trimmed.chars().any(char::is_whitespace)
+    } else {
+        false
+    };
+
+    touches_start || touches_end
+}
+
+fn is_strictly_better_path_hit(cand: &ResolvedTarget, best: &ResolvedTarget) -> bool {
+    let cand_depth = cand.path.components().count();
+    let best_depth = best.path.components().count();
+    let cand_path_len = cand.path.as_os_str().len();
+    let best_path_len = best.path.as_os_str().len();
+
+    if cand_depth > best_depth && cand.raw.len() > best.raw.len() {
+        return true;
+    }
+    if cand_path_len > best_path_len && cand.raw.len() > best.raw.len() {
+        return true;
+    }
+    if cand.path == best.path && cand.raw.len() > best.raw.len() {
+        let cand_has_loc = cand.line.is_some() || cand.column.is_some() || cand.anchor.is_some();
+        let best_has_loc = best.line.is_some() || best.column.is_some() || best.anchor.is_some();
+        if cand_has_loc && (!best_has_loc || (cand.column.is_some() && best.column.is_none())) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pick_better_hit(current: Option<HitTarget>, candidate: HitTarget) -> Option<HitTarget> {
+    match (current, candidate) {
+        (None, cand) => Some(cand),
+        (Some(HitTarget::Path(best)), HitTarget::Path(cand)) => {
+            if is_strictly_better_path_hit(&cand, &best) {
+                Some(HitTarget::Path(cand))
+            } else {
+                Some(HitTarget::Path(best))
+            }
+        }
+        (Some(best), _) => Some(best),
+    }
+}
+
 /// Detects a path, Mermaid block, or passthrough URL at the given UTF-16 cursor offset.
 ///
 /// Supports terminal soft-wrap rejoining (using `columns` when known, and heuristic neighbor-line
-/// joining when `columns` is `None`), CJK/Emoji UTF-16 conversion, quoted/escaped-space paths,
-/// Markdown links, Python/Rust diagnostics, and Mermaid fenced blocks.
+/// joining with optional TUI continuation-indent trimming), CJK/Emoji UTF-16 conversion,
+/// quoted/escaped-space paths, Markdown links, Python/Rust diagnostics, and Mermaid fenced blocks.
 pub fn detect_at_utf16(
     text: &str,
     utf16_offset: usize,
@@ -158,62 +349,100 @@ pub fn detect_at_utf16(
     }
     let line_idx = find_line_for_byte(&phys_lines, cursor_byte);
 
+    let mut best_hit: Option<HitTarget> = None;
+
     // 2. If `columns` is provided, build soft-wrapped logical line around `line_idx`.
     if let Some(cols) = columns.filter(|&c| c > 0) {
         let (group_start, group_end) = soft_wrap_group(text, &phys_lines, line_idx, cols);
         let joined = JoinedLine::from_physical(text, &phys_lines[group_start..=group_end]);
         if let Some(j_cursor) = joined.orig_to_joined(cursor_byte) {
             if let Some(hit) = detect_on_joined_line(text, &joined, j_cursor, ctx) {
-                return Some(hit);
+                if matches!(hit, HitTarget::PassthroughUrl(_)) {
+                    return Some(hit);
+                }
+                best_hit = pick_better_hit(best_hit, hit);
+                if let Some(ref current) = best_hit {
+                    if !hit_touches_line_boundary(text, &phys_lines, current) {
+                        return best_hit;
+                    }
+                }
             }
         }
     }
 
     // 3. Try the current physical line directly.
-    let single = JoinedLine::from_physical(text, &phys_lines[line_idx..=line_idx]);
-    if let Some(j_cursor) = single.orig_to_joined(cursor_byte) {
-        if let Some(hit) = detect_on_joined_line(text, &single, j_cursor, ctx) {
-            return Some(hit);
-        }
-    }
-
-    // 4. Heuristic soft-wrap fallback when `columns` is None (or column width didn't match exact wrap):
-    //    try joining neighboring lines around `line_idx` and re-resolving.
-    let mut candidate_ranges: Vec<(usize, usize)> = Vec::new();
-    if line_idx > 0 && line_idx + 1 < phys_lines.len() {
-        candidate_ranges.push((line_idx - 1, line_idx + 1));
-    }
-    if line_idx > 0 {
-        candidate_ranges.push((line_idx - 1, line_idx));
-    }
-    if line_idx + 1 < phys_lines.len() {
-        candidate_ranges.push((line_idx, line_idx + 1));
-    }
-    if line_idx >= 2 {
-        candidate_ranges.push((line_idx - 2, line_idx));
-    }
-    if line_idx + 2 < phys_lines.len() {
-        candidate_ranges.push((line_idx, line_idx + 2));
-    }
-
-    for (start_l, end_l) in candidate_ranges {
-        // Only join adjacent lines if none of the joined boundaries is an empty line.
-        if (start_l..end_l).any(|i| {
-            let a = &text[phys_lines[i].byte_start..phys_lines[i].byte_end];
-            let b = &text[phys_lines[i + 1].byte_start..phys_lines[i + 1].byte_end];
-            a.trim().is_empty() || b.trim().is_empty()
-        }) {
-            continue;
-        }
-        let joined = JoinedLine::from_physical(text, &phys_lines[start_l..=end_l]);
-        if let Some(j_cursor) = joined.orig_to_joined(cursor_byte) {
-            if let Some(hit) = detect_on_joined_line(text, &joined, j_cursor, ctx) {
-                return Some(hit);
+    if best_hit.is_none() {
+        let single = JoinedLine::from_physical(text, &phys_lines[line_idx..=line_idx]);
+        if let Some(j_cursor) = single.orig_to_joined(cursor_byte) {
+            if let Some(hit) = detect_on_joined_line(text, &single, j_cursor, ctx) {
+                if matches!(hit, HitTarget::PassthroughUrl(_)) {
+                    return Some(hit);
+                }
+                best_hit = pick_better_hit(best_hit, hit);
+                if let Some(ref current) = best_hit {
+                    if !hit_touches_line_boundary(text, &phys_lines, current) {
+                        return best_hit;
+                    }
+                }
             }
         }
     }
 
-    None
+    // 4. Heuristic cross-line joining (up to 3 lines):
+    //    Runs when single-line failed OR when single-line matched a boundary token (e.g. a parent
+    //    directory at line end) that may be a truncated prefix of a deeper wrapped path.
+    //    Tries raw join first, then continuation-trimmed join (strips trailing padding & TUI margins).
+    let mut candidate_ranges: Vec<(usize, usize)> = Vec::new();
+    if line_idx > 0 && line_idx + 1 < phys_lines.len() {
+        candidate_ranges.push((line_idx - 1, line_idx + 1));
+    }
+    if line_idx + 2 < phys_lines.len() {
+        candidate_ranges.push((line_idx, line_idx + 2));
+    }
+    if line_idx >= 2 {
+        candidate_ranges.push((line_idx - 2, line_idx));
+    }
+    if line_idx + 1 < phys_lines.len() {
+        candidate_ranges.push((line_idx, line_idx + 1));
+    }
+    if line_idx > 0 {
+        candidate_ranges.push((line_idx - 1, line_idx));
+    }
+
+    for (start_l, end_l) in candidate_ranges {
+        // Only join adjacent lines if none of the lines in the span is blank.
+        if (start_l..=end_l).any(|i| {
+            let s = &text[phys_lines[i].byte_start..phys_lines[i].byte_end];
+            s.trim().is_empty()
+        }) {
+            continue;
+        }
+
+        // 4a. Raw join
+        let raw_joined = JoinedLine::from_physical(text, &phys_lines[start_l..=end_l]);
+        if let Some(j_cursor) = raw_joined.orig_to_joined(cursor_byte) {
+            if let Some(hit @ HitTarget::Path(_)) =
+                detect_on_joined_line(text, &raw_joined, j_cursor, ctx)
+            {
+                best_hit = pick_better_hit(best_hit, hit);
+            }
+        }
+
+        // 4b. Trimmed-wrap join (handles TUI continuation indent / `│ ` / `> ` margins / trailing padding)
+        if let Some(trim_joined) =
+            JoinedLine::from_physical_trimmed_wrap(text, &phys_lines[start_l..=end_l])
+        {
+            if let Some(j_cursor) = trim_joined.orig_to_joined(cursor_byte) {
+                if let Some(hit @ HitTarget::Path(_)) =
+                    detect_on_joined_line(text, &trim_joined, j_cursor, ctx)
+                {
+                    best_hit = pick_better_hit(best_hit, hit);
+                }
+            }
+        }
+    }
+
+    best_hit
 }
 
 /// Directly parses a single user/CLI input string (path, line/col, anchor, `file://`,

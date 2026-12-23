@@ -85,7 +85,10 @@ pub fn compute_overlay_layout(
     text_height: f64,
     screen_visible: Option<AppKitRect>,
 ) -> OverlayLayout {
-    let underline_w = hit_ns.width.clamp(16.0, 960.0);
+    let max_underline_w = screen_visible
+        .map(|vis| (vis.width - MARGIN * 2.0).max(960.0))
+        .unwrap_or(2400.0);
+    let underline_w = hit_ns.width.clamp(16.0, max_underline_w);
     let underline_x = hit_ns.x;
     let underline_y = hit_ns.y - UNDERLINE_HEIGHT;
 
@@ -618,5 +621,28 @@ mod tests {
         assert!(t.chars().count() <= 32);
         assert!(t.contains('…'));
         assert!(t.ends_with("[Cursor]"));
+    }
+
+    #[test]
+    fn overlay_layout_allows_1350px_wide_underline_without_960px_truncation() {
+        let vis = AppKitRect {
+            x: 0.0,
+            y: 0.0,
+            width: 2056.0,
+            height: 1290.0,
+        };
+        let wide_hit = AppKitRect {
+            x: 120.0,
+            y: 600.0,
+            width: 1350.0,
+            height: 18.5,
+        };
+        let layout = compute_overlay_layout(wide_hit, 360.0, 16.0, Some(vis));
+        assert!((layout.underline_local.width - 1350.0).abs() < 1e-6);
+        assert!(layout.panel_frame.width >= 1350.0);
+        // Pill remains compact and within screen bounds.
+        assert!(layout.pill_local.width <= 560.0);
+        let pill_right = layout.panel_frame.x + layout.pill_local.x + layout.pill_local.width;
+        assert!(pill_right <= vis.x + vis.width - MARGIN + 0.01);
     }
 }
