@@ -1,23 +1,22 @@
 use crate::config::{Config, PreviewMode};
 use crate::hub::{DiffAnnotation, DiffFile, DiffSnapshot, HubService};
-use crate::preview::tui_md::{format_footer_bar, truncate_display};
+use crate::preview::tui_md::{SyncTerm, format_footer_bar};
 use crate::preview::{PreviewOpenOptions, open_diff_review_with_opts};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Local;
-use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use crossterm::execute;
-use crossterm::style::{
-    Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState,
 };
-use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
-use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Duration;
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffFocus {
@@ -33,26 +32,7 @@ struct RenderedDiffRow {
     text: String,
 }
 
-struct TerminalGuard;
-
-impl TerminalGuard {
-    fn enter() -> Result<Self> {
-        terminal::enable_raw_mode().context("failed to enable raw terminal mode")?;
-        let mut out = io::stdout();
-        execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let mut out = io::stdout();
-        let _ = execute!(out, Show, DisableMouseCapture, LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-/// Interactive embedded terminal color Diff viewer (`rexkit embed-view diff`).
+/// Interactive embedded terminal color Diff viewer (`rexkit embed-view diff`) powered by `ratatui`.
 /// Press `w` to pop out the full WKWebView line-annotation & batch-send window.
 pub fn run_embed_diff(
     path: PathBuf,
@@ -75,8 +55,8 @@ pub fn run_embed_diff(
         svc.diff_collect(&path_str, base_ref.as_deref())
     };
 
-    let _term = TerminalGuard::enter()?;
-    let (mut cols, mut rows) = terminal::size().unwrap_or((110, 34));
+    let mut term = SyncTerm::enter()?;
+    let (mut _cols, mut rows) = term.size();
 
     let mut snapshot = load_snapshot();
     let mut selected_file: usize = 0;
@@ -84,17 +64,18 @@ pub fn run_embed_diff(
     let mut focus = DiffFocus::Files;
     let mut status_msg = format!("已加载 {}", Local::now().format("%H:%M:%S"));
 
-    draw_diff_screen(
-        snapshot.as_ref().ok(),
-        snapshot.as_ref().err().map(|e| e.to_string()).as_deref(),
-        &display_title,
-        selected_file,
-        scroll,
-        focus,
-        &status_msg,
-        cols,
-        rows,
-    )?;
+    term.draw_sync(|f| {
+        render_diff_ui(
+            f,
+            snapshot.as_ref().ok(),
+            snapshot.as_ref().err().map(|e| e.to_string()).as_deref(),
+            &display_title,
+            selected_file,
+            scroll,
+            focus,
+            &status_msg,
+        );
+    })?;
 
     loop {
         if !event::poll(Duration::from_millis(80))? {
@@ -104,14 +85,18 @@ pub fn run_embed_diff(
         let current_rows_len = snapshot
             .as_ref()
             .ok()
-            .and_then(|s| s.files.get(selected_file).map(|f| build_diff_rows(f, &s.annotations).len()))
+            .and_then(|s| {
+                s.files
+                    .get(selected_file)
+                    .map(|f| build_diff_rows(f, &s.annotations).len())
+            })
             .unwrap_or(0);
-        let body_h = rows.saturating_sub(2) as usize;
+        let body_h = rows.saturating_sub(4) as usize;
         let max_scroll = current_rows_len.saturating_sub(body_h.max(1));
 
         match event::read()? {
             Event::Resize(nc, nr) => {
-                cols = nc;
+                _cols = nc;
                 rows = nr;
             }
             Event::Mouse(me) => match me.kind {
@@ -179,11 +164,11 @@ pub fn run_embed_diff(
                     KeyCode::Char('r') => {
                         snapshot = load_snapshot();
                         let fc = snapshot.as_ref().map(|s| s.files.len()).unwrap_or(0);
-                        if fc == 0 {
-                            selected_file = 0;
+                        selected_file = if fc == 0 {
+                            0
                         } else {
-                            selected_file = selected_file.min(fc - 1);
-                        }
+                            selected_file.min(fc - 1)
+                        };
                         scroll = 0;
                         status_msg = format!("已刷新 {}", Local::now().format("%H:%M:%S"));
                     }
@@ -210,17 +195,18 @@ pub fn run_embed_diff(
             _ => continue,
         }
 
-        draw_diff_screen(
-            snapshot.as_ref().ok(),
-            snapshot.as_ref().err().map(|e| e.to_string()).as_deref(),
-            &display_title,
-            selected_file,
-            scroll,
-            focus,
-            &status_msg,
-            cols,
-            rows,
-        )?;
+        term.draw_sync(|f| {
+            render_diff_ui(
+                f,
+                snapshot.as_ref().ok(),
+                snapshot.as_ref().err().map(|e| e.to_string()).as_deref(),
+                &display_title,
+                selected_file,
+                scroll,
+                focus,
+                &status_msg,
+            );
+        })?;
     }
 
     Ok(())
@@ -235,7 +221,7 @@ fn build_diff_rows(file: &DiffFile, annotations: &[DiffAnnotation]) -> Vec<Rende
 
     if file.is_binary {
         rows.push(RenderedDiffRow {
-            fg: Color::Rgb { r: 166, g: 173, b: 200 },
+            fg: Color::Rgb(166, 173, 200),
             bg: None,
             bold: false,
             text: "  [二进制文件变更，跳过逐行展示]".into(),
@@ -245,7 +231,7 @@ fn build_diff_rows(file: &DiffFile, annotations: &[DiffAnnotation]) -> Vec<Rende
 
     if file.hunks.is_empty() {
         rows.push(RenderedDiffRow {
-            fg: Color::Rgb { r: 140, g: 146, b: 165 },
+            fg: Color::Rgb(140, 146, 165),
             bg: None,
             bold: false,
             text: "  （无文本行差异）".into(),
@@ -255,8 +241,8 @@ fn build_diff_rows(file: &DiffFile, annotations: &[DiffAnnotation]) -> Vec<Rende
 
     for hunk in &file.hunks {
         rows.push(RenderedDiffRow {
-            fg: Color::Rgb { r: 180, g: 162, b: 255 },
-            bg: Some(Color::Rgb { r: 30, g: 32, b: 44 }),
+            fg: Color::Rgb(180, 162, 255),
+            bg: Some(Color::Rgb(30, 32, 44)),
             bold: true,
             text: format!(" {}", hunk.header),
         });
@@ -274,15 +260,15 @@ fn build_diff_rows(file: &DiffFile, annotations: &[DiffAnnotation]) -> Vec<Rende
             let (prefix, fg, bg) = match line.kind.as_str() {
                 "add" | "added" | "+" => (
                     "+",
-                    Color::Rgb { r: 142, g: 235, b: 160 },
-                    Some(Color::Rgb { r: 22, g: 46, b: 30 }),
+                    Color::Rgb(142, 235, 160),
+                    Some(Color::Rgb(22, 46, 30)),
                 ),
                 "del" | "delete" | "deleted" | "remove" | "-" => (
                     "-",
-                    Color::Rgb { r: 255, g: 148, b: 148 },
-                    Some(Color::Rgb { r: 54, g: 24, b: 28 }),
+                    Color::Rgb(255, 148, 148),
+                    Some(Color::Rgb(54, 24, 28)),
                 ),
-                _ => (" ", Color::Rgb { r: 210, g: 215, b: 230 }, None),
+                _ => (" ", Color::Rgb(210, 215, 230), None),
             };
 
             rows.push(RenderedDiffRow {
@@ -296,9 +282,9 @@ fn build_diff_rows(file: &DiffFile, annotations: &[DiffAnnotation]) -> Vec<Rende
                 for ann in file_anns.iter().filter(|a| a.end_line == new_ln) {
                     let badge = if ann.resolved { "已解决" } else { "批注" };
                     let color = if ann.resolved {
-                        Color::Rgb { r: 110, g: 180, b: 120 }
+                        Color::Rgb(110, 180, 120)
                     } else {
-                        Color::Rgb { r: 240, g: 170, b: 60 }
+                        Color::Rgb(240, 170, 60)
                     };
                     let range = if ann.start_line == ann.end_line {
                         format!("L{}", ann.start_line)
@@ -307,9 +293,13 @@ fn build_diff_rows(file: &DiffFile, annotations: &[DiffAnnotation]) -> Vec<Rende
                     };
                     rows.push(RenderedDiffRow {
                         fg: color,
-                        bg: Some(Color::Rgb { r: 42, g: 36, b: 24 }),
+                        bg: Some(Color::Rgb(42, 36, 24)),
                         bold: !ann.resolved,
-                        text: format!("          [{badge} #{id} {range}] {}", ann.comment, id = ann.id),
+                        text: format!(
+                            "          [{badge} #{id} {range}] {}",
+                            ann.comment,
+                            id = ann.id
+                        ),
                     });
                 }
             }
@@ -321,15 +311,16 @@ fn build_diff_rows(file: &DiffFile, annotations: &[DiffAnnotation]) -> Vec<Rende
 
 fn file_status_badge(status: &str) -> (&'static str, Color) {
     match status.to_ascii_lowercase().as_str() {
-        "added" | "a" | "untracked" | "?" => ("A", Color::Rgb { r: 63, g: 185, b: 80 }),
-        "deleted" | "d" => ("D", Color::Rgb { r: 248, g: 81, b: 73 }),
-        "renamed" | "r" => ("R", Color::Rgb { r: 167, g: 139, b: 250 }),
-        _ => ("M", Color::Rgb { r: 240, g: 160, b: 32 }),
+        "added" | "a" | "untracked" | "?" => ("A", Color::Rgb(63, 185, 80)),
+        "deleted" | "d" => ("D", Color::Rgb(248, 81, 73)),
+        "renamed" | "r" => ("R", Color::Rgb(167, 139, 250)),
+        _ => ("M", Color::Rgb(240, 160, 32)),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_diff_screen(
+fn render_diff_ui(
+    f: &mut Frame<'_>,
     snapshot: Option<&DiffSnapshot>,
     err_msg: Option<&str>,
     title: &str,
@@ -337,26 +328,22 @@ fn draw_diff_screen(
     scroll: usize,
     focus: DiffFocus,
     status_msg: &str,
-    cols: u16,
-    rows: u16,
-) -> Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let cols_u = cols as usize;
-    let body_rows = rows.saturating_sub(2) as usize;
+) {
+    let area = f.area();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
+        .split(area);
 
     // Header
-    execute!(
-        out,
-        MoveTo(0, 0),
-        SetBackgroundColor(Color::Rgb { r: 28, g: 31, b: 42 }),
-        SetForegroundColor(Color::Rgb { r: 235, g: 240, b: 255 }),
-        SetAttribute(Attribute::Bold)
-    )?;
     let header_text = if let Some(s) = snapshot {
         let open_anns = s.annotations.iter().filter(|a| !a.resolved).count();
         format!(
-            " ± {title}  ({} vs {})  {} 文件  +{} -{}  批注:{} ",
+            "± {title}  ({} vs {})  {} 文件  +{} -{}  批注:{}",
             s.branch.as_deref().unwrap_or("HEAD"),
             s.base_ref,
             s.files.len(),
@@ -365,138 +352,179 @@ fn draw_diff_screen(
             open_anns
         )
     } else {
-        format!(" ± {title} ")
+        format!("± {title}")
     };
-    let clipped_h = truncate_display(&header_text, cols_u);
-    let pad_h = cols_u.saturating_sub(UnicodeWidthStr::width(clipped_h.as_str()));
-    write!(out, "{clipped_h}{}", " ".repeat(pad_h))?;
-    execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
-
-    for r in 0..body_rows {
-        execute!(out, MoveTo(0, (r + 1) as u16), Clear(ClearType::CurrentLine))?;
-    }
+    f.render_widget(
+        Paragraph::new(format_footer_bar(&header_text, "", area.width as usize)).style(
+            Style::default()
+                .bg(Color::Rgb(28, 31, 42))
+                .fg(Color::Rgb(235, 240, 255))
+                .add_modifier(Modifier::BOLD),
+        ),
+        chunks[0],
+    );
 
     if let Some(err) = err_msg {
-        execute!(
-            out,
-            MoveTo(2, 2),
-            SetForegroundColor(Color::Rgb { r: 248, g: 81, b: 73 }),
-            SetAttribute(Attribute::Bold)
-        )?;
-        write!(out, "无法加载 Diff: {}", truncate_display(err, cols_u.saturating_sub(16)))?;
-        execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!(" 无法加载 Diff: {err}"),
+                Style::default()
+                    .fg(Color::Rgb(248, 81, 73))
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Rgb(248, 81, 73))),
+            ),
+            chunks[1],
+        );
     } else if let Some(snap) = snapshot {
         if snap.files.is_empty() {
-            execute!(
-                out,
-                MoveTo(2, 2),
-                SetForegroundColor(Color::Rgb { r: 140, g: 148, b: 168 })
-            )?;
-            write!(out, "当前工作区相对 {} 无变更文件", snap.base_ref)?;
-            execute!(out, ResetColor)?;
+            f.render_widget(
+                Paragraph::new(format!(" 当前工作区相对 {} 无变更文件", snap.base_ref))
+                    .style(Style::default().fg(Color::Rgb(140, 148, 168)))
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(Color::Rgb(65, 70, 86))),
+                    ),
+                chunks[1],
+            );
         } else {
-            let left_w = if cols >= 92 {
-                ((cols_u * 32) / 100).clamp(26, 42)
-            } else {
-                0
-            };
-            let right_x = if left_w > 0 { left_w + 1 } else { 0 };
-            let right_w = cols_u.saturating_sub(right_x);
+            let hunks_area = if area.width >= 92 {
+                let body_chunks = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(32), Constraint::Percentage(68)])
+                    .split(chunks[1]);
 
-            if left_w > 0 {
-                let list_scroll = if selected_file >= body_rows {
-                    selected_file + 1 - body_rows
+                let items: Vec<ListItem<'static>> = snap
+                    .files
+                    .iter()
+                    .map(|file| {
+                        let (st_ch, st_col) = file_status_badge(&file.status);
+                        let ann_cnt = snap
+                            .annotations
+                            .iter()
+                            .filter(|a| a.file_path == file.path && !a.resolved)
+                            .count();
+                        let mut spans = vec![
+                            Span::styled(
+                                format!("{st_ch} "),
+                                Style::default().fg(st_col).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(file.path.clone()),
+                            Span::styled(
+                                format!(" +{}", file.additions),
+                                Style::default().fg(Color::Rgb(63, 185, 80)),
+                            ),
+                            Span::styled(
+                                format!("/-{}", file.deletions),
+                                Style::default().fg(Color::Rgb(248, 81, 73)),
+                            ),
+                        ];
+                        if ann_cnt > 0 {
+                            spans.push(Span::styled(
+                                format!(" [{ann_cnt}]"),
+                                Style::default().fg(Color::Rgb(240, 160, 32)),
+                            ));
+                        }
+                        ListItem::new(Line::from(spans))
+                    })
+                    .collect();
+
+                let mut list_state = ListState::default();
+                list_state.select(Some(selected_file.min(snap.files.len() - 1)));
+                let file_border = if focus == DiffFocus::Files {
+                    Color::Rgb(88, 166, 255)
                 } else {
-                    0
+                    Color::Rgb(65, 70, 86)
                 };
-                for (i, file) in snap.files.iter().skip(list_scroll).take(body_rows).enumerate() {
-                    let abs_idx = list_scroll + i;
-                    let is_sel = abs_idx == selected_file;
-                    execute!(out, MoveTo(0, (i + 1) as u16))?;
-                    if is_sel {
-                        let bg = if focus == DiffFocus::Files {
-                            Color::Rgb { r: 42, g: 56, b: 84 }
-                        } else {
-                            Color::Rgb { r: 34, g: 38, b: 50 }
-                        };
-                        execute!(out, SetBackgroundColor(bg))?;
-                    }
-                    let (st_ch, st_col) = file_status_badge(&file.status);
-                    let ann_cnt = snap
-                        .annotations
-                        .iter()
-                        .filter(|a| a.file_path == file.path && !a.resolved)
-                        .count();
-                    let stats = if ann_cnt > 0 {
-                        format!(" +{}/-{} [{}]", file.additions, file.deletions, ann_cnt)
-                    } else {
-                        format!(" +{}/-{}", file.additions, file.deletions)
-                    };
-                    execute!(out, SetForegroundColor(st_col), SetAttribute(Attribute::Bold))?;
-                    write!(out, " {st_ch} ")?;
-                    execute!(out, SetAttribute(Attribute::Reset))?;
-                    if is_sel {
-                        let bg = if focus == DiffFocus::Files {
-                            Color::Rgb { r: 42, g: 56, b: 84 }
-                        } else {
-                            Color::Rgb { r: 34, g: 38, b: 50 }
-                        };
-                        execute!(out, SetBackgroundColor(bg), SetForegroundColor(Color::Rgb { r: 245, g: 247, b: 255 }))?;
-                    } else {
-                        execute!(out, SetForegroundColor(Color::Rgb { r: 210, g: 215, b: 230 }))?;
-                    }
-                    let rem = left_w.saturating_sub(3);
-                    let line_txt = format!("{}{}", file.path, stats);
-                    let clipped = truncate_display(&line_txt, rem);
-                    let pad = rem.saturating_sub(UnicodeWidthStr::width(clipped.as_str()));
-                    write!(out, "{clipped}{}", " ".repeat(pad))?;
-                    execute!(out, ResetColor)?;
-                }
-
-                for r in 0..body_rows {
-                    execute!(
-                        out,
-                        MoveTo(left_w as u16, (r + 1) as u16),
-                        SetForegroundColor(Color::Rgb { r: 65, g: 70, b: 86 })
-                    )?;
-                    write!(out, "│")?;
-                    execute!(out, ResetColor)?;
-                }
-            }
+                let file_list = List::new(items)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(file_border))
+                            .title(format!(" 变更文件 ({}) ", snap.files.len())),
+                    )
+                    .highlight_style(
+                        Style::default()
+                            .bg(if focus == DiffFocus::Files {
+                                Color::Rgb(42, 56, 84)
+                            } else {
+                                Color::Rgb(34, 38, 50)
+                            })
+                            .fg(Color::Rgb(245, 247, 255))
+                            .add_modifier(Modifier::BOLD),
+                    );
+                f.render_stateful_widget(file_list, body_chunks[0], &mut list_state);
+                body_chunks[1]
+            } else {
+                chunks[1]
+            };
 
             if let Some(cur_file) = snap.files.get(selected_file) {
                 let diff_rows = build_diff_rows(cur_file, &snap.annotations);
-                for (i, row) in diff_rows.iter().skip(scroll).take(body_rows).enumerate() {
-                    execute!(out, MoveTo(right_x as u16, (i + 1) as u16))?;
-                    if let Some(bg) = row.bg {
-                        execute!(out, SetBackgroundColor(bg))?;
-                    }
-                    execute!(out, SetForegroundColor(row.fg))?;
-                    if row.bold {
-                        execute!(out, SetAttribute(Attribute::Bold))?;
-                    }
-                    let clipped = truncate_display(&row.text, right_w);
-                    let pad = right_w.saturating_sub(UnicodeWidthStr::width(clipped.as_str()));
-                    write!(out, "{clipped}{}", " ".repeat(pad))?;
-                    execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+                let total_rows = diff_rows.len();
+                let view_h = hunks_area.height.saturating_sub(2) as usize;
+                let lines: Vec<Line<'static>> = diff_rows
+                    .iter()
+                    .skip(scroll)
+                    .take(view_h)
+                    .map(|row| {
+                        let mut st = Style::default().fg(row.fg);
+                        if let Some(bg) = row.bg {
+                            st = st.bg(bg);
+                        }
+                        if row.bold {
+                            st = st.add_modifier(Modifier::BOLD);
+                        }
+                        Line::styled(row.text.clone(), st)
+                    })
+                    .collect();
+
+                let hunk_border = if focus == DiffFocus::Hunks {
+                    Color::Rgb(88, 166, 255)
+                } else {
+                    Color::Rgb(65, 70, 86)
+                };
+                f.render_widget(
+                    Paragraph::new(lines).block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(hunk_border))
+                            .title(format!(" {} ", cur_file.path)),
+                    ),
+                    hunks_area,
+                );
+
+                if total_rows > view_h {
+                    let mut sb = ScrollbarState::new(total_rows.saturating_sub(view_h)).position(scroll);
+                    f.render_stateful_widget(
+                        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                            .thumb_style(Style::default().fg(Color::Rgb(100, 140, 210))),
+                        hunks_area,
+                        &mut sb,
+                    );
                 }
             }
         }
     }
 
     // Footer
-    execute!(
-        out,
-        MoveTo(0, rows.saturating_sub(1)),
-        Clear(ClearType::CurrentLine),
-        SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
-        SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
-    )?;
     let keys = "[Tab] 切栏  [j/k] 滚动  [r] 刷新  [w] 独立窗行级批注与回传  [q] 关闭";
-    write!(out, "{}", format_footer_bar(keys, status_msg, cols_u))?;
-    execute!(out, ResetColor)?;
-    out.flush()?;
-    Ok(())
+    f.render_widget(
+        Paragraph::new(format_footer_bar(keys, status_msg, area.width as usize)).style(
+            Style::default()
+                .bg(Color::Rgb(24, 26, 34))
+                .fg(Color::Rgb(166, 173, 200)),
+        ),
+        chunks[2],
+    );
 }
 
 #[cfg(test)]
@@ -548,5 +576,19 @@ mod tests {
         assert!(rows[0].text.contains("@@ -1,2 +1,3 @@"));
         assert!(rows[2].text.contains("+     println!"));
         assert!(rows[3].text.contains("[批注 #7 L2] 改用 tracing"));
+    }
+
+    #[test]
+    fn diff_sync_frame_wraps_output_with_dec_mode_2026_markers() {
+        use crate::preview::tui_md::{SYNC_BEGIN, SYNC_END, render_ratatui_sync_frame};
+
+        let frame = render_ratatui_sync_frame(90, 22, |f| {
+            render_diff_ui(f, None, Some("boom"), "Diff", 0, 0, DiffFocus::Files, "ok");
+        })
+        .unwrap();
+        assert!(frame.starts_with(SYNC_BEGIN));
+        assert!(frame.ends_with(SYNC_END));
+        let s = String::from_utf8_lossy(&frame);
+        assert!(s.contains("boom"));
     }
 }

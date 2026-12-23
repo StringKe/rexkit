@@ -1622,6 +1622,9 @@ fn looks_like_error_text(s: &str) -> bool {
         || lower.contains("overloaded_error")
         || lower.contains("credit balance is too low")
         || lower.contains("cannot continue this conversation")
+        || lower.contains("don't share my internal instructions")
+        || lower.contains("don’t share my internal instructions")
+        || lower.contains("cannot share my internal instructions")
 }
 
 fn commit_regex() -> &'static Regex {

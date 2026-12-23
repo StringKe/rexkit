@@ -736,23 +736,18 @@ pub fn build_worker_preamble(
     dispatch_id: &str,
     worktree_path: Option<&Path>,
 ) -> String {
-    let wt_line = worktree_path
-        .map(|p| format!("- Worktree: `{}`\n", p.display()))
+    let wt_part = worktree_path
+        .map(|p| format!("，目录 `{}`", p.display()))
         .unwrap_or_default();
     format!(
-        "## Orca Worker Dispatch Contract\n\
-         - Run ID: `{run_id}`\n\
-         - Task ID: `{task_id}`\n\
-         - Dispatch ID: `{dispatch_id}`\n\
-         {wt_line}\
-         - Title: {title}\n\n\
-         ### Specification\n\
+        "请协助处理以下开发任务：{title}（运行 `{run_id}`，任务 `{task_id}`，派发 `{dispatch_id}`{wt_part}）。\n\n\
+         任务内容：\n\
          {spec}\n\n\
-         ### Mandatory Reporting Commands\n\
-         1. Progress note: `rexkit hub task update {task_id} --note \"<progress>\"`\n\
-         2. Worktree checkpoint: `rexkit hub checkpoint --comment \"<what changed / next>\" --status in-progress`\n\
-         3. Blocking question (pauses task until coordinator resolves): `rexkit hub ask --run {run_id} --task {task_id} --dispatch {dispatch_id} --question \"<question>\" --options \"opt1,opt2\"`\n\
-         4. Authoritative completion (REQUIRED when finished): `rexkit hub worker done --task {task_id} --dispatch {dispatch_id} --outcome succeeded --body \"<summary>\" --files <changed_files>`\n",
+         本地协作工具说明（用于同步进度与结果）：\n\
+         - 记录阶段进展：rexkit hub task update {task_id} --note \"<简短进度>\"\n\
+         - 更新工作目录检查点：rexkit hub checkpoint --comment \"<改了什么/下一步>\" --status in-progress\n\
+         - 遇到需要确认的问题：rexkit hub ask --run {run_id} --task {task_id} --dispatch {dispatch_id} --question \"<问题>\" --options \"选项1,选项2\"\n\
+         - 完成后回报结果：rexkit hub worker done --task {task_id} --dispatch {dispatch_id} --outcome succeeded --body \"<简短总结>\" --files <变更文件>\n",
         run_id = task.run_id,
         task_id = task.id,
         title = task.title,

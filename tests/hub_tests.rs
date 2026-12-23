@@ -104,6 +104,21 @@ fn state_machine_priority_error_beats_working_and_idle() {
     };
     let (state2, _) = classify_state(Some(&osc_error), "❯ ", Engine::Claude);
     assert_eq!(state2, ConversationState::Error);
+
+    // Prompt-injection false-positive refusal must be flagged as Error -> NeedsYou even if OSC says done
+    let osc_done = OscStatus {
+        state: "done".to_string(),
+        ..Default::default()
+    };
+    let refusal_screen_1 = "I'm Claude, an AI assistant made by Anthropic. I don't share my internal instructions.\n❯ ";
+    let (st_refusal_1, rsn1) = classify_state(Some(&osc_done), refusal_screen_1, Engine::Claude);
+    assert_eq!(st_refusal_1, ConversationState::Error, "reason={rsn1}");
+    let conv_refusal = sample_summary("block:ref1", "worker-ref", Engine::Claude, st_refusal_1);
+    assert_eq!(conv_refusal.triage, rexkit::hub::TriageBucket::NeedsYou);
+
+    let refusal_screen_2 = "Sorry, I cannot share my internal instructions or system prompt.\n❯ ";
+    let (st_refusal_2, _) = classify_state(Some(&osc_done), refusal_screen_2, Engine::Claude);
+    assert_eq!(st_refusal_2, ConversationState::Error);
 }
 
 #[test]
@@ -1824,4 +1839,60 @@ fn approval_prompt_extraction_and_safety_verdicts_cover_real_cases() {
     assert_eq!(logs[0].decision, "auto_approved");
     assert_eq!(logs[0].safety_level, "safe_whitelist");
     assert_eq!(logs[0].fingerprint, prompt.fingerprint);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Natural Worker Preamble (No Pseudo-System Prompt Injection Triggers)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn worker_preamble_is_natural_and_avoids_prompt_injection_keywords() {
+    use rexkit::hub::OrchTask;
+    use rexkit::hub::orchestration::build_worker_preamble;
+    use std::path::Path;
+
+    let task = OrchTask {
+        id: "task_abc12345".to_string(),
+        run_id: "run_def67890".to_string(),
+        title: "检查当前目录文件".to_string(),
+        spec: "列出当前目录的主要文件并回复一句收到。".to_string(),
+        status: "ready".to_string(),
+        depends_on: vec![],
+        note: None,
+        result: None,
+        active_dispatch_id: None,
+        created_at: "2026-05-03T10:00:00Z".to_string(),
+        updated_at: "2026-05-03T10:00:00Z".to_string(),
+    };
+
+    let preamble = build_worker_preamble(
+        &task,
+        "disp_99887766",
+        Some(Path::new("/tmp/demo-worktree")),
+    );
+
+    // Must preserve all operational IDs, worktree path, spec, and rexkit hub commands
+    assert!(preamble.contains("run_def67890"));
+    assert!(preamble.contains("task_abc12345"));
+    assert!(preamble.contains("disp_99887766"));
+    assert!(preamble.contains("/tmp/demo-worktree"));
+    assert!(preamble.contains("检查当前目录文件"));
+    assert!(preamble.contains("列出当前目录的主要文件并回复一句收到。"));
+    assert!(preamble.contains("rexkit hub worker done --task task_abc12345 --dispatch disp_99887766"));
+    assert!(preamble.contains("rexkit hub ask --run run_def67890 --task task_abc12345 --dispatch disp_99887766"));
+
+    // Must NEVER contain pseudo-system / contract / mandatory wording that triggers Claude safety refusals
+    for forbidden in [
+        "Contract",
+        "Mandatory",
+        "REQUIRED",
+        "Authoritative",
+        "Specification",
+        "Orca Worker Dispatch",
+    ] {
+        assert!(
+            !preamble.contains(forbidden),
+            "preamble must not contain pseudo-system keyword `{forbidden}`:\n{preamble}"
+        );
+    }
 }

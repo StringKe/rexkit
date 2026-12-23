@@ -341,7 +341,7 @@ fn error_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(safeguards flagged|cannot continue this conversation|API Error:\s*[0-9]+|Usage Policy|credit balance is too low|overloaded_error|rate_limit_error|Invalid bearer token|context_length_exceeded|ECONNREFUSED)",
+            r"(?i)(safeguards flagged|cannot continue this conversation|API Error:\s*[0-9]+|Usage Policy|credit balance is too low|overloaded_error|rate_limit_error|Invalid bearer token|context_length_exceeded|ECONNREFUSED|don['’]t share my internal instructions|cannot share my internal instructions)",
         )
         .expect("valid error regex")
     })

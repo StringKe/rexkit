@@ -5,19 +5,26 @@ use crate::preview::watcher::FileWatcher;
 use crate::preview::{PreviewOpenOptions, open_markdown_file_with_opts};
 use anyhow::{Context, Result};
 use chrono::Local;
-use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
-use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor};
-use crossterm::terminal::{
-    self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
-};
+use crossterm::style::Color;
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color as RColor, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState,
+};
+use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -987,6 +994,115 @@ fn render_gfm_table(
     lines.push(make_rule("└", "┴", "┘"));
 }
 
+/// DEC Synchronized Output (mode 2026) frame boundaries for tear-free / flicker-free TUI rendering.
+pub const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+pub const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+/// In-memory writer that buffers an entire `ratatui` diff frame so it can be written
+/// atomically to stdout in one `write_all` wrapped with DEC 2026 markers.
+#[derive(Clone, Default)]
+pub struct FrameBufferWriter {
+    buf: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+}
+
+impl FrameBufferWriter {
+    fn begin_sync(&self) {
+        let mut b = self.buf.borrow_mut();
+        b.clear();
+        b.extend_from_slice(SYNC_BEGIN);
+    }
+
+    fn finish_sync_into_vec(&self) -> Vec<u8> {
+        let mut b = self.buf.borrow_mut();
+        b.extend_from_slice(SYNC_END);
+        std::mem::take(&mut *b)
+    }
+}
+
+impl Write for FrameBufferWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.borrow_mut().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Shared `ratatui` terminal wrapper with cell-level double-buffered diffing +
+/// atomic DEC Synchronized Output (`\x1b[?2026h` ... `\x1b[?2026l`).
+pub struct SyncTerm {
+    terminal: Terminal<CrosstermBackend<FrameBufferWriter>>,
+    writer: FrameBufferWriter,
+}
+
+impl SyncTerm {
+    pub fn enter() -> Result<Self> {
+        terminal::enable_raw_mode().context("failed to enable raw terminal mode")?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        let writer = FrameBufferWriter::default();
+        let backend = CrosstermBackend::new(writer.clone());
+        let terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
+        Ok(Self { terminal, writer })
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        self.terminal
+            .size()
+            .map(|s| (s.width, s.height))
+            .unwrap_or_else(|_| terminal::size().unwrap_or((100, 32)))
+    }
+
+    /// Force a full redraw on the next `draw_sync` (e.g. after returning from an inline Kitty modal).
+    pub fn clear(&mut self) -> Result<()> {
+        self.terminal.clear()?;
+        Ok(())
+    }
+
+    /// Render a `ratatui` frame into memory, wrap with DEC 2026 markers, and flush atomically.
+    pub fn draw_sync<F>(&mut self, render: F) -> Result<()>
+    where
+        F: FnOnce(&mut Frame<'_>),
+    {
+        self.writer.begin_sync();
+        self.terminal.draw(render)?;
+        let bytes = self.writer.finish_sync_into_vec();
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        lock.write_all(&bytes)?;
+        lock.flush()?;
+        Ok(())
+    }
+}
+
+impl Drop for SyncTerm {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, Show, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// Render a `ratatui` frame into an in-memory DEC 2026 byte buffer for headless unit tests.
+pub fn render_ratatui_sync_frame<F>(width: u16, height: u16, render: F) -> Result<Vec<u8>>
+where
+    F: FnOnce(&mut Frame<'_>),
+{
+    let writer = FrameBufferWriter::default();
+    let backend = CrosstermBackend::new(writer.clone());
+    let mut terminal = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, width, height)),
+        },
+    )?;
+    writer.begin_sync();
+    terminal.draw(render)?;
+    Ok(writer.finish_sync_into_vec())
+}
+
 /// Fold `\r`, `\n`, `\t`, and control characters into single ASCII spaces so TUI status
 /// bars never wrap or break terminal layout on multi-line error messages.
 pub fn sanitize_single_line(text: &str) -> String {
@@ -1085,25 +1201,6 @@ pub fn find_anchor_line(doc: &RenderedDocument, anchor: &str) -> Option<usize> {
         .map(|t| t.line_idx)
 }
 
-struct TerminalGuard;
-
-impl TerminalGuard {
-    fn enter() -> Result<Self> {
-        terminal::enable_raw_mode().context("failed to enable raw terminal mode")?;
-        let mut out = io::stdout();
-        execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let mut out = io::stdout();
-        let _ = execute!(out, Show, DisableMouseCapture, LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
 struct CleanupGuard(Option<PathBuf>);
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
@@ -1113,7 +1210,7 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// Interactive embedded Markdown reader (`rexkit embed-view md`).
+/// Interactive embedded Markdown reader (`rexkit embed-view md`) powered by `ratatui`.
 pub fn run_embed_markdown(
     path: PathBuf,
     title: Option<String>,
@@ -1148,15 +1245,15 @@ pub fn run_embed_markdown(
         None
     };
 
-    let _term = TerminalGuard::enter()?;
-    let (mut cols, mut rows) = terminal::size().unwrap_or((100, 32));
+    let mut term = SyncTerm::enter()?;
+    let (mut cols, mut rows) = term.size();
     let mut show_toc = false;
     let mut toc_selected: usize = 0;
     let mut mermaid_cursor: usize = 0;
 
     let compute_content_width = |c: u16, toc_open: bool| -> usize {
-        let toc_w = if toc_open && c >= 70 { 26 } else { 0 };
-        (c as usize).saturating_sub(toc_w + 4).max(32)
+        let toc_w = if toc_open && c >= 72 { 28 } else { 0 };
+        (c as usize).saturating_sub(toc_w + 5).max(32)
     };
 
     let mut doc = render_markdown_document(&raw_content, compute_content_width(cols, show_toc));
@@ -1170,16 +1267,9 @@ pub fn run_embed_markdown(
         "离线内嵌阅读器".to_string()
     };
 
-    draw_markdown_screen(
-        &doc,
-        &display_title,
-        scroll,
-        show_toc,
-        toc_selected,
-        &status_msg,
-        cols,
-        rows,
-    )?;
+    term.draw_sync(|f| {
+        render_markdown_ui(f, &doc, &display_title, scroll, show_toc, toc_selected, &status_msg)
+    })?;
 
     loop {
         // Check hot reload notifications
@@ -1188,19 +1278,20 @@ pub fn run_embed_markdown(
             if let Ok(updated) = fs::read_to_string(&path) {
                 raw_content = updated;
                 doc = render_markdown_document(&raw_content, compute_content_width(cols, show_toc));
-                let max_scroll = doc.lines.len().saturating_sub(rows.saturating_sub(3) as usize);
+                let max_scroll = doc.lines.len().saturating_sub(rows.saturating_sub(4) as usize);
                 scroll = scroll.min(max_scroll);
                 status_msg = format!("已热重载 {}", Local::now().format("%H:%M:%S"));
-                draw_markdown_screen(
-                    &doc,
-                    &display_title,
-                    scroll,
-                    show_toc,
-                    toc_selected,
-                    &status_msg,
-                    cols,
-                    rows,
-                )?;
+                term.draw_sync(|f| {
+                    render_markdown_ui(
+                        f,
+                        &doc,
+                        &display_title,
+                        scroll,
+                        show_toc,
+                        toc_selected,
+                        &status_msg,
+                    )
+                })?;
             }
         }
 
@@ -1208,7 +1299,7 @@ pub fn run_embed_markdown(
             continue;
         }
 
-        let body_h = rows.saturating_sub(2) as usize;
+        let body_h = rows.saturating_sub(4) as usize;
         let max_scroll = doc.lines.len().saturating_sub(body_h.max(1));
 
         match event::read()? {
@@ -1216,7 +1307,7 @@ pub fn run_embed_markdown(
                 cols = nc;
                 rows = nr;
                 doc = render_markdown_document(&raw_content, compute_content_width(cols, show_toc));
-                scroll = scroll.min(doc.lines.len().saturating_sub(rows.saturating_sub(2) as usize));
+                scroll = scroll.min(doc.lines.len().saturating_sub(rows.saturating_sub(4) as usize));
             }
             Event::Mouse(me) => match me.kind {
                 MouseEventKind::ScrollDown => scroll = (scroll + 3).min(max_scroll),
@@ -1302,9 +1393,10 @@ pub fn run_embed_markdown(
                             mermaid_cursor = (idx + 1) % doc.mermaid_blocks.len();
                             let block = &doc.mermaid_blocks[idx];
                             run_mermaid_inline_modal(&block.code, &block.title, &cfg)?;
-                            let (nc, nr) = terminal::size().unwrap_or((cols, rows));
+                            let (nc, nr) = term.size();
                             cols = nc;
                             rows = nr;
+                            term.clear()?;
                             status_msg = format!("已返回文档（{}）", block.title);
                         }
                     }
@@ -1314,11 +1406,21 @@ pub fn run_embed_markdown(
                         } else {
                             let mut editor_cfg = cfg.clone();
                             editor_cfg.opener.markdown_action = MarkdownAction::Editor;
-                            let cwd = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+                            let cwd = path
+                                .parent()
+                                .map(|p| p.to_path_buf())
+                                .unwrap_or_else(|| PathBuf::from("."));
                             let ctx = ResolveContext::from_cwd(cwd);
                             let raw_p = path.to_string_lossy().to_string();
                             if let Some(HitTarget::Path(target)) = resolve_input(&raw_p, &ctx) {
-                                match dispatch_target_in_context(&target, false, &editor_cfg, None, None, false) {
+                                match dispatch_target_in_context(
+                                    &target,
+                                    false,
+                                    &editor_cfg,
+                                    None,
+                                    None,
+                                    false,
+                                ) {
                                     Ok(_) => status_msg = "已在编辑器中打开".into(),
                                     Err(err) => status_msg = format!("编辑器打开失败: {err}"),
                                 }
@@ -1343,37 +1445,93 @@ pub fn run_embed_markdown(
             _ => continue,
         }
 
-        draw_markdown_screen(
-            &doc,
-            &display_title,
-            scroll,
-            show_toc,
-            toc_selected,
-            &status_msg,
-            cols,
-            rows,
-        )?;
+        term.draw_sync(|f| {
+            render_markdown_ui(f, &doc, &display_title, scroll, show_toc, toc_selected, &status_msg)
+        })?;
     }
 
     Ok(())
 }
 
+fn to_ratatui_color(c: Color) -> RColor {
+    match c {
+        Color::Rgb { r, g, b } => RColor::Rgb(r, g, b),
+        Color::Reset => RColor::Reset,
+        Color::Black => RColor::Black,
+        Color::DarkGrey => RColor::DarkGray,
+        Color::Red => RColor::LightRed,
+        Color::DarkRed => RColor::Red,
+        Color::Green => RColor::LightGreen,
+        Color::DarkGreen => RColor::Green,
+        Color::Yellow => RColor::LightYellow,
+        Color::DarkYellow => RColor::Yellow,
+        Color::Blue => RColor::LightBlue,
+        Color::DarkBlue => RColor::Blue,
+        Color::Magenta => RColor::LightMagenta,
+        Color::DarkMagenta => RColor::Magenta,
+        Color::Cyan => RColor::LightCyan,
+        Color::DarkCyan => RColor::Cyan,
+        Color::White => RColor::White,
+        Color::Grey => RColor::Gray,
+        Color::AnsiValue(v) => RColor::Indexed(v),
+    }
+}
+
+fn styled_line_to_ratatui(line: &StyledLine) -> Line<'static> {
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .iter()
+        .map(|sp| {
+            let mut st = Style::default();
+            if let Some(fg) = sp.style.fg {
+                st = st.fg(to_ratatui_color(fg));
+            }
+            if let Some(bg) = sp.style.bg {
+                st = st.bg(to_ratatui_color(bg));
+            }
+            if sp.style.bold {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            if sp.style.italic {
+                st = st.add_modifier(Modifier::ITALIC);
+            }
+            if sp.style.dim {
+                st = st.add_modifier(Modifier::DIM);
+            }
+            if sp.style.underline {
+                st = st.add_modifier(Modifier::UNDERLINED);
+            }
+            if sp.style.strike {
+                st = st.add_modifier(Modifier::CROSSED_OUT);
+            }
+            Span::styled(sp.text.clone(), st)
+        })
+        .collect();
+    Line::from(spans)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn draw_markdown_screen(
+fn render_markdown_ui(
+    f: &mut Frame<'_>,
     doc: &RenderedDocument,
     title: &str,
     scroll: usize,
     show_toc: bool,
     toc_selected: usize,
     status_msg: &str,
-    cols: u16,
-    rows: u16,
-) -> Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+) {
+    let area = f.area();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
 
-    let cols_usize = cols as usize;
-    let body_rows = rows.saturating_sub(2) as usize;
+    let cols_usize = area.width as usize;
+    let body_rows = chunks[1].height.saturating_sub(2) as usize;
     let total_lines = doc.lines.len();
     let pct = if total_lines <= body_rows || total_lines == 0 {
         100
@@ -1382,119 +1540,106 @@ fn draw_markdown_screen(
     };
 
     // Header bar
-    execute!(
-        out,
-        MoveTo(0, 0),
-        SetBackgroundColor(Color::Rgb { r: 28, g: 31, b: 42 }),
-        SetForegroundColor(Color::Rgb { r: 235, g: 240, b: 255 }),
-        SetAttribute(Attribute::Bold)
-    )?;
-    let left_h = format!(" M  {title}");
     let mmd_badge = if doc.mermaid_blocks.is_empty() {
         String::new()
     } else {
         format!(" · ◇{} Mermaid ", doc.mermaid_blocks.len())
     };
-    let right_h = format!("{mmd_badge} {pct}% ");
-    let fill = cols_usize.saturating_sub(
-        UnicodeWidthStr::width(left_h.as_str()) + UnicodeWidthStr::width(right_h.as_str()),
+    let header_line = format_footer_bar(
+        &format!("M  {title}"),
+        &format!("{mmd_badge}{pct}%"),
+        cols_usize,
     );
-    write!(
-        out,
-        "{}{}{}",
-        truncate_display(&left_h, cols_usize),
-        " ".repeat(fill),
-        right_h
-    )?;
-    execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+    f.render_widget(
+        Paragraph::new(header_line).style(
+            Style::default()
+                .bg(RColor::Rgb(28, 31, 42))
+                .fg(RColor::Rgb(235, 240, 255))
+                .add_modifier(Modifier::BOLD),
+        ),
+        chunks[0],
+    );
 
-    // Body area
-    let toc_w: usize = if show_toc && cols >= 70 { 26 } else { 0 };
-    let content_x = if toc_w > 0 { toc_w + 1 } else { 2 };
+    // Body area (optional TOC sidebar + scrollable Markdown document)
+    let doc_area = if show_toc && area.width >= 72 {
+        let body_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(28), Constraint::Min(20)])
+            .split(chunks[1]);
 
-    for r in 0..body_rows {
-        execute!(out, MoveTo(0, (r + 1) as u16), Clear(ClearType::CurrentLine))?;
-
-        if toc_w > 0 {
-            if r == 0 {
-                execute!(
-                    out,
-                    SetForegroundColor(Color::Rgb { r: 137, g: 180, b: 250 }),
-                    SetAttribute(Attribute::Bold)
-                )?;
-                write!(out, " {}", pad_display("目录大纲 (Enter跳转)", toc_w - 2, Alignment::Left))?;
-                execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
-            } else if let Some(entry) = doc.toc.get(r - 1) {
-                let indent = " ".repeat((entry.level.saturating_sub(1) as usize).min(4));
-                let label = format!("{indent}{}", entry.text);
-                if r - 1 == toc_selected {
-                    execute!(
-                        out,
-                        SetBackgroundColor(Color::Rgb { r: 44, g: 64, b: 96 }),
-                        SetForegroundColor(Color::Rgb { r: 240, g: 245, b: 255 }),
-                        SetAttribute(Attribute::Bold)
-                    )?;
-                } else {
-                    execute!(out, SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 }))?;
-                }
-                write!(out, " {}", pad_display(&label, toc_w - 2, Alignment::Left))?;
-                execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
-            } else {
-                write!(out, "{}", " ".repeat(toc_w - 1))?;
-            }
-            execute!(out, SetForegroundColor(Color::Rgb { r: 65, g: 70, b: 86 }))?;
-            write!(out, "│")?;
-            execute!(out, ResetColor)?;
+        let toc_items: Vec<ListItem<'static>> = if doc.toc.is_empty() {
+            vec![ListItem::new(Line::styled(
+                " （当前文档无标题）",
+                Style::default().fg(RColor::Rgb(130, 136, 155)),
+            ))]
+        } else {
+            doc.toc
+                .iter()
+                .map(|entry| {
+                    let indent = " ".repeat((entry.level.saturating_sub(1) as usize).min(4));
+                    ListItem::new(Line::raw(format!("{indent}{}", entry.text)))
+                })
+                .collect()
+        };
+        let mut toc_state = ListState::default();
+        if !doc.toc.is_empty() {
+            toc_state.select(Some(toc_selected.min(doc.toc.len() - 1)));
         }
+        let toc_list = List::new(toc_items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(RColor::Rgb(88, 166, 255)))
+                    .title(" 目录大纲 (Enter) "),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(RColor::Rgb(44, 64, 96))
+                    .fg(RColor::Rgb(245, 247, 255))
+                    .add_modifier(Modifier::BOLD),
+            );
+        f.render_stateful_widget(toc_list, body_chunks[0], &mut toc_state);
+        body_chunks[1]
+    } else {
+        chunks[1]
+    };
 
-        execute!(out, MoveTo(content_x as u16, (r + 1) as u16))?;
-        if let Some(line) = doc.lines.get(scroll + r) {
-            write_styled_line(&mut out, line)?;
-        }
+    let visible_lines: Vec<Line<'static>> = doc
+        .lines
+        .iter()
+        .skip(scroll)
+        .take(doc_area.height.saturating_sub(2) as usize)
+        .map(styled_line_to_ratatui)
+        .collect();
+
+    let doc_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(RColor::Rgb(65, 70, 86)));
+    f.render_widget(Paragraph::new(visible_lines).block(doc_block), doc_area);
+
+    if total_lines > body_rows {
+        let mut sb_state = ScrollbarState::new(total_lines.saturating_sub(body_rows)).position(scroll);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_style(Style::default().fg(RColor::Rgb(100, 140, 210))),
+            doc_area,
+            &mut sb_state,
+        );
     }
 
     // Footer status bar
-    execute!(
-        out,
-        MoveTo(0, rows.saturating_sub(1)),
-        Clear(ClearType::CurrentLine),
-        SetBackgroundColor(Color::Rgb { r: 24, g: 26, b: 34 }),
-        SetForegroundColor(Color::Rgb { r: 166, g: 173, b: 200 })
-    )?;
     let keys = "[j/k] 滚动  [t] 目录  [m] Mermaid  [e] 编辑器  [w] 独立窗口  [q] 关闭";
-    write!(out, "{}", format_footer_bar(keys, status_msg, cols_usize))?;
-    execute!(out, ResetColor)?;
-    out.flush()?;
-    Ok(())
-}
-
-fn write_styled_line<W: Write>(out: &mut W, line: &StyledLine) -> Result<()> {
-    for sp in &line.spans {
-        if let Some(fg) = sp.style.fg {
-            execute!(out, SetForegroundColor(fg))?;
-        }
-        if let Some(bg) = sp.style.bg {
-            execute!(out, SetBackgroundColor(bg))?;
-        }
-        if sp.style.bold {
-            execute!(out, SetAttribute(Attribute::Bold))?;
-        }
-        if sp.style.italic {
-            execute!(out, SetAttribute(Attribute::Italic))?;
-        }
-        if sp.style.dim {
-            execute!(out, SetAttribute(Attribute::Dim))?;
-        }
-        if sp.style.underline {
-            execute!(out, SetAttribute(Attribute::Underlined))?;
-        }
-        if sp.style.strike {
-            execute!(out, SetAttribute(Attribute::CrossedOut))?;
-        }
-        out.write_all(sp.text.as_bytes())?;
-        execute!(out, SetAttribute(Attribute::Reset), ResetColor)?;
-    }
-    Ok(())
+    let footer = format_footer_bar(keys, status_msg, cols_usize);
+    f.render_widget(
+        Paragraph::new(footer).style(
+            Style::default()
+                .bg(RColor::Rgb(24, 26, 34))
+                .fg(RColor::Rgb(166, 173, 200)),
+        ),
+        chunks[2],
+    );
 }
 
 #[cfg(test)]
@@ -1563,5 +1708,19 @@ mod tests {
         assert!(!bar.contains('\n'));
         assert!(!bar.contains('\r'));
         assert!(UnicodeWidthStr::width(bar.as_str()) <= 48);
+    }
+
+    #[test]
+    fn markdown_sync_frame_wraps_output_with_dec_mode_2026_markers() {
+        let doc = render_markdown_document("# Hello\n\nBody text\n", 80);
+        let frame = render_ratatui_sync_frame(80, 20, |f| {
+            render_markdown_ui(f, &doc, "README.md", 0, false, 0, "ok");
+        })
+        .unwrap();
+        assert!(frame.starts_with(SYNC_BEGIN));
+        assert!(frame.ends_with(SYNC_END));
+        let text = String::from_utf8_lossy(&frame);
+        assert!(text.contains("README.md"));
+        assert!(text.contains("Hello"));
     }
 }
