@@ -3,7 +3,9 @@ use crate::preview::ipc::{PreviewRequest, PreviewResult, open_request_window};
 use crate::preview::kitty::{
     TerminalGeometry, clear_kitty_images, draw_kitty_png, fit_image_cells, png_dimensions,
 };
-use crate::preview::tui_md::{format_footer_bar, truncate_display};
+use crate::preview::tui_md::{
+    ExternalOpenAction, format_footer_bar, resolve_external_open, truncate_display,
+};
 use crate::preview::{PreviewOpenOptions, open_mermaid_with_opts};
 use crate::rex_client::{FlatBlock, RexClient};
 use anyhow::{Context, Result, anyhow};
@@ -603,6 +605,14 @@ impl Drop for CleanupGuard {
     }
 }
 
+/// Exit reason for the embedded Mermaid TUI loop so callers (e.g. `tui_md` inline modal)
+/// can close the parent sidebar pane consistently when the diagram was popped out to a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MermaidLoopExit {
+    Closed,
+    OpenedInWindow,
+}
+
 /// Interactive embedded Mermaid viewer (`rexkit embed-view mermaid`).
 pub fn run_embed_mermaid(
     path: PathBuf,
@@ -621,11 +631,16 @@ pub fn run_embed_mermaid(
     });
 
     let _term = MermaidTerminalGuard::enter()?;
-    run_mermaid_tui_loop(&code, &display_title, &cfg)
+    let _ = run_mermaid_tui_loop(&code, &display_title, &cfg)?;
+    Ok(())
 }
 
 /// Modal helper invoked when pressing `m` inside `embed-view md` (terminal already in raw/alt screen).
-pub fn run_mermaid_inline_modal(code: &str, title: &str, cfg: &Config) -> Result<()> {
+pub fn run_mermaid_inline_modal(
+    code: &str,
+    title: &str,
+    cfg: &Config,
+) -> Result<MermaidLoopExit> {
     let res = run_mermaid_tui_loop(code, title, cfg);
     let mut out = io::stdout();
     let _ = clear_kitty_images(&mut out);
@@ -633,7 +648,7 @@ pub fn run_mermaid_inline_modal(code: &str, title: &str, cfg: &Config) -> Result
     res
 }
 
-fn run_mermaid_tui_loop(code: &str, title: &str, cfg: &Config) -> Result<()> {
+fn run_mermaid_tui_loop(code: &str, title: &str, cfg: &Config) -> Result<MermaidLoopExit> {
     let mut geom = TerminalGeometry::query();
     let mut status_msg = "正在渲染 Mermaid 高清图...".to_string();
     draw_mermaid_loading(title, &status_msg, geom)?;
@@ -739,19 +754,26 @@ fn run_mermaid_tui_loop(code: &str, title: &str, cfg: &Config) -> Result<()> {
                             title: Some(title.to_string()),
                             ..Default::default()
                         };
-                        match open_mermaid_with_opts(code, opts, cfg) {
-                            Ok(_) => status_msg = "已在独立 WKWebView 窗口打开（支持矢量缩放/导出）".into(),
-                            Err(err) => status_msg = format!("独立窗口打开失败: {err}"),
+                        match resolve_external_open(
+                            open_mermaid_with_opts(code, opts, cfg),
+                            "独立窗口打开失败",
+                        ) {
+                            ExternalOpenAction::CloseSidebar => {
+                                return Ok(MermaidLoopExit::OpenedInWindow);
+                            }
+                            ExternalOpenAction::KeepOpenWithError(msg) => {
+                                status_msg = msg;
+                                draw_mermaid_screen(
+                                    code,
+                                    title,
+                                    &rendered,
+                                    show_source,
+                                    scroll,
+                                    &status_msg,
+                                    geom,
+                                )?;
+                            }
                         }
-                        draw_mermaid_screen(
-                            code,
-                            title,
-                            &rendered,
-                            show_source,
-                            scroll,
-                            &status_msg,
-                            geom,
-                        )?;
                     }
                     KeyCode::Char('j') | KeyCode::Down if show_source => {
                         let max_scroll =
@@ -786,7 +808,7 @@ fn run_mermaid_tui_loop(code: &str, title: &str, cfg: &Config) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(MermaidLoopExit::Closed)
 }
 
 fn target_render_size(geom: TerminalGeometry) -> u32 {

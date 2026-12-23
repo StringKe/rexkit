@@ -5,7 +5,9 @@ use crate::hub::{
     InspectDepth, InspectRequest, InspectResponse, OrchGate, RunSummary, SafetyVerdict,
     StateCounts, TriageBucket, TriageCounts,
 };
-use crate::preview::tui_md::{SyncTerm, format_footer_bar, truncate_display};
+use crate::preview::tui_md::{
+    ExternalOpenAction, SyncTerm, format_footer_bar, resolve_external_open, truncate_display,
+};
 use crate::preview::{
     PreviewOpenOptions, open_diff_review_with_opts, open_hub_dashboard_with_opts,
 };
@@ -482,9 +484,12 @@ pub fn run_embed_hub_with_view(
                                 mode: Some(PreviewMode::Window),
                                 ..Default::default()
                             };
-                            match open_hub_dashboard_with_opts(opts, &cfg) {
-                                Ok(_) => status_msg = "已在独立 WKWebView 窗口打开看板".into(),
-                                Err(err) => status_msg = format!("独立窗口打开失败: {err}"),
+                            match resolve_external_open(
+                                open_hub_dashboard_with_opts(opts, &cfg),
+                                "独立窗口打开失败",
+                            ) {
+                                ExternalOpenAction::CloseSidebar => break,
+                                ExternalOpenAction::KeepOpenWithError(msg) => status_msg = msg,
                             }
                         }
                         _ => continue,
@@ -971,7 +976,7 @@ fn render_triage_ui(
     );
 
     // Footer bar
-    let keys = "[j/k] 选  [Enter] 跳Rex  [i] 空闲折叠  [h] 历史搜索  [d] Diff  [r] 刷新  [w] 窗口  [q] 关";
+    let keys = "[j/k] 选  [Enter] 跳Rex  [i] 空闲折叠  [h] 历史搜索  [d] Diff  [r] 刷新  [w] 独立窗口  [q] 关";
     f.render_widget(
         Paragraph::new(format_footer_bar(keys, status_msg, area.width as usize)).style(
             Style::default()

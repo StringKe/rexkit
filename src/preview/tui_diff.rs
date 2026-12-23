@@ -1,6 +1,8 @@
 use crate::config::{Config, PreviewMode};
 use crate::hub::{DiffAnnotation, DiffFile, DiffSnapshot, HubService};
-use crate::preview::tui_md::{SyncTerm, format_footer_bar};
+use crate::preview::tui_md::{
+    ExternalOpenAction, SyncTerm, format_footer_bar, resolve_external_open,
+};
 use crate::preview::{PreviewOpenOptions, open_diff_review_with_opts};
 use anyhow::Result;
 use chrono::Local;
@@ -178,15 +180,18 @@ pub fn run_embed_diff(
                             title: Some(display_title.clone()),
                             ..Default::default()
                         };
-                        match open_diff_review_with_opts(
-                            &path,
-                            base_ref.as_deref(),
-                            target_agent.as_deref(),
-                            opts,
-                            &cfg,
+                        match resolve_external_open(
+                            open_diff_review_with_opts(
+                                &path,
+                                base_ref.as_deref(),
+                                target_agent.as_deref(),
+                                opts,
+                                &cfg,
+                            ),
+                            "打开批注窗失败",
                         ) {
-                            Ok(_) => status_msg = "已在独立 WKWebView 窗口打开行级批注器".into(),
-                            Err(err) => status_msg = format!("打开批注窗失败: {err}"),
+                            ExternalOpenAction::CloseSidebar => break,
+                            ExternalOpenAction::KeepOpenWithError(msg) => status_msg = msg,
                         }
                     }
                     _ => continue,
@@ -516,7 +521,7 @@ fn render_diff_ui(
     }
 
     // Footer
-    let keys = "[Tab] 切栏  [j/k] 滚动  [r] 刷新  [w] 独立窗行级批注与回传  [q] 关闭";
+    let keys = "[Tab] 切栏  [j/k] 滚动  [r] 刷新  [w] 独立窗口  [q] 关闭";
     f.render_widget(
         Paragraph::new(format_footer_bar(keys, status_msg, area.width as usize)).style(
             Style::default()

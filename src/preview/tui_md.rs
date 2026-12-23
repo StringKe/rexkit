@@ -1,6 +1,6 @@
 use crate::config::{Config, MarkdownAction, PreviewMode};
 use crate::opener::{HitTarget, ResolveContext, dispatch_target_in_context, resolve_input};
-use crate::preview::embed::run_mermaid_inline_modal;
+use crate::preview::embed::{MermaidLoopExit, run_mermaid_inline_modal};
 use crate::preview::watcher::FileWatcher;
 use crate::preview::{PreviewOpenOptions, open_markdown_file_with_opts};
 use anyhow::{Context, Result};
@@ -1201,12 +1201,57 @@ pub fn find_anchor_line(doc: &RenderedDocument, anchor: &str) -> Option<usize> {
         .map(|t| t.line_idx)
 }
 
+/// Outcome after delegating an embedded sidebar preview to an external editor or standalone window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExternalOpenAction {
+    /// External target opened successfully; exit the TUI loop to close the sidebar pane.
+    CloseSidebar,
+    /// Opening failed; stay in the sidebar and display this error in the footer.
+    KeepOpenWithError(String),
+}
+
+pub(crate) fn resolve_external_open<T, E: std::fmt::Display>(
+    res: std::result::Result<T, E>,
+    err_prefix: &str,
+) -> ExternalOpenAction {
+    match res {
+        Ok(_) => ExternalOpenAction::CloseSidebar,
+        Err(err) => ExternalOpenAction::KeepOpenWithError(format!("{err_prefix}: {err}")),
+    }
+}
+
 struct CleanupGuard(Option<PathBuf>);
+impl CleanupGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self(path)
+    }
+
+    /// Disarm temp-file deletion when ownership is handed off to the standalone preview window.
+    fn keep_on_drop(&mut self) {
+        self.0 = None;
+    }
+}
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
             let _ = fs::remove_file(p);
         }
+    }
+}
+
+fn handle_markdown_window_open<F, T, E: std::fmt::Display>(
+    cleanup_guard: &mut CleanupGuard,
+    open_fn: F,
+) -> ExternalOpenAction
+where
+    F: FnOnce() -> std::result::Result<T, E>,
+{
+    match resolve_external_open(open_fn(), "独立窗口打开失败") {
+        ExternalOpenAction::CloseSidebar => {
+            cleanup_guard.keep_on_drop();
+            ExternalOpenAction::CloseSidebar
+        }
+        err_action => err_action,
     }
 }
 
@@ -1219,7 +1264,7 @@ pub fn run_embed_markdown(
     cleanup: bool,
     cfg: Config,
 ) -> Result<()> {
-    let _cleanup = CleanupGuard(if cleanup { Some(path.clone()) } else { None });
+    let mut cleanup_guard = CleanupGuard::new(if cleanup { Some(path.clone()) } else { None });
     let mut raw_content = fs::read_to_string(&path)
         .with_context(|| format!("failed to read markdown file {}", path.display()))?;
     let display_title = title.unwrap_or_else(|| {
@@ -1392,7 +1437,11 @@ pub fn run_embed_markdown(
                             let idx = mermaid_cursor % doc.mermaid_blocks.len();
                             mermaid_cursor = (idx + 1) % doc.mermaid_blocks.len();
                             let block = &doc.mermaid_blocks[idx];
-                            run_mermaid_inline_modal(&block.code, &block.title, &cfg)?;
+                            if run_mermaid_inline_modal(&block.code, &block.title, &cfg)?
+                                == MermaidLoopExit::OpenedInWindow
+                            {
+                                break;
+                            }
                             let (nc, nr) = term.size();
                             cols = nc;
                             rows = nr;
@@ -1413,17 +1462,22 @@ pub fn run_embed_markdown(
                             let ctx = ResolveContext::from_cwd(cwd);
                             let raw_p = path.to_string_lossy().to_string();
                             if let Some(HitTarget::Path(target)) = resolve_input(&raw_p, &ctx) {
-                                match dispatch_target_in_context(
-                                    &target,
-                                    false,
-                                    &editor_cfg,
-                                    None,
-                                    None,
-                                    false,
+                                match resolve_external_open(
+                                    dispatch_target_in_context(
+                                        &target,
+                                        false,
+                                        &editor_cfg,
+                                        None,
+                                        None,
+                                        false,
+                                    ),
+                                    "编辑器打开失败",
                                 ) {
-                                    Ok(_) => status_msg = "已在编辑器中打开".into(),
-                                    Err(err) => status_msg = format!("编辑器打开失败: {err}"),
+                                    ExternalOpenAction::CloseSidebar => break,
+                                    ExternalOpenAction::KeepOpenWithError(msg) => status_msg = msg,
                                 }
+                            } else {
+                                status_msg = "未找到可编辑的本地文件".into();
                             }
                         }
                     }
@@ -1434,9 +1488,11 @@ pub fn run_embed_markdown(
                             watch: Some(watch && !cleanup),
                             ..Default::default()
                         };
-                        match open_markdown_file_with_opts(&path, anchor.as_deref(), opts, &cfg) {
-                            Ok(_) => status_msg = "已在独立 WKWebView 窗口打开".into(),
-                            Err(err) => status_msg = format!("独立窗口打开失败: {err}"),
+                        match handle_markdown_window_open(&mut cleanup_guard, || {
+                            open_markdown_file_with_opts(&path, anchor.as_deref(), opts, &cfg)
+                        }) {
+                            ExternalOpenAction::CloseSidebar => break,
+                            ExternalOpenAction::KeepOpenWithError(msg) => status_msg = msg,
                         }
                     }
                     _ => continue,
@@ -1722,5 +1778,62 @@ mod tests {
         let text = String::from_utf8_lossy(&frame);
         assert!(text.contains("README.md"));
         assert!(text.contains("Hello"));
+    }
+
+    #[test]
+    fn external_open_closes_sidebar_on_ok_and_keeps_open_on_err() {
+        let ok_action = resolve_external_open::<(), &str>(Ok(()), "编辑器打开失败");
+        assert_eq!(ok_action, ExternalOpenAction::CloseSidebar);
+
+        let err_action =
+            resolve_external_open::<(), &str>(Err("spawn failed"), "编辑器打开失败");
+        assert_eq!(
+            err_action,
+            ExternalOpenAction::KeepOpenWithError("编辑器打开失败: spawn failed".into())
+        );
+    }
+
+    #[test]
+    fn window_handoff_preserves_inline_temp_file_on_success_and_cleans_on_failure() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rexkit-tui-md-handoff-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Case 1: `w` succeeds -> sidebar closes and temp file is preserved for standalone window
+        let ok_file = tmp_dir.join("inline-ok.md");
+        fs::write(&ok_file, "# Inline OK").unwrap();
+        {
+            let mut guard = CleanupGuard::new(Some(ok_file.clone()));
+            let action = handle_markdown_window_open(&mut guard, || Ok::<(), &str>(()));
+            assert_eq!(action, ExternalOpenAction::CloseSidebar);
+        }
+        assert!(
+            ok_file.exists(),
+            "inline temp markdown file must remain readable by standalone window after `w`"
+        );
+
+        // Case 2: `w` fails -> sidebar stays open and temp file is still cleaned up on later exit
+        let err_file = tmp_dir.join("inline-err.md");
+        fs::write(&err_file, "# Inline Err").unwrap();
+        {
+            let mut guard = CleanupGuard::new(Some(err_file.clone()));
+            let action = handle_markdown_window_open(&mut guard, || Err::<(), &str>("ipc down"));
+            assert_eq!(
+                action,
+                ExternalOpenAction::KeepOpenWithError("独立窗口打开失败: ipc down".into())
+            );
+            assert!(
+                err_file.exists(),
+                "temp file must stay alive while sidebar remains open"
+            );
+        }
+        assert!(
+            !err_file.exists(),
+            "temp file should still be removed when sidebar later exits via `q`"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
