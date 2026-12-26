@@ -1,6 +1,9 @@
 use crate::companion::overlay::OverlayAccent;
-use crate::config::{Config, EditorKind, FolderAction, MarkdownAction};
-use crate::opener::{HitTarget, MissingPathTarget, ResolvedTarget, TargetKind};
+use crate::config::{Config, FolderAction, MarkdownAction};
+use crate::opener::{
+    HitTarget, MissingPathTarget, ResolvedTarget, TargetKind, editor_display_label,
+    effective_folder_action, effective_markdown_action,
+};
 
 /// Decide whether `Cmd+LeftMouseDown` should be intercepted and consumed by `rexkit companion`.
 ///
@@ -72,47 +75,35 @@ pub fn format_tooltip(hit: &HitTarget, alt: bool, cfg: &Config) -> Option<(Strin
     }
 }
 
-fn folder_action_label(alt: bool, cfg: &Config) -> &'static str {
-    let action = if alt {
-        cfg.opener.folder_alt_action
-    } else {
-        cfg.opener.folder_action
-    };
-    match action {
-        FolderAction::Finder => "Finder",
-        FolderAction::Cursor => "Cursor",
-        FolderAction::Code => "VS Code",
-        FolderAction::RexTab => "Rex Tab",
-        FolderAction::Open => "打开",
+fn folder_action_label(alt: bool, cfg: &Config) -> String {
+    match effective_folder_action(alt, cfg) {
+        FolderAction::Finder => "Finder".to_string(),
+        FolderAction::Editor => editor_display_label(&cfg.opener.editor, cfg),
+        FolderAction::Cursor => "Cursor".to_string(),
+        FolderAction::Code => "VS Code".to_string(),
+        FolderAction::Zed => "Zed".to_string(),
+        FolderAction::RexTab => "Rex Tab".to_string(),
+        FolderAction::Open => "打开".to_string(),
     }
 }
 
-fn action_label_for_target(target: &ResolvedTarget, alt: bool, cfg: &Config) -> &'static str {
+fn action_label_for_target(target: &ResolvedTarget, alt: bool, cfg: &Config) -> String {
     match target.kind {
         TargetKind::Directory => folder_action_label(alt, cfg),
-        TargetKind::Markdown => match cfg.opener.markdown_action {
-            MarkdownAction::Preview => "Markdown 预览",
-            MarkdownAction::Editor => editor_label(cfg.opener.editor),
-            MarkdownAction::Open => "打开",
+        TargetKind::Markdown => match effective_markdown_action(alt, cfg) {
+            MarkdownAction::Preview => "Markdown 预览".to_string(),
+            MarkdownAction::Editor => editor_display_label(&cfg.opener.editor, cfg),
+            MarkdownAction::Open => "打开".to_string(),
         },
-        TargetKind::Code => editor_label(cfg.opener.editor),
+        TargetKind::Code => editor_display_label(&cfg.opener.editor, cfg),
         TargetKind::File => {
             if crate::opener::is_executable_binary(&target.path) {
-                "在 Finder 显示"
+                "在 Finder 显示".to_string()
             } else {
-                editor_label(cfg.opener.editor)
+                editor_display_label(&cfg.opener.editor, cfg)
             }
         }
-        TargetKind::Image | TargetKind::Pdf => "预览",
-    }
-}
-
-fn editor_label(editor: EditorKind) -> &'static str {
-    match editor {
-        EditorKind::Cursor => "Cursor",
-        EditorKind::Code => "VS Code",
-        EditorKind::Zed => "Zed",
-        EditorKind::Open => "打开",
+        TargetKind::Image | TargetKind::Pdf => "预览".to_string(),
     }
 }
 
@@ -977,5 +968,42 @@ mod tests {
             format_tooltip(&HitTarget::MissingPath(no_ancestor), false, &cfg).unwrap();
         assert_eq!(none_acc, OverlayAccent::Missing);
         assert!(none_lbl.contains("[路径不存在]"), "got: {none_lbl}");
+    }
+
+    #[test]
+    fn tooltip_reflects_default_action_editor_and_custom_editor_label() {
+        let mut cfg = Config::default();
+        cfg.opener.default_action = crate::config::DefaultAction::Editor;
+        cfg.opener.editor = crate::config::EditorKind::Custom("WebStorm".into());
+
+        let dir = ResolvedTarget {
+            raw: "./src".into(),
+            path: PathBuf::from("/tmp/src"),
+            kind: TargetKind::Directory,
+            line: None,
+            column: None,
+            anchor: None,
+            display: "/tmp/src".into(),
+            span_utf16: Some((0, 5)),
+        };
+        let (dir_lbl, _) = format_tooltip(&HitTarget::Path(dir.clone()), false, &cfg).unwrap();
+        assert!(dir_lbl.contains("[WebStorm]"), "got: {dir_lbl}");
+        let (dir_alt_lbl, _) = format_tooltip(&HitTarget::Path(dir), true, &cfg).unwrap();
+        assert!(dir_alt_lbl.contains("[Rex Tab]"), "got: {dir_alt_lbl}");
+
+        let md = ResolvedTarget {
+            raw: "README.md".into(),
+            path: PathBuf::from("/tmp/README.md"),
+            kind: TargetKind::Markdown,
+            line: None,
+            column: None,
+            anchor: None,
+            display: "/tmp/README.md".into(),
+            span_utf16: Some((0, 9)),
+        };
+        let (md_lbl, _) = format_tooltip(&HitTarget::Path(md.clone()), false, &cfg).unwrap();
+        assert!(md_lbl.contains("[WebStorm]"), "got: {md_lbl}");
+        let (md_alt_lbl, _) = format_tooltip(&HitTarget::Path(md), true, &cfg).unwrap();
+        assert!(md_alt_lbl.contains("[Markdown 预览]"), "got: {md_alt_lbl}");
     }
 }

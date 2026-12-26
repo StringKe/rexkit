@@ -1,16 +1,28 @@
 # rexkit 配置文件（默认路径：~/.config/rexkit/config.toml）
 
 [opener]
-# 点击目录时的默认动作：finder | cursor | code | rex_tab | open
+# Cmd+Click 默认打开策略：
+#   smart  = 按文件类型分流（目录走 folder_action，Markdown 走 markdown_action，代码/文本走 editor）
+#   editor = 目录、Markdown、代码与文本文件全部默认用 editor 打开（图片/PDF 保持预览，二进制保持 Finder 显示；按住 Cmd+Option+Click 仍可走次级动作，如 Markdown 切回预览、目录走 folder_alt_action）
+default_action = "smart"
+# 点击目录时的默认动作：finder | editor | cursor | code | zed | rex_tab | open
 folder_action = "finder"
 # 按住 Cmd+Option+Click 点击目录时的次级动作
 folder_alt_action = "rex_tab"
-# 点击代码/文本文件时的默认编辑器：cursor | code | zed | open
+# 默认编辑器：
+#   内置支持：cursor | code | zed | windsurf | antigravity | subl | open
+#   也支持任意自定义命令名或 macOS App 名（如 "webstorm"、"WebStorm"、"nvim"）
 editor = "cursor"
-# 点击 .md/.markdown 文件时的默认动作：preview | editor | open
+# 点击 .md/.markdown 文件时的默认动作（default_action = "smart" 时生效）：preview | editor | open
 markdown_action = "preview"
-# 编辑器可执行路径覆盖（留空则自动按 PATH 查找）
+# 编辑器可执行路径或命令覆盖（留空则自动按 PATH 与常见目录/App 包查找）
 # editor_bin = "/usr/local/bin/cursor"
+# macOS App 名称或 .app 路径覆盖（CLI 不可用时用于 `open -a` 兜底，亦用于悬停提示显示）
+# editor_app = "WebStorm"
+# 自定义打开文件时的 CLI 参数模板，支持占位符 {path}、{line}、{col}、{loc}
+# editor_args = ["--line", "{line}", "--column", "{col}", "{path}"]
+# 自定义打开目录时的 CLI 参数模板，支持占位符 {path}
+# editor_dir_args = ["{path}"]
 
 [companion]
 # 是否在按住 Cmd 悬停到可点击路径/Mermaid 块时显示高亮下划线与提示条

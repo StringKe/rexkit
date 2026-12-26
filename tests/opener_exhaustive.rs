@@ -3,7 +3,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use rexkit::config::{Config, EditorKind, FolderAction, MarkdownAction, PreviewMode};
+use rexkit::config::{Config, DefaultAction, EditorKind, FolderAction, MarkdownAction, PreviewMode};
 use rexkit::opener::{
     byte_span_to_utf16_span, byte_to_utf16_offset, classify_path, detect_at_utf16,
     detect_at_utf16_with_missing, dispatch_target, dispatch_target_in_context,
@@ -1311,6 +1311,104 @@ fn dispatch_plan_markdown_actions() {
     // Open
     cfg.opener.markdown_action = MarkdownAction::Open;
     assert_eq!(plan_dispatch(&md_target, false, &cfg).action, "open");
+}
+
+#[test]
+fn dispatch_plan_default_action_editor_and_alt_fallback() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let dir_target = expect_path(resolve_input("./src", &ctx));
+    let md_target = expect_path(resolve_input("./README.md#中文标题", &ctx));
+    let code_target = expect_path(resolve_input("src/main.rs:12:4", &ctx));
+    let img_target = expect_path(resolve_input("assets/logo.png", &ctx));
+    let pdf_target = expect_path(resolve_input("assets/manual.pdf", &ctx));
+
+    let mut cfg = Config::default();
+    cfg.opener.default_action = DefaultAction::Editor;
+    cfg.opener.editor = EditorKind::Code;
+
+    // Directory opens in configured editor on Cmd+Click, falls back to folder_alt_action on Cmd+Option+Click
+    let d_dir = plan_dispatch(&dir_target, false, &cfg);
+    assert_eq!(d_dir.action, "code");
+    assert_eq!(
+        d_dir.detail.as_deref(),
+        Some(format!("code {}", dir_target.path.display()).as_str())
+    );
+    let d_dir_alt = plan_dispatch(&dir_target, true, &cfg);
+    assert_eq!(d_dir_alt.action, "rex_tab");
+
+    // Markdown opens in configured editor on Cmd+Click, toggles back to preview on Cmd+Option+Click
+    let d_md = plan_dispatch(&md_target, false, &cfg);
+    assert_eq!(d_md.action, "code");
+    let d_md_alt = plan_dispatch(&md_target, true, &cfg);
+    assert_eq!(d_md_alt.action, "preview_markdown");
+
+    // Code opens in configured editor
+    let d_code = plan_dispatch(&code_target, false, &cfg);
+    assert_eq!(d_code.action, "code");
+
+    // Image & PDF still open via system preview (`open`)
+    assert_eq!(plan_dispatch(&img_target, false, &cfg).action, "open");
+    assert_eq!(plan_dispatch(&pdf_target, false, &cfg).action, "open");
+}
+
+#[test]
+fn dispatch_plan_custom_editor_and_arg_templates() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let dir_target = expect_path(resolve_input("./src", &ctx));
+    let code_target = expect_path(resolve_input("src/main.rs:42:10", &ctx));
+
+    let mut cfg = Config::default();
+    cfg.opener.default_action = DefaultAction::Editor;
+    cfg.opener.editor = EditorKind::Custom("webstorm".into());
+    cfg.opener.editor_bin = Some("/usr/local/bin/webstorm".into());
+    cfg.opener.editor_args = Some(vec![
+        "--line".into(),
+        "{line}".into(),
+        "--column".into(),
+        "{col}".into(),
+        "{path}".into(),
+    ]);
+    cfg.opener.editor_dir_args = Some(vec!["--project".into(), "{path}".into()]);
+
+    let o_file = plan_dispatch(&code_target, false, &cfg);
+    assert_eq!(o_file.action, "webstorm");
+    assert_eq!(
+        o_file.detail.as_deref(),
+        Some(
+            format!(
+                "/usr/local/bin/webstorm --line 42 --column 10 {}",
+                code_target.path.display()
+            )
+            .as_str()
+        )
+    );
+
+    let o_dir = plan_dispatch(&dir_target, false, &cfg);
+    assert_eq!(o_dir.action, "webstorm");
+    assert_eq!(
+        o_dir.detail.as_deref(),
+        Some(
+            format!(
+                "/usr/local/bin/webstorm --project {}",
+                dir_target.path.display()
+            )
+            .as_str()
+        )
+    );
+
+    // Built-in Windsurf & Antigravity & Subl
+    cfg.opener.editor_bin = None;
+    cfg.opener.editor_args = None;
+    cfg.opener.editor_dir_args = None;
+
+    cfg.opener.editor = EditorKind::Windsurf;
+    assert_eq!(plan_dispatch(&code_target, false, &cfg).action, "windsurf");
+    cfg.opener.editor = EditorKind::Antigravity;
+    assert_eq!(plan_dispatch(&code_target, false, &cfg).action, "antigravity");
+    cfg.opener.editor = EditorKind::Subl;
+    assert_eq!(plan_dispatch(&code_target, false, &cfg).action, "subl");
 }
 
 #[test]

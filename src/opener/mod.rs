@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::rex_client::{find_git_root, BlockPathContext};
 
 pub use dispatch::{
-    dispatch_target, dispatch_target_in_context, plan_dispatch, plan_dispatch_in_context,
-    resolve_editor_cli,
+    dispatch_target, dispatch_target_in_context, editor_display_label, effective_folder_action,
+    effective_markdown_action, plan_dispatch, plan_dispatch_in_context, resolve_editor_cli,
 };
 pub use extract::{
     detect_at_utf16, detect_at_utf16_with_missing, extract_mermaid_blocks, resolve_input,

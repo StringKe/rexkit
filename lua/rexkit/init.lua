@@ -3,7 +3,7 @@
 -- Usage in ~/.config/rex/init.lua:
 --   require("rexkit").setup({
 --     preview = { mode = "split" },
---     opener = { folder = "finder", editor = "cursor", markdown = "preview" },
+--     opener = { default_action = "smart", folder = "finder", editor = "cursor", markdown = "preview" },
 --     companion = { autostart = true },
 --     keys = {
 --       open_picker = "shift+cmd+o",
@@ -58,12 +58,28 @@ local function build_env(opts)
     env.REXKIT_PREVIEW_MODE = tostring(preview.mode)
     has_any = true
   end
+  if opener.default_action and opener.default_action ~= "" then
+    env.REXKIT_OPENER_DEFAULT_ACTION = tostring(opener.default_action)
+    has_any = true
+  end
   if opener.folder and opener.folder ~= "" then
     env.REXKIT_OPENER_FOLDER = tostring(opener.folder)
     has_any = true
   end
+  if opener.folder_alt and opener.folder_alt ~= "" then
+    env.REXKIT_OPENER_FOLDER_ALT = tostring(opener.folder_alt)
+    has_any = true
+  end
   if opener.editor and opener.editor ~= "" then
     env.REXKIT_OPENER_EDITOR = tostring(opener.editor)
+    has_any = true
+  end
+  if opener.editor_bin and opener.editor_bin ~= "" then
+    env.REXKIT_OPENER_EDITOR_BIN = tostring(opener.editor_bin)
+    has_any = true
+  end
+  if opener.editor_app and opener.editor_app ~= "" then
+    env.REXKIT_OPENER_EDITOR_APP = tostring(opener.editor_app)
     has_any = true
   end
   if opener.markdown and opener.markdown ~= "" then

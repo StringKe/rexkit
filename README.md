@@ -60,9 +60,13 @@ require("rexkit").setup({
     mode = "split", -- "split" | "float" | "window"
   },
   opener = {
-    folder = "finder",    -- "finder" | "cursor" | "code" | "rex_tab" | "open"
-    editor = "cursor",    -- "cursor" | "code" | "zed" | "open"
-    markdown = "preview", -- "preview" | "editor" | "open"
+    default_action = "smart", -- "smart"（按类型分流）| "editor"（目录/Markdown/代码/文本全部默认用编辑器打开；Cmd+Option+Click 切回次级动作）
+    folder = "finder",        -- "finder" | "editor" | "cursor" | "code" | "zed" | "rex_tab" | "open"
+    folder_alt = "rex_tab",   -- Cmd+Option+Click 点击目录时的次级动作
+    editor = "cursor",        -- 内置: "cursor" | "code" | "zed" | "windsurf" | "antigravity" | "subl" | "open"，或任意自定义命令/App 名
+    -- editor_bin = "/usr/local/bin/webstorm",
+    -- editor_app = "WebStorm",
+    markdown = "preview",     -- "preview" | "editor" | "open"
   },
   companion = {
     autostart = true, -- 加载 init.lua 时幂等确保 Cmd+Click 伴侣运行（设为 false 可关闭）

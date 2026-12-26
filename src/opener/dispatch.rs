@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
-use crate::config::{Config, EditorKind, FolderAction, MarkdownAction, PreviewMode};
+use crate::config::{Config, DefaultAction, EditorKind, FolderAction, MarkdownAction, PreviewMode};
 use crate::rex_client::RexClient;
 
 use super::resolve::is_executable_binary;
@@ -15,6 +15,85 @@ fn preview_mode_label(mode: PreviewMode) -> &'static str {
         PreviewMode::Split => "split",
         PreviewMode::Float => "float",
         PreviewMode::Window => "window",
+    }
+}
+
+/// Resolves the effective directory action taking `default_action` and `alt` (Cmd+Option+Click)
+/// into account.
+pub fn effective_folder_action(alt: bool, cfg: &Config) -> FolderAction {
+    if alt {
+        cfg.opener.folder_alt_action
+    } else if cfg.opener.default_action == DefaultAction::Editor {
+        FolderAction::Editor
+    } else {
+        cfg.opener.folder_action
+    }
+}
+
+/// Resolves the effective Markdown action taking `default_action` and `alt` (Cmd+Option+Click)
+/// into account. When primary is `Editor`, `alt` toggles back to `Preview` (and vice versa).
+pub fn effective_markdown_action(alt: bool, cfg: &Config) -> MarkdownAction {
+    let primary = match cfg.opener.default_action {
+        DefaultAction::Editor => MarkdownAction::Editor,
+        DefaultAction::Smart => cfg.opener.markdown_action,
+    };
+    if !alt {
+        return primary;
+    }
+    match primary {
+        MarkdownAction::Editor => MarkdownAction::Preview,
+        MarkdownAction::Preview => MarkdownAction::Editor,
+        MarkdownAction::Open => MarkdownAction::Open,
+    }
+}
+
+/// Returns the human-readable badge label for an editor in hover tooltips.
+pub fn editor_display_label(editor: &EditorKind, cfg: &Config) -> String {
+    match editor {
+        EditorKind::Cursor => "Cursor".to_string(),
+        EditorKind::Code => "VS Code".to_string(),
+        EditorKind::Zed => "Zed".to_string(),
+        EditorKind::Windsurf => "Windsurf".to_string(),
+        EditorKind::Antigravity => "Antigravity".to_string(),
+        EditorKind::Subl => "Sublime Text".to_string(),
+        EditorKind::Open => "打开".to_string(),
+        EditorKind::Custom(name) => {
+            if editor == &cfg.opener.editor {
+                if let Some(app) = cfg
+                    .opener
+                    .editor_app
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let app_name = Path::new(app)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(app);
+                    return app_name.strip_suffix(".app").unwrap_or(app_name).to_string();
+                }
+            }
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("custom") {
+                return trimmed.to_string();
+            }
+            if editor == &cfg.opener.editor {
+                if let Some(bin) = cfg
+                    .opener
+                    .editor_bin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Path::new(bin)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(bin)
+                        .to_string();
+                }
+            }
+            "编辑器".to_string()
+        }
     }
 }
 
@@ -33,32 +112,30 @@ pub fn plan_dispatch_in_context(
 ) -> DispatchOutcome {
     let target_str = format_path_line_col(&target.path, target.line, target.column);
     match target.kind {
-        TargetKind::Directory => {
-            let folder_action = if alt {
-                cfg.opener.folder_alt_action
-            } else {
-                cfg.opener.folder_action
-            };
-            let (action, detail) = match folder_action {
-                FolderAction::Finder => ("finder", Some(format!("open {}", target.path.display()))),
-                FolderAction::Open => ("open", Some(format!("open {}", target.path.display()))),
-                FolderAction::Cursor => (
-                    "cursor",
-                    Some(format!("cursor {}", target.path.display())),
-                ),
-                FolderAction::Code => ("code", Some(format!("code {}", target.path.display()))),
-                FolderAction::RexTab => (
-                    "rex_tab",
-                    Some(format!("rex new_window in {}", target.path.display())),
-                ),
-            };
-            DispatchOutcome {
-                action: action.to_string(),
+        TargetKind::Directory => match effective_folder_action(alt, cfg) {
+            FolderAction::Finder => DispatchOutcome {
+                action: "finder".to_string(),
                 target: target.path.display().to_string(),
-                detail,
+                detail: Some(format!("open {}", target.path.display())),
+            },
+            FolderAction::Open => DispatchOutcome {
+                action: "open".to_string(),
+                target: target.path.display().to_string(),
+                detail: Some(format!("open {}", target.path.display())),
+            },
+            FolderAction::Editor => plan_editor_dir_dispatch(&cfg.opener.editor, &target.path, cfg),
+            FolderAction::Cursor => {
+                plan_editor_dir_dispatch(&EditorKind::Cursor, &target.path, cfg)
             }
-        }
-        TargetKind::Markdown => match cfg.opener.markdown_action {
+            FolderAction::Code => plan_editor_dir_dispatch(&EditorKind::Code, &target.path, cfg),
+            FolderAction::Zed => plan_editor_dir_dispatch(&EditorKind::Zed, &target.path, cfg),
+            FolderAction::RexTab => DispatchOutcome {
+                action: "rex_tab".to_string(),
+                target: target.path.display().to_string(),
+                detail: Some(format!("rex new_window in {}", target.path.display())),
+            },
+        },
+        TargetKind::Markdown => match effective_markdown_action(alt, cfg) {
             MarkdownAction::Preview => {
                 let mut parts = vec![format!("mode={}", preview_mode_label(cfg.preview.mode))];
                 if let Some(ref a) = target.anchor {
@@ -97,32 +174,184 @@ pub fn plan_dispatch_in_context(
     }
 }
 
+fn render_file_args(template: &[String], target: &ResolvedTarget, loc: &str) -> Vec<String> {
+    let path_str = target.path.display().to_string();
+    let line_str = target.line.unwrap_or(1).to_string();
+    let col_str = target.column.unwrap_or(1).to_string();
+    let mut has_path_placeholder = false;
+    let mut out = Vec::with_capacity(template.len() + 1);
+    for raw in template {
+        if raw.contains("{path}") || raw.contains("{loc}") {
+            has_path_placeholder = true;
+        }
+        let expanded = raw
+            .replace("{loc}", loc)
+            .replace("{path}", &path_str)
+            .replace("{line}", &line_str)
+            .replace("{col}", &col_str);
+        out.push(expanded);
+    }
+    if !has_path_placeholder {
+        out.push(loc.to_string());
+    }
+    out
+}
+
+fn render_dir_args(template: &[String], dir: &Path) -> Vec<String> {
+    let dir_str = dir.display().to_string();
+    let mut has_path_placeholder = false;
+    let mut out = Vec::with_capacity(template.len() + 1);
+    for raw in template {
+        if raw.contains("{path}") || raw.contains("{loc}") {
+            has_path_placeholder = true;
+        }
+        let expanded = raw.replace("{loc}", &dir_str).replace("{path}", &dir_str);
+        out.push(expanded);
+    }
+    if !has_path_placeholder {
+        out.push(dir_str);
+    }
+    out
+}
+
+fn default_editor_file_args(editor: &EditorKind, loc: &str) -> Vec<String> {
+    match editor {
+        EditorKind::Cursor
+        | EditorKind::Code
+        | EditorKind::Windsurf
+        | EditorKind::Antigravity => vec!["-g".to_string(), loc.to_string()],
+        EditorKind::Zed | EditorKind::Subl | EditorKind::Custom(_) => vec![loc.to_string()],
+        EditorKind::Open => vec![],
+    }
+}
+
+fn effective_editor_file_args(
+    editor: &EditorKind,
+    target: &ResolvedTarget,
+    loc: &str,
+    cfg: &Config,
+) -> Vec<String> {
+    if editor == &cfg.opener.editor {
+        if let Some(ref tpl) = cfg.opener.editor_args {
+            return render_file_args(tpl, target, loc);
+        }
+    }
+    default_editor_file_args(editor, loc)
+}
+
+fn effective_editor_dir_args(editor: &EditorKind, dir: &Path, cfg: &Config) -> Vec<String> {
+    if editor == &cfg.opener.editor {
+        if let Some(ref tpl) = cfg.opener.editor_dir_args {
+            return render_dir_args(tpl, dir);
+        }
+    }
+    vec![dir.display().to_string()]
+}
+
+fn editor_cli_label(editor: &EditorKind, cfg: &Config) -> String {
+    if editor == &cfg.opener.editor {
+        if let Some(bin) = cfg
+            .opener
+            .editor_bin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return bin.to_string();
+        }
+    }
+    match editor {
+        EditorKind::Cursor => "cursor".to_string(),
+        EditorKind::Code => "code".to_string(),
+        EditorKind::Zed => "zed".to_string(),
+        EditorKind::Windsurf => "windsurf".to_string(),
+        EditorKind::Antigravity => "agy".to_string(),
+        EditorKind::Subl => "subl".to_string(),
+        EditorKind::Open => "open".to_string(),
+        EditorKind::Custom(name) => {
+            if !name.trim().is_empty() && !name.eq_ignore_ascii_case("custom") {
+                name.trim().to_string()
+            } else {
+                "editor".to_string()
+            }
+        }
+    }
+}
+
+fn editor_action_name(editor: &EditorKind) -> String {
+    let raw = editor.as_str().trim();
+    if raw.is_empty() {
+        "custom".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn plan_editor_dir_dispatch(editor: &EditorKind, dir: &Path, cfg: &Config) -> DispatchOutcome {
+    let dir_str = dir.display().to_string();
+    if *editor == EditorKind::Open {
+        return DispatchOutcome {
+            action: "open".to_string(),
+            target: dir_str.clone(),
+            detail: Some(format!("open {dir_str}")),
+        };
+    }
+    let args = effective_editor_dir_args(editor, dir, cfg);
+    let cli = editor_cli_label(editor, cfg);
+    let detail = if editor == &cfg.opener.editor
+        && cfg.opener.editor_bin.is_none()
+        && cfg.opener.editor_args.is_none()
+        && cfg.opener.editor_dir_args.is_none()
+        && cfg.opener.editor_app.is_some()
+        && matches!(editor, EditorKind::Custom(_))
+    {
+        format!(
+            "open -a {} {}",
+            cfg.opener.editor_app.as_deref().unwrap_or(""),
+            dir_str
+        )
+    } else {
+        format!("{cli} {}", args.join(" "))
+    };
+    DispatchOutcome {
+        action: editor_action_name(editor),
+        target: dir_str,
+        detail: Some(detail),
+    }
+}
+
 fn plan_editor_dispatch(
     target: &ResolvedTarget,
     target_str: &str,
     cfg: &Config,
 ) -> DispatchOutcome {
-    match cfg.opener.editor {
-        EditorKind::Cursor => DispatchOutcome {
-            action: "cursor".to_string(),
-            target: target_str.to_string(),
-            detail: Some(format!("cursor -g {target_str}")),
-        },
-        EditorKind::Code => DispatchOutcome {
-            action: "code".to_string(),
-            target: target_str.to_string(),
-            detail: Some(format!("code -g {target_str}")),
-        },
-        EditorKind::Zed => DispatchOutcome {
-            action: "zed".to_string(),
-            target: target_str.to_string(),
-            detail: Some(format!("zed {target_str}")),
-        },
-        EditorKind::Open => DispatchOutcome {
+    let editor = &cfg.opener.editor;
+    if *editor == EditorKind::Open {
+        return DispatchOutcome {
             action: "open".to_string(),
             target: target.path.display().to_string(),
             detail: Some(format!("open {}", target.path.display())),
-        },
+        };
+    }
+    let args = effective_editor_file_args(editor, target, target_str, cfg);
+    let cli = editor_cli_label(editor, cfg);
+    let detail = if cfg.opener.editor_bin.is_none()
+        && cfg.opener.editor_args.is_none()
+        && cfg.opener.editor_app.is_some()
+        && matches!(editor, EditorKind::Custom(_))
+    {
+        format!(
+            "open -a {} {}",
+            cfg.opener.editor_app.as_deref().unwrap_or(""),
+            target.path.display()
+        )
+    } else {
+        format!("{cli} {}", args.join(" "))
+    };
+    DispatchOutcome {
+        action: editor_action_name(editor),
+        target: target_str.to_string(),
+        detail: Some(detail),
     }
 }
 
@@ -153,36 +382,35 @@ pub fn dispatch_target_in_context(
     }
 
     match target.kind {
-        TargetKind::Directory => {
-            let folder_action = if alt {
-                cfg.opener.folder_alt_action
-            } else {
-                cfg.opener.folder_action
-            };
-            match folder_action {
-                FolderAction::Finder | FolderAction::Open => {
-                    spawn_open(&target.path)?;
-                }
-                FolderAction::Cursor => {
-                    spawn_editor_dir(EditorKind::Cursor, &target.path, cfg)?;
-                }
-                FolderAction::Code => {
-                    spawn_editor_dir(EditorKind::Code, &target.path, cfg)?;
-                }
-                FolderAction::RexTab => {
-                    let label = target
-                        .path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("shell");
-                    let cwd = target.path.to_string_lossy();
-                    let client = RexClient::new();
-                    client.new_window_in_dir(session_id, label, &cwd, None)?;
-                }
+        TargetKind::Directory => match effective_folder_action(alt, cfg) {
+            FolderAction::Finder | FolderAction::Open => {
+                spawn_open(&target.path)?;
             }
-        }
-        TargetKind::Markdown => match cfg.opener.markdown_action {
+            FolderAction::Editor => {
+                spawn_editor_dir(&cfg.opener.editor, &target.path, cfg)?;
+            }
+            FolderAction::Cursor => {
+                spawn_editor_dir(&EditorKind::Cursor, &target.path, cfg)?;
+            }
+            FolderAction::Code => {
+                spawn_editor_dir(&EditorKind::Code, &target.path, cfg)?;
+            }
+            FolderAction::Zed => {
+                spawn_editor_dir(&EditorKind::Zed, &target.path, cfg)?;
+            }
+            FolderAction::RexTab => {
+                let label = target
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("shell");
+                let cwd = target.path.to_string_lossy();
+                let client = RexClient::new();
+                client.new_window_in_dir(session_id, label, &cwd, None)?;
+            }
+        },
+        TargetKind::Markdown => match effective_markdown_action(alt, cfg) {
             MarkdownAction::Preview => {
                 let opts = crate::preview::PreviewOpenOptions {
                     mode: None,
@@ -282,93 +510,121 @@ fn spawn_open(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn spawn_editor_dir(editor: EditorKind, dir: &Path, cfg: &Config) -> Result<()> {
-    let dir_str = dir.to_string_lossy().into_owned();
-    let override_bin = if editor == cfg.opener.editor {
+fn fallback_macos_app(editor: &EditorKind, cfg: &Config) -> Option<String> {
+    if editor == &cfg.opener.editor {
+        if let Some(app) = cfg
+            .opener
+            .editor_app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(app.to_string());
+        }
+    }
+    match editor {
+        EditorKind::Cursor => Some("Cursor".to_string()),
+        EditorKind::Code => Some("Visual Studio Code".to_string()),
+        EditorKind::Zed => Some("Zed".to_string()),
+        EditorKind::Windsurf => Some("Windsurf".to_string()),
+        EditorKind::Antigravity => Some("Antigravity".to_string()),
+        EditorKind::Subl => Some("Sublime Text".to_string()),
+        EditorKind::Open => None,
+        EditorKind::Custom(name) => {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("custom") {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn spawn_editor_dir(editor: &EditorKind, dir: &Path, cfg: &Config) -> Result<()> {
+    if *editor == EditorKind::Open {
+        return spawn_open(dir);
+    }
+    let override_bin = if editor == &cfg.opener.editor {
         cfg.opener.editor_bin.as_deref()
     } else {
         None
     };
-    match editor {
-        EditorKind::Cursor => {
-            if let Some(bin) = resolve_editor_cli(EditorKind::Cursor, override_bin) {
-                if spawn_detached(&bin, &[&dir_str]).is_ok() {
-                    return Ok(());
-                }
-            }
-            spawn_open_with_app("Cursor", dir)
+    let args = effective_editor_dir_args(editor, dir, cfg);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(bin) = resolve_editor_cli(editor, override_bin) {
+        if spawn_detached(&bin, &arg_refs).is_ok() {
+            return Ok(());
         }
-        EditorKind::Code => {
-            if let Some(bin) = resolve_editor_cli(EditorKind::Code, override_bin) {
-                if spawn_detached(&bin, &[&dir_str]).is_ok() {
-                    return Ok(());
-                }
-            }
-            spawn_open_with_app("Visual Studio Code", dir)
-        }
-        EditorKind::Zed => {
-            if let Some(bin) = resolve_editor_cli(EditorKind::Zed, override_bin) {
-                if spawn_detached(&bin, &[&dir_str]).is_ok() {
-                    return Ok(());
-                }
-            }
-            spawn_open_with_app("Zed", dir)
-        }
-        EditorKind::Open => spawn_open(dir),
     }
+    if let Some(app) = fallback_macos_app(editor, cfg) {
+        return spawn_open_with_app(&app, dir);
+    }
+    spawn_open(dir)
 }
 
 fn spawn_editor_file(target: &ResolvedTarget, cfg: &Config) -> Result<()> {
+    let editor = &cfg.opener.editor;
+    if *editor == EditorKind::Open {
+        return spawn_open(&target.path);
+    }
     let loc = format_path_line_col(&target.path, target.line, target.column);
     let override_bin = cfg.opener.editor_bin.as_deref();
-    match cfg.opener.editor {
-        EditorKind::Cursor => {
-            if let Some(bin) = resolve_editor_cli(EditorKind::Cursor, override_bin) {
-                if spawn_detached(&bin, &["-g", &loc]).is_ok() {
-                    return Ok(());
-                }
-            }
-            spawn_open_with_app("Cursor", &target.path)
+    let args = effective_editor_file_args(editor, target, &loc, cfg);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(bin) = resolve_editor_cli(editor, override_bin) {
+        if spawn_detached(&bin, &arg_refs).is_ok() {
+            return Ok(());
         }
-        EditorKind::Code => {
-            if let Some(bin) = resolve_editor_cli(EditorKind::Code, override_bin) {
-                if spawn_detached(&bin, &["-g", &loc]).is_ok() {
-                    return Ok(());
-                }
-            }
-            spawn_open_with_app("Visual Studio Code", &target.path)
-        }
-        EditorKind::Zed => {
-            if let Some(bin) = resolve_editor_cli(EditorKind::Zed, override_bin) {
-                if spawn_detached(&bin, &[&loc]).is_ok() {
-                    return Ok(());
-                }
-            }
-            spawn_open_with_app("Zed", &target.path)
-        }
-        EditorKind::Open => spawn_open(&target.path),
     }
+    if let Some(app) = fallback_macos_app(editor, cfg) {
+        return spawn_open_with_app(&app, &target.path);
+    }
+    spawn_open(&target.path)
 }
 
 /// Resolves the CLI executable path for `editor` robustly even under minimal GUI `PATH`
 /// (`/usr/bin:/bin:/usr/sbin:/sbin`): checks `override_bin` -> `PATH` -> standard macOS CLI
 /// directories (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.bun/bin`,
 /// `~/.cargo/bin`) -> macOS `.app` bundle CLI paths (in `/Applications` and `~/Applications`).
-pub fn resolve_editor_cli(editor: EditorKind, override_bin: Option<&str>) -> Option<PathBuf> {
-    let (name, app_rel_paths): (&str, &[&str]) = match editor {
+pub fn resolve_editor_cli(editor: &EditorKind, override_bin: Option<&str>) -> Option<PathBuf> {
+    let (names, app_rel_paths): (Vec<&str>, &[&str]) = match editor {
         EditorKind::Cursor => (
-            "cursor",
+            vec!["cursor"],
             &["Cursor.app/Contents/Resources/app/bin/cursor"],
         ),
         EditorKind::Code => (
-            "code",
+            vec!["code"],
             &[
                 "Visual Studio Code.app/Contents/Resources/app/bin/code",
                 "Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code",
             ],
         ),
-        EditorKind::Zed => ("zed", &["Zed.app/Contents/MacOS/cli"]),
+        EditorKind::Zed => (vec!["zed"], &["Zed.app/Contents/MacOS/cli"]),
+        EditorKind::Windsurf => (
+            vec!["windsurf"],
+            &["Windsurf.app/Contents/Resources/app/bin/windsurf"],
+        ),
+        EditorKind::Antigravity => (
+            vec!["agy", "antigravity"],
+            &[
+                "Antigravity.app/Contents/Resources/app/bin/agy",
+                "Antigravity.app/Contents/Resources/app/bin/antigravity",
+            ],
+        ),
+        EditorKind::Subl => (
+            vec!["subl"],
+            &["Sublime Text.app/Contents/SharedSupport/bin/subl"],
+        ),
         EditorKind::Open => return None,
+        EditorKind::Custom(name) => {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("custom") {
+                (vec![trimmed], &[])
+            } else {
+                (vec![], &[])
+            }
+        }
     };
 
     let home = dirs::home_dir();
@@ -376,13 +632,35 @@ pub fn resolve_editor_cli(editor: EditorKind, override_bin: Option<&str>) -> Opt
     let extra_dirs = standard_cli_dirs(home.as_deref());
     let app_bins = standard_app_cli_paths(home.as_deref(), app_rel_paths);
 
-    resolve_cli_in_candidates(
-        override_bin,
-        name,
-        path_var.as_deref(),
-        &extra_dirs,
-        &app_bins,
-    )
+    if let Some(raw) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = resolve_cli_in_candidates(
+            Some(raw),
+            "",
+            path_var.as_deref(),
+            &extra_dirs,
+            &[],
+        ) {
+            return Some(found);
+        }
+    }
+
+    for name in &names {
+        let p = Path::new(name);
+        if (p.components().count() > 1 || p.is_absolute()) && p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        if let Some(found) = find_in_path_and_dirs(name, path_var.as_deref(), &extra_dirs) {
+            return Some(found);
+        }
+    }
+
+    for candidate in &app_bins {
+        if candidate.is_file() {
+            return Some(candidate.clone());
+        }
+    }
+
+    None
 }
 
 fn standard_cli_dirs(home: Option<&Path>) -> Vec<PathBuf> {
@@ -445,6 +723,9 @@ fn find_in_path_and_dirs(
     path_var: Option<&OsStr>,
     extra_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
     if let Some(paths) = path_var {
         for dir in std::env::split_paths(paths) {
             let candidate = dir.join(name);
@@ -489,7 +770,15 @@ fn spawn_detached(bin: &Path, args: &[&str]) -> Result<()> {
 }
 
 fn macos_app_exists(app: &str) -> bool {
-    let bundle = format!("{app}.app");
+    let p = Path::new(app);
+    if (p.is_absolute() || app.ends_with(".app")) && p.exists() {
+        return true;
+    }
+    let bundle = if app.ends_with(".app") {
+        app.to_string()
+    } else {
+        format!("{app}.app")
+    };
     if Path::new("/Applications").join(&bundle).exists() {
         return true;
     }

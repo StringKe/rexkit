@@ -15,30 +15,98 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OpenerConfig {
+    pub default_action: DefaultAction,
     pub folder_action: FolderAction,
     pub folder_alt_action: FolderAction,
     pub editor: EditorKind,
     pub markdown_action: MarkdownAction,
     pub editor_bin: Option<String>,
+    pub editor_app: Option<String>,
+    pub editor_args: Option<Vec<String>>,
+    pub editor_dir_args: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultAction {
+    Smart,
+    Editor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FolderAction {
     Finder,
+    Editor,
     Cursor,
     Code,
+    Zed,
     RexTab,
     Open,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorKind {
     Cursor,
     Code,
     Zed,
+    Windsurf,
+    Antigravity,
+    Subl,
     Open,
+    Custom(String),
+}
+
+impl EditorKind {
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "cursor" => Self::Cursor,
+            "code" | "vscode" | "vs_code" => Self::Code,
+            "zed" => Self::Zed,
+            "windsurf" => Self::Windsurf,
+            "antigravity" | "agy" => Self::Antigravity,
+            "subl" | "sublime" | "sublime_text" => Self::Subl,
+            "open" => Self::Open,
+            _ => Self::Custom(trimmed.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Cursor => "cursor",
+            Self::Code => "code",
+            Self::Zed => "zed",
+            Self::Windsurf => "windsurf",
+            Self::Antigravity => "antigravity",
+            Self::Subl => "subl",
+            Self::Open => "open",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+impl Serialize for EditorKind {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for EditorKind {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Cursor);
+        }
+        Ok(Self::parse(trimmed))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,11 +177,15 @@ impl Default for Config {
 impl Default for OpenerConfig {
     fn default() -> Self {
         Self {
+            default_action: DefaultAction::Smart,
             folder_action: FolderAction::Finder,
             folder_alt_action: FolderAction::RexTab,
             editor: EditorKind::Cursor,
             markdown_action: MarkdownAction::Preview,
             editor_bin: None,
+            editor_app: None,
+            editor_args: None,
+            editor_dir_args: None,
         }
     }
 }
@@ -213,23 +285,39 @@ impl Config {
                 _ => {}
             }
         }
-        if let Ok(v) = std::env::var("REXKIT_OPENER_FOLDER") {
+        if let Ok(v) = std::env::var("REXKIT_OPENER_DEFAULT_ACTION") {
             match v.trim().to_ascii_lowercase().as_str() {
-                "finder" => self.opener.folder_action = FolderAction::Finder,
-                "cursor" => self.opener.folder_action = FolderAction::Cursor,
-                "code" => self.opener.folder_action = FolderAction::Code,
-                "rex_tab" => self.opener.folder_action = FolderAction::RexTab,
-                "open" => self.opener.folder_action = FolderAction::Open,
+                "smart" => self.opener.default_action = DefaultAction::Smart,
+                "editor" => self.opener.default_action = DefaultAction::Editor,
                 _ => {}
             }
         }
+        if let Ok(v) = std::env::var("REXKIT_OPENER_FOLDER")
+            && let Some(action) = parse_folder_action(&v)
+        {
+            self.opener.folder_action = action;
+        }
+        if let Ok(v) = std::env::var("REXKIT_OPENER_FOLDER_ALT")
+            && let Some(action) = parse_folder_action(&v)
+        {
+            self.opener.folder_alt_action = action;
+        }
         if let Ok(v) = std::env::var("REXKIT_OPENER_EDITOR") {
-            match v.trim().to_ascii_lowercase().as_str() {
-                "cursor" => self.opener.editor = EditorKind::Cursor,
-                "code" => self.opener.editor = EditorKind::Code,
-                "zed" => self.opener.editor = EditorKind::Zed,
-                "open" => self.opener.editor = EditorKind::Open,
-                _ => {}
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.opener.editor = EditorKind::parse(trimmed);
+            }
+        }
+        if let Ok(v) = std::env::var("REXKIT_OPENER_EDITOR_BIN") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.opener.editor_bin = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("REXKIT_OPENER_EDITOR_APP") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.opener.editor_app = Some(trimmed.to_string());
             }
         }
         if let Ok(v) = std::env::var("REXKIT_OPENER_MARKDOWN") {
@@ -261,6 +349,19 @@ impl Config {
         let cfg: Config = toml::from_str(&raw)
             .with_context(|| format!("failed to parse config: {}", path.display()))?;
         Ok(cfg)
+    }
+}
+
+fn parse_folder_action(raw: &str) -> Option<FolderAction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "finder" => Some(FolderAction::Finder),
+        "editor" => Some(FolderAction::Editor),
+        "cursor" => Some(FolderAction::Cursor),
+        "code" => Some(FolderAction::Code),
+        "zed" => Some(FolderAction::Zed),
+        "rex_tab" => Some(FolderAction::RexTab),
+        "open" => Some(FolderAction::Open),
+        _ => None,
     }
 }
 
@@ -297,5 +398,51 @@ mod tests {
         assert_eq!(parse_env_bool("0"), Some(false));
         assert_eq!(parse_env_bool("off"), Some(false));
         assert_eq!(parse_env_bool("maybe"), None);
+    }
+
+    #[test]
+    fn opener_default_action_and_custom_editor_parse_from_toml() {
+        let raw = r#"
+[opener]
+default_action = "editor"
+folder_action = "editor"
+folder_alt_action = "zed"
+editor = "WebStorm"
+editor_bin = "/usr/local/bin/webstorm"
+editor_app = "WebStorm"
+editor_args = ["--line", "{line}", "--column", "{col}", "{path}"]
+editor_dir_args = ["{path}"]
+"#;
+        let cfg: Config = toml::from_str(raw).expect("parse opener config");
+        assert_eq!(cfg.opener.default_action, DefaultAction::Editor);
+        assert_eq!(cfg.opener.folder_action, FolderAction::Editor);
+        assert_eq!(cfg.opener.folder_alt_action, FolderAction::Zed);
+        assert_eq!(cfg.opener.editor, EditorKind::Custom("WebStorm".into()));
+        assert_eq!(
+            cfg.opener.editor_bin.as_deref(),
+            Some("/usr/local/bin/webstorm")
+        );
+        assert_eq!(cfg.opener.editor_app.as_deref(), Some("WebStorm"));
+        assert_eq!(
+            cfg.opener.editor_args.as_deref(),
+            Some(
+                &[
+                    "--line".to_string(),
+                    "{line}".to_string(),
+                    "--column".to_string(),
+                    "{col}".to_string(),
+                    "{path}".to_string(),
+                ][..]
+            )
+        );
+        assert_eq!(
+            cfg.opener.editor_dir_args.as_deref(),
+            Some(&["{path}".to_string()][..])
+        );
+
+        assert_eq!(EditorKind::parse("vscode"), EditorKind::Code);
+        assert_eq!(EditorKind::parse("windsurf"), EditorKind::Windsurf);
+        assert_eq!(EditorKind::parse("agy"), EditorKind::Antigravity);
+        assert_eq!(EditorKind::parse("sublime"), EditorKind::Subl);
     }
 }
