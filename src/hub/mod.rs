@@ -1,11 +1,15 @@
 pub mod approval;
 pub mod daemon;
 pub mod delivery;
+pub mod desk;
 pub mod diff;
 pub mod discovery;
 pub mod history;
 pub mod layout;
 pub mod orchestration;
+pub mod scope;
+pub mod scope_file;
+pub mod trust;
 pub mod sessions;
 pub mod store;
 pub mod worktree;
@@ -205,6 +209,10 @@ impl Default for InterventionsRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterventionsResponse {
+    #[serde(default)]
+    pub gaps: Vec<String>,
+    #[serde(default)]
+    pub has_more: bool,
     pub consumer: String,
     pub since: String,
     pub cursor_advanced_to: Option<String>,
@@ -242,7 +250,6 @@ pub struct HubService {
 impl HubService {
     pub fn new(config: Config) -> Result<Self> {
         let db_path = Config::hub_db_path();
-        let _ = HubStore::open(&db_path)?;
         Ok(Self {
             rex: RexClient::new(),
             config,
@@ -307,7 +314,9 @@ impl HubService {
     )> {
         let discovered = discovery::discover_blocks(&self.rex, session_filter, &self.config.hub.approval)?;
 
-        let open_files_by_pid = if enrich_sessions {
+        let policy = scope::Scope::load()?;
+        let restricted = policy.is_restricted();
+        let open_files_by_pid = if enrich_sessions && !restricted {
             // Skip `lsof` for Claude blocks that already have a direct `--resume <uuid>` session ID!
             let pids: Vec<u32> = discovered
                 .iter()
@@ -327,23 +336,18 @@ impl HubService {
             std::collections::HashMap::new()
         };
 
-        // Load checkpoints, active orchestration contexts, and patrol cursor once per discovery
-        let (checkpoints, orch_contexts, patrol_since) = if let Ok(store) = self.open_store() {
-            let cps = worktree::list_all_checkpoints(&store).unwrap_or_default();
-            let octx = orchestration::load_active_block_orch_contexts(&store);
-            let cursor = store
-                .get_cursor("patrol")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| (Utc::now() - Duration::minutes(30)).to_rfc3339());
-            (cps, octx, cursor)
+        let store = if restricted {
+            HubStore::read_only(&self.db_path).ok()
         } else {
-            (
-                std::collections::HashMap::new(),
-                std::collections::HashMap::new(),
-                (Utc::now() - Duration::minutes(30)).to_rfc3339(),
-            )
+            self.open_store().ok()
         };
+        let (checkpoints, orch_contexts) = store.as_ref().filter(|_| !restricted)
+            .map(|db| (
+                worktree::list_all_checkpoints(db).unwrap_or_default(),
+                orchestration::load_active_block_orch_contexts(db),
+            ))
+            .unwrap_or_default();
+        let patrol_since = (Utc::now() - Duration::minutes(30)).to_rfc3339();
 
         // Parse session logs concurrently (fast Head+Tail window + in-process cache)
         let parsed_list: Vec<Option<ParsedSession>> = if enrich_sessions {
@@ -387,11 +391,14 @@ impl HubService {
                 &orch_contexts,
                 &patrol_since,
             );
+            if let Some(db) = &store {
+                db.apply_patrol_progress(&policy, &mut summary, parsed.as_ref().and_then(|p| p.user_messages.last()));
+            }
             summaries.push(summary.clone());
             with_parsed.push((summary, parsed));
         }
 
-        if let Ok(mut store) = self.open_store() {
+        if !restricted && let Some(mut store) = store {
             let prune = session_filter.is_none();
             let _ = store.upsert_conversations(&summaries, prune);
         }
@@ -453,6 +460,8 @@ impl HubService {
         }
         let block = delivery::resolve_target_from_list(&all_blocks, &req.target)?
             .ok_or_else(|| anyhow!("conversation not found: `{}`", req.target))?;
+        let policy = scope::Scope::load()?;
+        policy.verify(&self.rex, &block.session_id, &block.block_id)?;
         let is_grouped = all_blocks
             .iter()
             .filter(|b| b.window_id == block.window_id)
@@ -466,7 +475,7 @@ impl HubService {
             &self.config.hub.approval,
         );
 
-        let open_files_by_pid = if needs_lsof_for_session(&conv) {
+        let open_files_by_pid = if !policy.is_restricted() && needs_lsof_for_session(&conv) {
             let mut pids = conv.candidate_pids.clone();
             if let Some(main_pid) = conv.pid
                 && !pids.contains(&main_pid)
@@ -491,22 +500,14 @@ impl HubService {
             None
         };
 
-        let (checkpoints, orch_contexts, patrol_since) = if let Ok(store) = self.open_store() {
-            let cps = worktree::list_all_checkpoints(&store).unwrap_or_default();
-            let octx = orchestration::load_active_block_orch_contexts(&store);
-            let cursor = store
-                .get_cursor("patrol")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| (Utc::now() - Duration::minutes(30)).to_rfc3339());
-            (cps, octx, cursor)
-        } else {
-            (
-                std::collections::HashMap::new(),
-                std::collections::HashMap::new(),
-                (Utc::now() - Duration::minutes(30)).to_rfc3339(),
-            )
-        };
+        let store = HubStore::read_only(&self.db_path).ok();
+        let (checkpoints, orch_contexts) = store.as_ref().filter(|_| !policy.is_restricted())
+            .map(|db| (
+                worktree::list_all_checkpoints(db).unwrap_or_default(),
+                orchestration::load_active_block_orch_contexts(db),
+            ))
+            .unwrap_or_default();
+        let patrol_since = (Utc::now() - Duration::minutes(30)).to_rfc3339();
         apply_enrichment(
             &mut conv,
             parsed.as_ref(),
@@ -514,6 +515,9 @@ impl HubService {
             &orch_contexts,
             &patrol_since,
         );
+        if let Some(db) = &store {
+            db.apply_patrol_progress(&policy, &mut conv, parsed.as_ref().and_then(|p| p.user_messages.last()));
+        }
 
         let raw_screen = match req.depth {
             InspectDepth::RawScreen | InspectDepth::Errors => {
@@ -539,87 +543,65 @@ impl HubService {
         ))
     }
 
-    pub fn user_interventions(&self, req: InterventionsRequest) -> Result<InterventionsResponse> {
-        let (_, with_parsed) = self.discover_enriched(req.session.as_deref(), true, &[])?;
-        let self_bid = self.self_block_id();
-
-        let mut all_messages = Vec::new();
-        for (conv, parsed) in with_parsed {
-            if let Some(ref sb) = self_bid
-                && is_same_block(&conv.block_id, sb)
-            {
-                continue;
-            }
-            if let Some(p) = parsed {
-                all_messages.extend(p.user_messages);
-            }
+    pub fn user_interventions(&self, mut req: InterventionsRequest) -> Result<InterventionsResponse> {
+        let policy = scope::Scope::load()?;
+        let (conversations, _) = self.discover_enriched(req.session.as_deref(), !policy.is_restricted(), &[])?;
+        if req.consumer.trim().is_empty() {
+            req.consumer = default_consumer();
         }
-
-        let consumer = if req.consumer.trim().is_empty() {
-            "default".to_string()
-        } else {
-            req.consumer
-        };
-        let mut store = self.open_store()?;
-        let (since, advanced_to, mut filtered) = store.consume_interventions(
-            &consumer,
-            req.since.as_deref(),
-            all_messages,
-            req.advance_cursor,
-        )?;
-        if let Some(limit) = req.limit
-            && filtered.len() > limit
-        {
-            let start = filtered.len() - limit;
-            filtered = filtered.split_off(start);
-        }
-
-        Ok(InterventionsResponse {
-            consumer,
-            since,
-            cursor_advanced_to: advanced_to,
-            count: filtered.len(),
-            interventions: filtered,
-        })
+        self.open_store()?.intervention_page(
+            req,
+            &conversations,
+            self.self_block_id().as_deref(),
+            &self.log_roots,
+        )
     }
 
     pub fn patrol(&self, req: PatrolRequest) -> Result<PatrolReport> {
-        let mut auto_approved = Vec::new();
-        if req.auto_approve || self.config.hub.approval.auto_approve_safe {
-            if let Ok(proc_res) = self.list_or_process_approvals(ApprovalsRequest {
+        let restricted = scope::Scope::load()?.is_restricted();
+        let (conversations, _) = self.discover_enriched(req.session.as_deref(), true, &[])?;
+        let self_bid = self.self_block_id();
+        let mut store = self.open_store()?;
+        let user_interventions = store.intervention_page(
+            InterventionsRequest {
                 session: req.session.clone(),
+                consumer: if req.consumer.trim().is_empty() { default_patrol_consumer() } else { req.consumer },
+                advance_cursor: req.advance_cursor,
+                ..Default::default()
+            },
+            &conversations,
+            self_bid.as_deref(),
+            &self.log_roots,
+        )?;
+        let mut auto_approved = Vec::new();
+        if !desk::active(store.conn())?
+            && user_interventions.gaps.is_empty()
+            && user_interventions.interventions.is_empty()
+            && (req.auto_approve || self.config.hub.approval.auto_approve_safe)
+            && let Ok(proc_res) = self.list_or_process_approvals(ApprovalsRequest {
+                session: req.session,
                 auto_approve: true,
                 wake_coordinator: None,
-            }) {
-                auto_approved = proc_res
-                    .items
-                    .into_iter()
-                    .filter(|i| i.action_taken.as_deref() == Some("auto_approved"))
-                    .collect();
-            }
+            })
+        {
+            auto_approved = proc_res
+                .items
+                .into_iter()
+                .filter(|i| i.action_taken.as_deref() == Some("auto_approved"))
+                .collect();
         }
-
-        let (_, with_parsed) = self.discover_enriched(req.session.as_deref(), true, &[])?;
-        let self_bid = self.self_block_id();
 
         let mut awaiting_approval = Vec::new();
         let mut errors = Vec::new();
         let mut idle = Vec::new();
         let mut working = Vec::new();
         let mut unknown = Vec::new();
-        let mut all_messages = Vec::new();
         let mut watched_all = Vec::new();
 
-        for (conv, parsed) in with_parsed {
-            if let Some(ref sb) = self_bid
-                && is_same_block(&conv.block_id, sb)
+        for conv in conversations {
+            if self_bid.as_deref().is_some_and(|sb| is_same_block(&conv.block_id, sb))
+                || !conv.engine.is_ai_agent()
             {
-                continue;
-            }
-            if let Some(p) = parsed {
-                all_messages.extend(p.user_messages);
-            }
-            if !conv.engine.is_ai_agent() {
                 continue;
             }
             watched_all.push(conv.clone());
@@ -632,20 +614,11 @@ impl HubService {
             }
         }
 
-        let consumer = if req.consumer.trim().is_empty() {
-            "patrol".to_string()
+        let open_gates = if restricted {
+            Vec::new()
         } else {
-            req.consumer
+            orchestration::gate_list(&store, None, true).unwrap_or_default()
         };
-        let mut store = self.open_store()?;
-        let (since, advanced_to, filtered) = store.consume_interventions(
-            &consumer,
-            None,
-            all_messages,
-            req.advance_cursor,
-        )?;
-        let open_gates = orchestration::gate_list(&store, None, true).unwrap_or_default();
-
         let counts = StateCounts::from_conversations(&watched_all);
         let triage_counts = TriageCounts::from_conversations(&watched_all);
 
@@ -661,18 +634,15 @@ impl HubService {
             unknown,
             open_gates,
             auto_approved,
-            user_interventions: InterventionsResponse {
-                consumer,
-                since,
-                cursor_advanced_to: advanced_to,
-                count: filtered.len(),
-                interventions: filtered,
-            },
+            user_interventions,
         })
     }
 
-    pub fn send(&self, req: SendRequest) -> Result<DeliveryResult> {
-        let res = delivery::send_message(&self.rex, &self.config, &req)?;
+    pub fn send(&self, mut req: SendRequest) -> Result<DeliveryResult> {
+        let mut store = self.authorized(false)?;
+        self.follow_recipient(&req.target)?;
+        let lease = desk::outgoing(&mut store, &mut req.target, &mut req.session, false, req.force)?;
+        let res = delivery::send_leased(&self.rex, &self.config, &req, lease)?;
         if let Ok(store) = self.open_store() {
             let _ = store.record_event(&HubEvent {
                 id: 0,
@@ -693,8 +663,11 @@ impl HubService {
         Ok(res)
     }
 
-    pub fn dispatch(&self, req: DispatchRequest) -> Result<DispatchResult> {
-        let res = delivery::dispatch_task(&self.rex, &self.config, &req, &self.tasks_dir())?;
+    pub fn dispatch(&self, mut req: DispatchRequest) -> Result<DispatchResult> {
+        let mut store = self.authorized(true)?;
+        self.follow_recipient(&req.target)?;
+        let lease = desk::outgoing(&mut store, &mut req.target, &mut req.session, true, false)?;
+        let res = delivery::dispatch_leased(&self.rex, &self.config, &req, &self.tasks_dir(),lease)?;
         if let Ok(store) = self.open_store() {
             let _ = store.record_event(&HubEvent {
                 id: 0,
@@ -716,34 +689,47 @@ impl HubService {
     }
 
     pub fn spawn(&self, req: SpawnRequest) -> Result<LayoutResult> {
+        self.authorized(true)?;
         layout::spawn_conversation(&self.rex, &req)
     }
 
     pub fn restart(&self, req: RestartRequest) -> Result<LayoutResult> {
+        let store=self.authorized(true)?;
+        anyhow::ensure!(!desk::active(store.conn())?,"已纳管实例必须使用受限候选和 prepare、ready、switch 交接");
         layout::restart_conversation(&self.rex, &req)
     }
 
     pub fn close(&self, req: CloseRequest) -> Result<LayoutResult> {
+        let store=self.authorized(true)?;
+        if desk::active(store.conn())? {
+            let block=delivery::resolve_target_block(&self.rex,&req.target,req.session.as_deref())?.ok_or_else(||anyhow!("未找到目标"))?;
+            anyhow::ensure!(desk::route(store.conn(),&block.block_id)?.is_none(),"已纳管的窗口应先核实签收和在途动作，再 retire");
+        }
         layout::close_conversation(&self.rex, &req)
     }
 
     pub fn group(&self, req: GroupRequest) -> Result<LayoutResult> {
+        self.authorized(true)?;
         layout::group_conversations(&self.rex, &req)
     }
 
     pub fn ungroup(&self, req: UngroupRequest) -> Result<LayoutResult> {
+        self.authorized(true)?;
         layout::ungroup_window(&self.rex, &req)
     }
 
     pub fn regroup(&self, req: RegroupRequest) -> Result<LayoutResult> {
+        self.authorized(true)?;
         layout::regroup_conversations(&self.rex, &req)
     }
 
     pub fn sort_tabs(&self, req: SortTabsRequest) -> Result<SortTabsResult> {
+        self.authorized(true)?;
         layout::sort_tabs(&self.rex, &req)
     }
 
     pub fn focus(&self, req: FocusRequest) -> Result<LayoutResult> {
+        self.authorized(false)?;
         layout::focus_conversation(&self.rex, &req)
     }
 
@@ -768,57 +754,61 @@ impl HubService {
     // -----------------------------------------------------------------------
 
     pub fn run_create(&self, req: RunCreateRequest) -> Result<OrchestrationReceipt> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::run_create(&self.rex, &store, &req)
     }
 
     pub fn run_list(&self) -> Result<Vec<RunSummary>> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::run_list(&store)
     }
 
     pub fn run_show(&self, run_id: &str) -> Result<RunDetail> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::run_show(&store, run_id)
     }
 
     pub fn task_create(&self, req: TaskCreateRequest) -> Result<OrchestrationReceipt> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::task_create(&store, &req)
     }
 
     pub fn task_list(&self, run_id: Option<&str>) -> Result<Vec<OrchTask>> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::task_list(&store, run_id)
     }
 
     pub fn task_update(&self, req: TaskUpdateRequest) -> Result<OrchTask> {
-        let store = self.open_store()?;
+        let store = self.authorized(false)?;
         orchestration::task_update(&store, &req)
     }
 
     pub fn worker_start(&self, req: WorkerStartRequest) -> Result<OrchestrationReceipt> {
-        let store = self.open_store()?;
+        let store = if req.dry_run {
+            HubStore::read_only(self.db_path())?
+        } else {
+            self.authorized(true)?
+        };
         orchestration::worker_start(&self.rex, &store, &req)
     }
 
     pub fn worker_done(&self, req: WorkerDoneRequest) -> Result<OrchestrationReceipt> {
-        let store = self.open_store()?;
+        let store = self.authorized(false)?;
         orchestration::worker_done(&self.rex, &self.config, &store, &req)
     }
 
     pub fn worker_show(&self, dispatch_id: &str) -> Result<OrchDispatch> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::worker_show(&store, dispatch_id)
     }
 
     pub fn worker_read(&self, dispatch_id: &str, limit: Option<usize>) -> Result<WorkerReadResponse> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::worker_read(&self.rex, &store, dispatch_id, limit)
     }
 
     pub fn worker_release(&self, dispatch_id: &str) -> Result<OrchestrationReceipt> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::worker_release(&self.rex, &store, dispatch_id)
     }
 
@@ -827,42 +817,63 @@ impl HubService {
         dispatch_id: &str,
         agent: Option<String>,
     ) -> Result<OrchestrationReceipt> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::worker_retry(&self.rex, &store, dispatch_id, agent)
     }
 
     pub fn worker_stop(&self, dispatch_id: &str) -> Result<OrchestrationReceipt> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::worker_stop(&self.rex, &store, dispatch_id)
     }
 
-    pub fn mail_send(&self, req: MailSendRequest) -> Result<MailSendResult> {
-        let store = self.open_store()?;
+    pub fn mail_send(&self, mut req: MailSendRequest) -> Result<MailSendResult> {
+        let store = self.authorized(false)?;
+        if desk::active(store.conn())? {
+            req.from_addr = self.self_block_id();
+            if let Some(bid) = desk::route(store.conn(), &req.to)? {
+                req.to = bid;
+            }
+        }
         orchestration::mail_send(&self.rex, &self.config, &store, &req)
     }
 
-    pub fn mail_check(&self, req: MailCheckRequest) -> Result<MailCheckResponse> {
-        let store = self.open_store()?;
+    pub fn mail_check(&self, mut req: MailCheckRequest) -> Result<MailCheckResponse> {
+        let store = self.authorized(false)?;
+        if desk::active(store.conn())? {
+            req.peek = true;
+            if let Some(addr) = &req.to_addr && let Some(bid)=desk::route(store.conn(),addr)? {
+                req.to_addr=Some(bid);
+            }
+            let current=self.self_block_id();
+            if req.to_addr.is_none() && req.run_id.is_none() { req.to_addr=current.clone(); }
+            let address = req.to_addr.clone().or_else(|| req.run_id.as_ref().map(|id|format!("run:{id}")));
+            let mine = match (&current, &address) {
+                (Some(actor), Some(addr)) => orchestration::owns_address(store.conn(), actor, addr)?,
+                _ => false,
+            };
+            if !mine {desk::guard(store.conn(),true)?;}
+        }
         orchestration::mail_check(&store, &req)
     }
 
     pub fn ask(&self, req: AskRequest) -> Result<AskResponse> {
-        let store = self.open_store()?;
+        let store = self.authorized(false)?;
         orchestration::ask(&self.rex, &self.config, &store, &req)
     }
 
     pub fn gate_create(&self, req: GateCreateRequest) -> Result<OrchGate> {
-        let store = self.open_store()?;
+        let store = self.authorized(false)?;
         orchestration::gate_create(&store, &req)
     }
 
-    pub fn gate_resolve(&self, req: GateResolveRequest) -> Result<GateResolveResponse> {
-        let store = self.open_store()?;
+    pub fn gate_resolve(&self, mut req: GateResolveRequest) -> Result<GateResolveResponse> {
+        let store = self.authorized(true)?;
+        if desk::active(store.conn())? {req.resolved_by = self.self_block_id();}
         orchestration::gate_resolve(&store, &req)
     }
 
     pub fn gate_list(&self, run_id: Option<&str>, open_only: bool) -> Result<Vec<OrchGate>> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         orchestration::gate_list(&store, run_id, open_only)
     }
 
@@ -871,26 +882,27 @@ impl HubService {
     // -----------------------------------------------------------------------
 
     pub fn wt_create(&self, req: WorktreeCreateRequest) -> Result<WorktreeCreateResult> {
+        self.authorized(true)?;
         worktree::wt_create(&self.rex, &req)
     }
 
     pub fn wt_list(&self, repo: Option<&Path>) -> Result<Vec<WorktreeInfo>> {
-        let store = self.open_store()?;
+        let store = self.authorized(false)?;
         worktree::wt_list(&self.rex, &store, repo)
     }
 
     pub fn wt_clean(&self, req: WorktreeCleanRequest) -> Result<WorktreeCleanResult> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         worktree::wt_clean(&store, &req)
     }
 
     pub fn checkpoint_set(&self, req: CheckpointSetRequest) -> Result<WorktreeCheckpoint> {
-        let store = self.open_store()?;
+        let store = self.authorized(false)?;
         worktree::checkpoint_set(&store, &req)
     }
 
     pub fn checkpoint_get(&self, path: &Path) -> Result<Option<WorktreeCheckpoint>> {
-        let store = self.open_store()?;
+        let store = self.authorized(false)?;
         worktree::checkpoint_get(&store, path)
     }
 
@@ -899,11 +911,16 @@ impl HubService {
     // -----------------------------------------------------------------------
 
     pub fn history_search(&self, req: HistorySearchRequest) -> Result<HistorySearchResponse> {
+        let policy = scope::Scope::load()?;
+        if policy.is_restricted() {
+            return history::scoped_search(&self.rex, &policy, &self.log_roots, &req);
+        }
         let mut store = self.open_store()?;
         history::history_search(&mut store, &self.log_roots, &req)
     }
 
     pub fn history_resume(&self, req: HistoryResumeRequest) -> Result<LayoutResult> {
+        anyhow::ensure!(!scope::Scope::load()?.is_restricted(), "纳管模式禁止通过旧历史索引启动会话");
         let mut store = self.open_store()?;
         history::history_resume(&self.rex, &mut store, &self.log_roots, &req)
     }
@@ -933,7 +950,7 @@ impl HubService {
     }
 
     pub fn diff_send_batch(&self, req: DiffSendBatchRequest) -> Result<DiffSendBatchResult> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         diff::diff_send_batch(&self.rex, &self.config, &store, &req)
     }
 
@@ -941,22 +958,32 @@ impl HubService {
     // Layered Approval Engine (Approvals / Approve / Deny / Audit Log)
     // -----------------------------------------------------------------------
 
-    pub fn list_or_process_approvals(&self, req: ApprovalsRequest) -> Result<ApprovalsResponse> {
+    pub fn list_or_process_approvals(&self, mut req: ApprovalsRequest) -> Result<ApprovalsResponse> {
         let store = self.open_store()?;
-        approval::list_or_process_approvals(&self.rex, &self.config, &store, &req)
+        if req.auto_approve || req.wake_coordinator.is_some() {
+            desk::guard(store.conn(),true)?;
+        }
+        let mut cfg = self.config.clone();
+        if desk::active(store.conn())? {
+            cfg.hub.approval.auto_approve_safe = false;
+            req.auto_approve = false;
+        }
+        approval::list_or_process_approvals(&self.rex, &cfg, &store, &req)
     }
 
     pub fn approve_conversation(&self, req: ApproveRequest) -> Result<ApproveResult> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
+        anyhow::ensure!(!desk::active(store.conn())? || !req.force, "调度台不得强行确认");
         approval::approve_conversation(&self.rex, &self.config, &store, &req)
     }
 
     pub fn deny_conversation(&self, req: DenyRequest) -> Result<DenyResult> {
-        let store = self.open_store()?;
+        let store = self.authorized(true)?;
         approval::deny_conversation(&self.rex, &self.config, &store, &req)
     }
 
     pub fn approval_log(&self, limit: usize) -> Result<Vec<ApprovalAuditEntry>> {
+        if scope::Scope::load()?.is_restricted(){return Ok(Vec::new());}
         let store = self.open_store()?;
         approval::approval_log(&store, limit)
     }
@@ -967,8 +994,15 @@ impl HubService {
 
     /// Instant (<5ms) SQLite-only cached dashboard snapshot for zero-latency first-frame rendering.
     pub fn cached_dashboard_snapshot(&self, session: Option<&str>) -> Result<DashboardSnapshot> {
-        let store = self.open_store()?;
-        let mut conversations = store.list_cached_conversations()?;
+        let store = if scope::Scope::load()?.is_restricted() {
+            None
+        } else {
+            Some(self.open_store()?)
+        };
+        let mut conversations = match &store {
+            Some(db) => db.list_cached_conversations()?,
+            None => Vec::new(),
+        };
         if let Some(sf) = session.map(str::trim).filter(|s| !s.is_empty()) {
             conversations.retain(|c| c.session_id == sf || c.session_label == sf);
         }
@@ -997,9 +1031,15 @@ impl HubService {
             .filter(|c| c.state == ConversationState::Error)
             .cloned()
             .collect();
-        let recent_events = store.recent_events(30, None).unwrap_or_default();
-        let runs_summary = orchestration::run_list(&store).unwrap_or_default();
-        let open_gates = orchestration::gate_list(&store, None, true).unwrap_or_default();
+        let (recent_events, runs_summary, open_gates) = if let Some(db) = &store {
+            (
+                db.recent_events(30, None).unwrap_or_default(),
+                orchestration::run_list(db).unwrap_or_default(),
+                orchestration::gate_list(db, None, true).unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
 
         Ok(DashboardSnapshot {
             generated_at: Utc::now().to_rfc3339(),
@@ -1063,10 +1103,10 @@ impl HubService {
             .cloned()
             .collect();
 
-        all_interventions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        all_interventions.sort_by(|a, b| sessions::compare_timestamp(&b.timestamp, &a.timestamp));
         all_interventions.truncate(20);
 
-        let (recent_events, runs_summary, open_gates) = if let Ok(store) = self.open_store() {
+        let (recent_events, runs_summary, open_gates) = if !scope::Scope::load()?.is_restricted() && let Ok(store) = self.open_store() {
             (
                 store.recent_events(30, None).unwrap_or_default(),
                 orchestration::run_list(&store).unwrap_or_default(),
@@ -1115,7 +1155,7 @@ fn apply_enrichment(
         }
         if let Some(last_u) = p.user_messages.last() {
             summary.last_user_message = Some(discovery::truncate_chars(&last_u.text, 160));
-            if !last_u.timestamp.is_empty() && last_u.timestamp.as_str() >= patrol_since {
+            if !last_u.timestamp.is_empty() && sessions::compare_timestamp(&last_u.timestamp, patrol_since).is_ge() {
                 summary.has_new_intervention = true;
             }
         }
@@ -1126,7 +1166,7 @@ fn apply_enrichment(
             let replace = summary
                 .last_activity_at
                 .as_deref()
-                .map(|cur| ts.as_str() > cur)
+                .map(|cur| sessions::compare_timestamp(ts, cur).is_gt())
                 .unwrap_or(true);
             if replace {
                 summary.last_activity_at = Some(ts.clone());

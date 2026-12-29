@@ -442,7 +442,7 @@ enum MailCommands {
         #[arg(long)]
         json: bool,
     },
-    /// FIFO 拉取邮件（默认标记已读，支持 --peek/--all/--wait）
+    /// FIFO 拉取邮件。已启用调度台时只读，显式 receive 和 process。未启用时 --peek 避免标记已读。
     Check {
         #[arg(long)]
         run: Option<String>,
@@ -588,6 +588,37 @@ enum DiffNoteCommands {
 
 #[derive(Debug, Subcommand)]
 enum HubCommands {
+    /// 本机调度台。board / screen / display / who / roles / snapshot / log / identify / attach / detach / init / register / ack / create / adopt / start / note / wait / offer / claim / submit / reject / accept / published / verify / pause / resume / prepare / ready / switch / cancel / rebind / recover / seal
+    Desk {
+        #[arg(default_value = "board")]
+        action: String,
+        /// 操作参数。用 - 从标准输入读 JSON 对象
+        #[arg(long, conflicts_with = "file")]
+        data: Option<String>,
+        /// 从本机文件读取 JSON 对象
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// 在内存副本上预演，不写真实任务、目录或窗口
+        #[arg(long)]
+        preview: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 检查或修复纳管范围文件 scope.json（check | repair）
+    Scope {
+        #[arg(value_parser = ["check", "repair"], default_value = "check")]
+        action: String,
+        /// 只显示将要写回的结果
+        #[arg(long)]
+        preview: bool,
+    },
+    /// 预先信任工作目录，避免新窗口停在引擎的信任提示
+    Trust {
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        #[arg(long, default_value = "claude")]
+        engine: String,
+    },
     /// 编排 Run 管理（create | ls | show）
     Run {
         #[command(subcommand)]
@@ -775,7 +806,7 @@ enum HubCommands {
     Patrol {
         #[arg(long, short = 's')]
         session: Option<String>,
-        #[arg(long, default_value = "default")]
+        #[arg(long, default_value = "patrol")]
         consumer: String,
         #[arg(long)]
         advance: bool,
@@ -784,7 +815,7 @@ enum HubCommands {
         #[arg(long)]
         json: bool,
     },
-    /// 按游标拉取全引擎用户真实插话
+    /// 按游标拉取插话线索和日志断档，不能据此授予操作权限
     Interventions {
         #[arg(long, default_value = "default")]
         consumer: String,
@@ -853,6 +884,9 @@ enum HubCommands {
         prompt: Option<String>,
         #[arg(long)]
         task_file: Option<PathBuf>,
+        /// 恢复已有引擎会话，填会话 ID
+        #[arg(long)]
+        resume: Option<String>,
         #[arg(long)]
         focus: bool,
         #[arg(long)]
@@ -1578,11 +1612,55 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             let svc = HubService::new(daemon_cfg)?;
             return svc.run_daemon();
         }
+        HubCommands::Scope { action, preview } => {
+            let report = if action == "repair" {
+                rexkit::hub::scope_file::repair(preview)?
+            } else {
+                rexkit::hub::scope_file::check()?
+            };
+            return print_json(&report);
+        }
+        HubCommands::Trust { dirs, engine } => {
+            let engine: rexkit::hub::Engine = engine.parse()?;
+            for dir in dirs {
+                rexkit::hub::trust::ensure_trusted(engine, &dir)?;
+                println!("已信任 {}", dir.display());
+            }
+            return Ok(());
+        }
         _ => {}
     }
 
+    if !matches!(&action, HubCommands::Desk { action, .. } if action == "screen")
+        && let Ok(policy) = rexkit::hub::scope::Scope::load()
+        && !policy.issues().is_empty()
+    {
+        for issue in policy.issues() {
+            eprintln!("{issue}");
+        }
+        eprintln!("其余条目照常生效。修正后可用 rexkit hub scope check 核对，或运行 rexkit hub scope repair 写回有效内容");
+    }
     let svc = HubService::new(cfg)?;
     match action {
+        HubCommands::Scope { .. } | HubCommands::Trust { .. } => unreachable!(),
+        HubCommands::Desk {action,data,file,preview,json:as_json} => {
+            if action=="screen" {
+                anyhow::ensure!(!preview && !as_json && data.is_none() && file.is_none(),"screen 仅用于交互界面");
+                return svc.desk_screen();
+            }
+            let payload = match (data.as_deref(), file) {
+                (_,Some(p)) => std::fs::read_to_string(p)?,
+                (Some("-"),_) => read_all_stdin()?,
+                (Some(s),_) => s.to_owned(),
+                _ => "{}".to_owned(),
+            };
+            let result = svc.desk(&action,serde_json::from_str(&payload)?,preview)?;
+            if !as_json && action=="board" && result["enabled"]==true {
+                print!("{}",rexkit::hub::desk::render_board(&result));
+            } else {
+                print_json(&result)?;
+            }
+        }
         HubCommands::Run { cmd } => match cmd {
             RunCommands::Create {
                 objective,
@@ -2196,6 +2274,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             prompt,
             task_file,
             focus,
+            resume,
             json: _,
         } => {
             let resp = svc.spawn(SpawnRequest {
@@ -2206,6 +2285,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 prompt,
                 task_file,
                 focus,
+                resume,
             })?;
             print_json(&resp)?;
         }

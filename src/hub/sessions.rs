@@ -2,10 +2,13 @@ use crate::hub::discovery::{
     ConversationState, ConversationSummary, Engine, detect_screen_error, is_screen_confirming,
     tail_non_empty_lines, truncate_chars,
 };
-use anyhow::Result;
+use crate::hub::scope::Scope;
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -19,6 +22,12 @@ const FAST_PARSE_HEAD_BYTES: usize = 128 * 1024;
 const FAST_PARSE_TAIL_BYTES: usize = 2 * 1024 * 1024;
 const FAST_PARSE_FULL_THRESHOLD: u64 = (FAST_PARSE_HEAD_BYTES + FAST_PARSE_TAIL_BYTES) as u64;
 const SESSION_CACHE_MAX_ENTRIES: usize = 256;
+
+pub(super) fn compare_timestamp(a: &str, b: &str) -> std::cmp::Ordering {
+    DateTime::parse_from_rfc3339(a)
+        .ok()
+        .cmp(&DateTime::parse_from_rfc3339(b).ok())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionCacheKey {
@@ -108,28 +117,81 @@ fn cache_put(path: &Path, full_scan: bool, exclude_prefixes: &[String], parsed: 
 }
 
 struct WindowedLines {
-    /// `(line_idx, is_tail_segment, line_text)`
-    lines: Vec<(usize, bool, String)>,
+    /// `(absolute_byte_offset, is_tail_segment, line_text)`
+    lines: Vec<(u64, bool, String)>,
+    identity: String,
     /// True when the middle of a large file (>2.125 MiB) was skipped between head and tail.
     has_gap: bool,
+}
+
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(meta: &fs::Metadata) -> Result<String> {
+    Ok(meta
+        .created()?
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .to_string())
+}
+
+fn stable_message_id(
+    engine: Engine,
+    session: Option<&str>,
+    file: &str,
+    offset: u64,
+    record: &Value,
+) -> String {
+    let sid = session.unwrap_or("unknown");
+    let native = [
+        record.get("uuid"),
+        record.get("message_id"),
+        record.get("id"),
+        record.pointer("/payload/message_id"),
+        record.pointer("/payload/id"),
+        record.pointer("/message/id"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|id| match id {
+        Value::String(s) if !s.is_empty() && s.len() <= 256 => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    match native {
+        Some(id) => format!("{engine}:{sid}:id:{id}"),
+        None => format!("{engine}:{sid}:file:{file}:{offset}"),
+    }
 }
 
 /// Read JSONL lines with Head (128 KiB) + Tail (2 MiB) sliding window for files larger than 2.125 MiB,
 /// or full file scan when `full_scan == true` or file is <= 2.125 MiB.
 fn read_jsonl_window_lines(path: &Path, full_scan: bool) -> Result<WindowedLines> {
     let mut file = File::open(path)?;
-    let file_len = file.metadata()?.len();
+    let meta = file.metadata()?;
+    let identity = file_identity(&meta)?;
+    let file_len = meta.len();
 
     if full_scan || file_len <= FAST_PARSE_FULL_THRESHOLD {
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file.take(file_len));
         let mut lines = Vec::new();
-        for (idx, line_res) in reader.lines().enumerate() {
-            if let Ok(line) = line_res {
-                lines.push((idx, false, line));
+        let mut offset = 0;
+        loop {
+            let mut line = String::new();
+            let bytes = reader.read_line(&mut line)?;
+            if bytes == 0 {
+                break;
             }
+            lines.push((offset, false, line));
+            offset += bytes as u64;
         }
         return Ok(WindowedLines {
             lines,
+            identity,
             has_gap: false,
         });
     }
@@ -141,27 +203,31 @@ fn read_jsonl_window_lines(path: &Path, full_scan: bool) -> Result<WindowedLines
 
     let mut lines = Vec::new();
     if let Some(last_nl) = head_buf.iter().rposition(|&b| b == b'\n') {
-        let head_str = String::from_utf8_lossy(&head_buf[..last_nl]);
-        for (idx, line) in head_str.lines().enumerate() {
-            lines.push((idx, false, line.to_string()));
+        let mut offset = 0;
+        for line in head_buf[..=last_nl].split_inclusive(|&b| b == b'\n') {
+            lines.push((offset, false, String::from_utf8_lossy(line).into_owned()));
+            offset += line.len() as u64;
         }
     }
 
-    file.seek(SeekFrom::End(-(FAST_PARSE_TAIL_BYTES as i64)))?;
+    file.seek(SeekFrom::Start(file_len - FAST_PARSE_TAIL_BYTES as u64))?;
     let mut tail_buf = Vec::with_capacity(FAST_PARSE_TAIL_BYTES + 1024);
-    file.read_to_end(&mut tail_buf)?;
+    file.take(FAST_PARSE_TAIL_BYTES as u64)
+        .read_to_end(&mut tail_buf)?;
 
     let tail_slice = match tail_buf.iter().position(|&b| b == b'\n') {
         Some(first_nl) => &tail_buf[first_nl + 1..],
-        None => &tail_buf[..],
+        None => &tail_buf[0..0],
     };
-    let tail_str = String::from_utf8_lossy(tail_slice);
-    for (idx, line) in tail_str.lines().enumerate() {
-        lines.push((1_000_000 + idx, true, line.to_string()));
+    let mut offset = file_len - tail_slice.len() as u64;
+    for line in tail_slice.split_inclusive(|&b| b == b'\n') {
+        lines.push((offset, true, String::from_utf8_lossy(line).into_owned()));
+        offset += line.len() as u64;
     }
 
     Ok(WindowedLines {
         lines,
+        identity,
         has_gap: true,
     })
 }
@@ -207,6 +273,236 @@ pub struct UserIntervention {
     pub text: String,
     #[serde(default)]
     pub is_queued: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct SourceSnapshot {
+    identity: String,
+    length: u64,
+    digest: String,
+    session_id: Option<String>,
+    pub(super) resume_offset: u64,
+}
+
+fn intervention_text(engine: Engine, record: &Value, kind: &str) -> Result<Option<(String, bool)>> {
+    let payload = &record["payload"];
+    let signal = match engine {
+        Engine::Claude if kind == "user" && record["isMeta"] != true => {
+            let content = record
+                .pointer("/message/content")
+                .context("缺少用户输入内容")?;
+            let tool_reply = content
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool_result"));
+            if tool_reply {
+                return Ok(None);
+            }
+            Some((
+                extract_claude_user_text(content).context("无法解析用户输入内容")?,
+                false,
+            ))
+        }
+        Engine::Claude if kind == "queue-operation" && record["operation"] == "enqueue" => Some((
+            extract_claude_user_text(&record["content"]).context("无法解析排队输入")?,
+            true,
+        )),
+        Engine::Agy if kind == "USER_INPUT" || record["source"] == "USER_EXPLICIT" => {
+            let raw = record
+                .get("content")
+                .or_else(|| record.get("text"))
+                .or_else(|| record.get("user_input"))
+                .and_then(Value::as_str)
+                .context("无法解析用户输入内容")?;
+            Some((strip_user_request_tags(raw), false))
+        }
+        Engine::Codex if kind == "event_msg" && payload["type"] == "user_message" => {
+            let text = payload["message"]
+                .as_str()
+                .context("无法解析用户输入内容")?;
+            Some((text.to_string(), false))
+        }
+        Engine::Codex
+            if kind == "response_item"
+                && payload["type"] == "message"
+                && payload["role"] == "user" =>
+        {
+            let content = payload.get("content").context("缺少用户输入内容")?;
+            ensure!(
+                content.is_array() || content.is_string(),
+                "无法解析用户输入内容"
+            );
+            let text = extract_codex_message_content(Some(content));
+            (!is_codex_system_wrapper(text.trim())).then_some((text, false))
+        }
+        _ => None,
+    };
+    Ok(signal)
+}
+
+pub(super) fn scan_interventions(
+    conv: &ConversationSummary,
+    policy: &Scope,
+    roots: &EngineLogRoots,
+    previous: Option<&SourceSnapshot>,
+    replay: bool,
+) -> Result<(SourceSnapshot, Vec<UserIntervention>)> {
+    let path = if policy.is_restricted() {
+        policy.session_path(conv, roots)
+    } else {
+        conv.session_file.as_deref().map(PathBuf::from)
+    }
+    .context("没有可核实的会话文件")?;
+    let expected = policy.check_file(&path, conv.engine, Some(&conv.block_id))?;
+    let file = File::open(&path).map_err(|_| anyhow::anyhow!("无法读取会话文件"))?;
+    let meta = file.metadata()?;
+    let identity = file_identity(&meta)?;
+    let length = meta.len();
+    if let Some(prior) = previous {
+        ensure!(identity == prior.identity, "会话文件轮换，连续性待核实");
+        ensure!(length >= prior.length, "会话文件已截断，连续性待核实");
+    }
+    let mut session_id = match conv.engine {
+        Engine::Claude => path.file_stem().and_then(|s| s.to_str()).map(String::from),
+        Engine::Agy => path
+            .ancestors()
+            .nth(3)
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .map(String::from),
+        Engine::Codex => None,
+        _ => return Err(anyhow::anyhow!("当前引擎无法连续读取插话")),
+    };
+    let mut reader = BufReader::new(file.take(length));
+    let mut hasher = Sha256::new();
+    let mut offset = 0u64;
+    if !replay
+        && let Some(prior) = previous
+        && prior.resume_offset > 0
+    {
+        ensure!(prior.resume_offset <= prior.length, "插话续读位置异常");
+        session_id = prior.session_id.clone();
+        while offset < prior.resume_offset {
+            let chunk = reader.fill_buf()?;
+            ensure!(!chunk.is_empty(), "复核已读部分时日志截断");
+            let len = chunk.len().min((prior.resume_offset - offset) as usize);
+            hasher.update(&chunk[..len]);
+            reader.consume(len);
+            offset += len as u64;
+        }
+        if offset == prior.length {
+            ensure!(
+                format!("{:x}", hasher.clone().finalize()) == prior.digest,
+                "会话文件已读部分发生变化"
+            );
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut mirror = CodexMirror::default();
+    let mut messages = Vec::new();
+    let mut line = Vec::new();
+    let mut resume_offset = offset;
+    while offset < length {
+        line.clear();
+        let bytes = reader.read_until(b'\n', &mut line)?;
+        ensure!(bytes > 0, "会话文件读取时被截断");
+        let pos = offset;
+        offset += bytes as u64;
+        resume_offset = if line.last() == Some(&b'\n') {
+            offset
+        } else {
+            pos
+        };
+        if let Some(prior) = previous
+            && prior.length > pos
+            && prior.length <= offset
+        {
+            let mut check = hasher.clone();
+            check.update(&line[..(prior.length - pos) as usize]);
+            ensure!(
+                format!("{:x}", check.finalize()) == prior.digest,
+                "会话文件已读部分发生变化"
+            );
+        }
+        hasher.update(&line);
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let value: Value = serde_json::from_slice(&line)
+            .map_err(|_| anyhow::anyhow!("会话记录损坏或尚未写完，字节位置 {pos}"))?;
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .context("无法识别会话记录类型")?;
+        let native_session = match conv.engine {
+            Engine::Claude => value.get("sessionId"),
+            Engine::Codex if kind == "session_meta" => value.pointer("/payload/id"),
+            _ => None,
+        }
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+        if let Some(id) = native_session {
+            ensure!(
+                expected.as_deref().is_none_or(|e| e == id),
+                "引擎会话身份变化"
+            );
+            session_id = Some(id.to_string());
+        }
+        let Some((text, is_queued)) = intervention_text(conv.engine, &value, kind)
+            .with_context(|| format!("插话格式不完整，字节位置 {pos}"))?
+        else {
+            mirror.last = None;
+            continue;
+        };
+        let cleaned = normalize_whitespace(&text);
+        if is_noise_user_message(&cleaned, &[]) {
+            continue;
+        }
+        let ts = value
+            .get("created_at")
+            .or_else(|| value.get("timestamp"))
+            .and_then(Value::as_str)
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc).to_rfc3339())
+            .with_context(|| format!("插话时间不完整，字节位置 {pos}"))?;
+        let id = stable_message_id(conv.engine, session_id.as_deref(), &identity, pos, &value);
+        if conv.engine == Engine::Codex && mirror.duplicate(kind, Some(&ts), &cleaned, &id) {
+            continue;
+        }
+        if conv.engine == Engine::Codex {
+            resume_offset = pos;
+        }
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        messages.push(UserIntervention {
+            id,
+            engine: conv.engine,
+            session_id: session_id.clone(),
+            block_id: Some(conv.block_id.clone()),
+            label: conv.label.clone(),
+            session_file: path.to_string_lossy().into_owned(),
+            timestamp: ts,
+            text: text.trim().to_string(),
+            is_queued,
+        });
+    }
+    ensure!(
+        expected.is_none() || expected == session_id,
+        "无法核实会话身份"
+    );
+    let after = fs::metadata(&path).context("读取后无法复核文件")?;
+    ensure!(
+        file_identity(&after)? == identity && after.len() >= length,
+        "读取时日志轮换或截断"
+    );
+    let snapshot = SourceSnapshot {
+        identity,
+        length,
+        digest: format!("{:x}", hasher.finalize()),
+        session_id,
+        resume_offset,
+    };
+    Ok((snapshot, messages))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +688,24 @@ pub fn resolve_and_parse_session_with_mode(
     exclude_prefixes: &[String],
     full_scan: bool,
 ) -> Option<ParsedSession> {
+    let policy = Scope::load().ok()?;
+    if policy.is_restricted() {
+        let path = policy.session_path(conv, roots)?;
+        let parse = match conv.engine {
+            Engine::Claude => parse_claude_jsonl_with_mode,
+            Engine::Agy => parse_agy_transcript_with_mode,
+            Engine::Codex => parse_codex_rollout_with_mode,
+            _ => return None,
+        };
+        return parse(
+            &path,
+            &conv.label,
+            Some(&conv.block_id),
+            exclude_prefixes,
+            full_scan,
+        )
+        .ok();
+    }
     let open_files = gather_open_files_for_conv(conv, open_files_by_pid);
     match conv.engine {
         Engine::Claude => {
@@ -498,13 +812,13 @@ pub fn resolve_claude_session_file(
     open_files: &[PathBuf],
     claude_projects_dir: &Path,
 ) -> Option<PathBuf> {
+    if Scope::load().ok()?.is_restricted() {
+        return None;
+    }
     // 1. Direct `--resume <uuid>` match in encoded cwd dir
     if let Some(uuid) = resume_id {
         if let Some(c) = cwd {
-            for encoded in [
-                encode_claude_project_dir(c),
-                c.replace('/', "-"),
-            ] {
+            for encoded in [encode_claude_project_dir(c), c.replace('/', "-")] {
                 let direct = claude_projects_dir
                     .join(&encoded)
                     .join(format!("{uuid}.jsonl"));
@@ -599,7 +913,10 @@ pub fn parse_claude_jsonl_with_mode(
     exclude_prefixes: &[String],
     full_scan: bool,
 ) -> Result<ParsedSession> {
-    if let Some(hit) = cache_get(path, full_scan, default_label, block_id, exclude_prefixes) {
+    let expected = Scope::load()?.check_file(path, Engine::Claude, block_id)?;
+    if expected.is_none()
+        && let Some(hit) = cache_get(path, full_scan, default_label, block_id, exclude_prefixes)
+    {
         return Ok(hit);
     }
 
@@ -639,6 +956,10 @@ pub fn parse_claude_jsonl_with_mode(
         if let Some(sid) = v.get("sessionId").and_then(Value::as_str)
             && !sid.is_empty()
         {
+            ensure!(
+                expected.as_deref().is_none_or(|id| id == sid),
+                "会话身份不匹配"
+            );
             session_id = Some(sid.to_string());
         }
         if let Some(c) = v.get("cwd").and_then(Value::as_str)
@@ -668,20 +989,21 @@ pub fn parse_claude_jsonl_with_mode(
                 if let Some(content) = v.pointer("/message/content") {
                     if let Some(text) = extract_claude_user_text(content) {
                         let cleaned = normalize_whitespace(&text);
-                        if !cleaned.is_empty()
-                            && !is_noise_user_message(&cleaned, exclude_prefixes)
+                        if !cleaned.is_empty() && !is_noise_user_message(&cleaned, exclude_prefixes)
                         {
                             let ts_val = ts.clone().unwrap_or_default();
-                            let dedup_key = format!("{ts_val}|{cleaned}");
-                            if seen_user_keys.insert(dedup_key) {
+                            let id = stable_message_id(
+                                Engine::Claude,
+                                session_id.as_deref(),
+                                &windowed.identity,
+                                line_idx,
+                                &v,
+                            );
+                            if seen_user_keys.insert(id.clone()) {
                                 let label = agent_name
                                     .clone()
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or_else(|| default_label.to_string());
-                                let id = format!(
-                                    "claude:{}:{line_idx}",
-                                    session_id.as_deref().unwrap_or("unknown")
-                                );
                                 user_messages.push(UserIntervention {
                                     id,
                                     engine: Engine::Claude,
@@ -722,16 +1044,18 @@ pub fn parse_claude_jsonl_with_mode(
                     let cleaned = normalize_whitespace(&text);
                     if !cleaned.is_empty() && !is_noise_user_message(&cleaned, exclude_prefixes) {
                         let ts_val = ts.clone().unwrap_or_default();
-                        let dedup_key = format!("{ts_val}|{cleaned}");
-                        if seen_user_keys.insert(dedup_key) {
+                        let id = stable_message_id(
+                            Engine::Claude,
+                            session_id.as_deref(),
+                            &windowed.identity,
+                            line_idx,
+                            &v,
+                        );
+                        if seen_user_keys.insert(id.clone()) {
                             let label = agent_name
                                 .clone()
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| default_label.to_string());
-                            let id = format!(
-                                "claude-q:{}:{line_idx}",
-                                session_id.as_deref().unwrap_or("unknown")
-                            );
                             user_messages.push(UserIntervention {
                                 id,
                                 engine: Engine::Claude,
@@ -810,9 +1134,7 @@ pub fn parse_claude_jsonl_with_mode(
         .first()
         .map(|m| m.timestamp.clone())
         .filter(|s| !s.is_empty());
-    let current_goal = user_messages
-        .first()
-        .map(|m| truncate_chars(&m.text, 200));
+    let current_goal = user_messages.first().map(|m| truncate_chars(&m.text, 200));
 
     let parsed = ParsedSession {
         engine: Engine::Claude,
@@ -834,7 +1156,9 @@ pub fn parse_claude_jsonl_with_mode(
         has_user_explicit: !earliest_user_timestamp.is_none(),
         earliest_user_timestamp,
     };
-    cache_put(path, full_scan, exclude_prefixes, &parsed);
+    if expected.is_none() {
+        cache_put(path, full_scan, exclude_prefixes, &parsed);
+    }
     Ok(parsed)
 }
 
@@ -936,8 +1260,7 @@ pub fn extract_agy_conversation_uuids(open_files: &[PathBuf]) -> Vec<String> {
 
 fn is_uuid_like(s: &str) -> bool {
     s.len() == 36
-        && s.chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-')
+        && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
         && s.matches('-').count() == 4
 }
 
@@ -947,6 +1270,9 @@ pub fn resolve_agy_session_file(
     title_hint: Option<&str>,
     cwd_hint: Option<&str>,
 ) -> Option<PathBuf> {
+    if Scope::load().ok()?.is_restricted() {
+        return None;
+    }
     let brain_dir = agy_root_dir.join("brain");
     let uuids = extract_agy_conversation_uuids(open_files);
 
@@ -1153,7 +1479,10 @@ pub fn parse_agy_transcript_with_mode(
     exclude_prefixes: &[String],
     full_scan: bool,
 ) -> Result<ParsedSession> {
-    if let Some(hit) = cache_get(path, full_scan, default_label, block_id, exclude_prefixes) {
+    let expected = Scope::load()?.check_file(path, Engine::Agy, block_id)?;
+    if expected.is_none()
+        && let Some(hit) = cache_get(path, full_scan, default_label, block_id, exclude_prefixes)
+    {
         return Ok(hit);
     }
 
@@ -1225,7 +1554,7 @@ pub fn parse_agy_transcript_with_mode(
                 if let Some(ref t) = ts {
                     if earliest_user_timestamp
                         .as_deref()
-                        .map(|cur| t.as_str() < cur)
+                        .map(|cur| compare_timestamp(t, cur).is_lt())
                         .unwrap_or(true)
                     {
                         earliest_user_timestamp = Some(t.clone());
@@ -1235,9 +1564,12 @@ pub fn parse_agy_transcript_with_mode(
                     title = Some(truncate_chars(&cleaned, 80));
                 }
                 if !is_noise_user_message(&cleaned, exclude_prefixes) {
-                    let id = format!(
-                        "agy:{}:{line_idx}",
-                        session_id.as_deref().unwrap_or("unknown")
+                    let id = stable_message_id(
+                        Engine::Agy,
+                        session_id.as_deref(),
+                        &windowed.identity,
+                        line_idx,
+                        &v,
                     );
                     user_messages.push(UserIntervention {
                         id,
@@ -1321,9 +1653,7 @@ pub fn parse_agy_transcript_with_mode(
         }
     }
 
-    let current_goal = user_messages
-        .first()
-        .map(|m| truncate_chars(&m.text, 200));
+    let current_goal = user_messages.first().map(|m| truncate_chars(&m.text, 200));
 
     let parsed = ParsedSession {
         engine: Engine::Agy,
@@ -1345,7 +1675,9 @@ pub fn parse_agy_transcript_with_mode(
         has_user_explicit,
         earliest_user_timestamp,
     };
-    cache_put(path, full_scan, exclude_prefixes, &parsed);
+    if expected.is_none() {
+        cache_put(path, full_scan, exclude_prefixes, &parsed);
+    }
     Ok(parsed)
 }
 
@@ -1358,6 +1690,9 @@ pub fn resolve_codex_session_file(
     cwd: Option<&str>,
     codex_sessions_dir: &Path,
 ) -> Option<PathBuf> {
+    if Scope::load().ok()?.is_restricted() {
+        return None;
+    }
     // 1. Open rollout-*.jsonl directly from lsof.
     // A Codex process with spawned subagents keeps multiple rollout files open simultaneously;
     // prefer top-level CLI sessions (`session_meta.payload.source == "cli"`, not `{"subagent": ...}`),
@@ -1366,7 +1701,11 @@ pub fn resolve_codex_session_file(
     let mut seen = HashSet::new();
     for f in open_files {
         let s = f.to_string_lossy();
-        if s.contains(".codex/sessions/") && s.ends_with(".jsonl") && f.is_file() && seen.insert(f.clone()) {
+        if s.contains(".codex/sessions/")
+            && s.ends_with(".jsonl")
+            && f.is_file()
+            && seen.insert(f.clone())
+        {
             open_rollouts.push(f.clone());
         }
     }
@@ -1506,7 +1845,10 @@ pub fn parse_codex_rollout_with_mode(
     exclude_prefixes: &[String],
     full_scan: bool,
 ) -> Result<ParsedSession> {
-    if let Some(hit) = cache_get(path, full_scan, default_label, block_id, exclude_prefixes) {
+    let expected = Scope::load()?.check_file(path, Engine::Codex, block_id)?;
+    if expected.is_none()
+        && let Some(hit) = cache_get(path, full_scan, default_label, block_id, exclude_prefixes)
+    {
         return Ok(hit);
     }
 
@@ -1523,7 +1865,8 @@ pub fn parse_codex_rollout_with_mode(
     let mut commits: Vec<String> = Vec::new();
     let mut input_tokens: Option<u64> = None;
     let mut output_tokens: Option<u64> = None;
-    let mut seen_user_texts: HashSet<String> = HashSet::new();
+    let mut seen_user_ids: HashSet<String> = HashSet::new();
+    let mut mirror = CodexMirror::default();
     let mut last_assistant_text: Option<String> = None;
     let mut crossed_gap = false;
 
@@ -1554,6 +1897,10 @@ pub fn parse_codex_rollout_with_mode(
         match rec_type {
             "session_meta" => {
                 if let Some(id) = payload.get("id").and_then(Value::as_str) {
+                    ensure!(
+                        expected.as_deref().is_none_or(|e| e == id),
+                        "会话身份不匹配"
+                    );
                     session_id = Some(id.to_string());
                 }
                 if let Some(c) = payload.get("cwd").and_then(Value::as_str) {
@@ -1580,16 +1927,16 @@ pub fn parse_codex_rollout_with_mode(
                             if !cleaned.is_empty()
                                 && !is_noise_user_message(&cleaned, exclude_prefixes)
                             {
-                                let key = format!(
-                                    "{}|{}",
-                                    ts.as_deref().unwrap_or(""),
-                                    truncate_chars(&cleaned, 200)
+                                let id = stable_message_id(
+                                    Engine::Codex,
+                                    session_id.as_deref(),
+                                    &windowed.identity,
+                                    line_idx,
+                                    &v,
                                 );
-                                if seen_user_texts.insert(key) {
-                                    let id = format!(
-                                        "codex:{}:{line_idx}",
-                                        session_id.as_deref().unwrap_or("unknown")
-                                    );
+                                if !mirror.duplicate(rec_type, ts.as_deref(), &cleaned, &id)
+                                    && seen_user_ids.insert(id.clone())
+                                {
                                     user_messages.push(UserIntervention {
                                         id,
                                         engine: Engine::Codex,
@@ -1678,16 +2025,16 @@ pub fn parse_codex_rollout_with_mode(
                             && !is_codex_system_wrapper(&cleaned)
                             && !is_noise_user_message(&cleaned, exclude_prefixes)
                         {
-                            // Avoid duplicating what `event_msg.user_message` already recorded
-                            let already_recent = user_messages
-                                .last()
-                                .map(|m| m.text == truncate_chars(&cleaned, 500))
-                                .unwrap_or(false);
-                            if !already_recent {
-                                let id = format!(
-                                    "codex-ri:{}:{line_idx}",
-                                    session_id.as_deref().unwrap_or("unknown")
-                                );
+                            let id = stable_message_id(
+                                Engine::Codex,
+                                session_id.as_deref(),
+                                &windowed.identity,
+                                line_idx,
+                                &v,
+                            );
+                            if !mirror.duplicate(rec_type, ts.as_deref(), &cleaned, &id)
+                                && seen_user_ids.insert(id.clone())
+                            {
                                 user_messages.push(UserIntervention {
                                     id,
                                     engine: Engine::Codex,
@@ -1756,9 +2103,7 @@ pub fn parse_codex_rollout_with_mode(
         .first()
         .map(|m| m.timestamp.clone())
         .filter(|s| !s.is_empty());
-    let current_goal = user_messages
-        .first()
-        .map(|m| truncate_chars(&m.text, 200));
+    let current_goal = user_messages.first().map(|m| truncate_chars(&m.text, 200));
 
     let parsed = ParsedSession {
         engine: Engine::Codex,
@@ -1780,7 +2125,14 @@ pub fn parse_codex_rollout_with_mode(
         has_user_explicit,
         earliest_user_timestamp,
     };
-    cache_put(path, full_scan, exclude_prefixes, &parsed);
+    if let Some(expected) = expected {
+        ensure!(
+            parsed.session_id.as_deref() == Some(&expected),
+            "无法核实会话身份"
+        );
+    } else {
+        cache_put(path, full_scan, exclude_prefixes, &parsed);
+    }
     Ok(parsed)
 }
 
@@ -1804,6 +2156,33 @@ fn extract_codex_message_content(content: Option<&Value>) -> String {
     }
 }
 
+#[derive(Default)]
+struct CodexMirror {
+    last: Option<(String, String, String, String)>,
+}
+
+impl CodexMirror {
+    fn duplicate(&mut self, kind: &str, timestamp: Option<&str>, text: &str, id: &str) -> bool {
+        let ts = timestamp.unwrap_or_default();
+        if let Some((prev_kind, prev_ts, prev_text, prev_id)) = self.last.take()
+            && kind != prev_kind
+            && !ts.is_empty()
+            && compare_timestamp(ts, &prev_ts).is_eq()
+            && text == prev_text
+            && (id == prev_id || id.contains(":file:") || prev_id.contains(":file:"))
+        {
+            return true;
+        }
+        self.last = Some((
+            kind.to_owned(),
+            ts.to_owned(),
+            text.to_owned(),
+            id.to_owned(),
+        ));
+        false
+    }
+}
+
 fn is_codex_system_wrapper(s: &str) -> bool {
     s.starts_with("<environment_context>")
         || s.starts_with("<INSTRUCTIONS>")
@@ -1824,6 +2203,8 @@ pub fn is_noise_user_message(cleaned: &str, extra_exclude_prefixes: &[String]) -
     const STRUCTURAL_PREFIXES: &[&str] = &[
         "<",
         "[Cross-session",
+        "【来自",
+        "/swarm 派活：读 ",
         "This session is being continued",
         "Base directory for this skill",
         "Caveat:",

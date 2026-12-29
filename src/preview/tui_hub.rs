@@ -1500,6 +1500,7 @@ fn engine_badge(engine: Engine) -> (&'static str, Color) {
         Engine::Agy => ("AGY", Color::Rgb(88, 166, 255)),
         Engine::Codex => ("CODEX", Color::Rgb(63, 185, 80)),
         Engine::Opencode => ("OPEN", Color::Rgb(167, 139, 250)),
+        Engine::Grok => ("GROK", Color::Rgb(166, 192, 218)),
         Engine::Shell => ("SHELL", Color::Rgb(140, 146, 165)),
         Engine::Other => ("OTHER", Color::Rgb(120, 126, 145)),
     }

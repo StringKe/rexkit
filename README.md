@@ -6,6 +6,36 @@
 
 ## 核心能力
 
+### 可选调度台
+
+本机 `config.toml` 的 `[hub]` 中启用 `skip_permission_prompts = true` 后，RexKit 新开的 Claude、Codex、Antigravity、OpenCode、Grok 对话和 worker 会带各客户端的免确认参数。Claude 同时使用 `--dangerously-skip-permissions` 和 `--allow-dangerously-skip-permissions`。这不会放行已有窗口的审批框，业务授权和切换保护仍独立核实。
+
+使用 `rexkit hub desk who --json` 核对身份，`board` 查看本人任务。`screen` 是绑定单个终端进程的可交互进度页，按 r 刷新。工作记录在 Hub 的本机 SQLite 库。现有工作用 adopt 接管，新工作先 create 排队。提交验证、业务验收、实际发布与读回分开，换代需候选复述并核对最新变更序号。状态记录不会自动执行外部操作。
+
+先用布局确认本人批准的窗格，再在本机通过 `desk identify` 逐个核对。只把这些结果写入权限为 0600 的 `~/.config/rexkit/scope.json`，在同目录创建 `scope.required` 标记。限制范围后不使用旧的会话缓存，来源不明保持待核。先用独立数据目录、虚构任务和 `--preview` 验证。仅在首次部署用 init，交接后用 seal 取消临时管理权。邮箱读取在启用后不再自动确认。接口 `hub_desk` 与 CLI 共用任务模型，身份绑定与应急恢复限本机 CLI。
+
+### 窗口重启后接续角色
+
+对话用 `--resume` 重开后窗格编号会变，角色自动跟随同一引擎会话。新窗格首次执行 `hub desk` 或其他需要身份的命令时接续，别人用 `hub tell` 发给该角色时也会先接续再投递。任职序号、签收记录、未读邮件和协调中的 Run 保持不变，变更记录里写一条 `rebind`。
+
+接续要求旧进程已退出、旧窗格没有别的 AI、没有第二个在线窗格打开同一会话，且新窗格不是分叉会话。条件不满足时 `who` 的 `rebind_error` 写明原因。手动处理：
+
+- 本人窗格执行 `rexkit hub desk rebind`，重试并显示原因。
+- 调度台执行 `rexkit hub desk rebind --data '{"name":"角色"}'`，查找打开同一会话的新窗格。
+- 没有会话 ID 可核对时，由调度台指定窗格：`rexkit hub desk rebind --data '{"name":"角色","target":"新窗格","epoch":1,"safe":true,"proof":"旧窗已关闭"}'`。任职序号加一，新窗格需重新 `ack`。
+
+### 纳管范围文件出错时
+
+`scope.json` 逐条校验。坏条目只影响它自己的窗格，错误信息给出 `allow` 下标、窗格、字段和原因。上一有效版本里有同一窗格的条目时沿用它，否则该窗格按未纳管处理。整份文件无法解析或被误删时，回退到上一有效版本。同一窗格或会话重复声明时以后写的为准。每次访问仍核对进程号、启动时间和会话。
+
+有效版本自动存入同目录 `scope.history/`，保留最近 20 份。`rexkit hub scope check` 查看问题和可回退版本，`rexkit hub scope repair` 把当前生效的内容写回，原文件另存为 `broken-*.json`，可先加 `--preview`。
+
+### 新窗口的目录信任
+
+`[hub] skip_permission_prompts = true` 时，`hub spawn`、`hub worker start`、`hub resume` 和 `hub restart` 启动前会为 Claude、Codex、Antigravity 写入工作目录信任，新窗口不再停在信任提示。Claude 的信任不会从上级目录延伸到其中的 git 仓库，主目录的信任也不保存。
+
+恢复已有会话用 `rexkit hub spawn 标签 --cwd 目录 --resume 会话ID`。直接用 `rex window new` 启动时，先执行 `rexkit hub trust 目录`。
+
 - **万能路径打开（Opener）**：支持 `/abs`、`~/path`、`./path`、`./path.`、`../path`、裸相对路径、`file://`、`git diff` 的 `a/` `b/` 前缀，以及 `:line:col`、`(line,col)`、`#L10-L20`、`#heading` 等后缀。自动按 `foreground cwd -> child cwd -> ancestors -> pwd -> git root` 逐级校验真实文件；目录进 Finder，可执行二进制（Mach-O / ELF）用 `open -R` 安全定位，Markdown 默认右侧分屏内嵌预览，代码文件定位到 Cursor/Code/Zed 行列号。
 - **Rex 内嵌与独立窗口双模预览（Preview）**：
   - **默认 Rex 右侧分屏内嵌（`split`）**与**窗内浮层（`float`）**：直接在 Rex 窗格内渲染富文本 Markdown（分级标题、Unicode 框线对齐表格、代码块、TOC、热重载、内嵌 Mermaid）、通过 Kitty Graphics Protocol 绘制高清 Mermaid 图、运行四态分诊 Hub 看板 TUI（含内置历史检索与 Diff 审阅）；按 `q`/`Esc` 自动关闭分屏，按 `w` 一键弹出独立 `WKWebView` 窗口。

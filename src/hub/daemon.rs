@@ -83,6 +83,10 @@ impl Default for WaitEventsRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitEventsResult {
+    #[serde(default)]
+    pub gaps: Vec<String>,
+    #[serde(default)]
+    pub has_more: bool,
     pub timed_out: bool,
     pub elapsed_ms: u64,
     pub matched_conversations: Vec<ConversationSummary>,
@@ -123,9 +127,14 @@ pub fn run_daemon(
     let rex_bin = service.rex_client().rex_bin().clone();
     let session_arg = opts.session.clone();
     let reader_stop = Arc::clone(&stop_flag);
+    let restricted=super::scope::Scope::load()?.is_restricted();
 
     let event_thread = thread::spawn(move || {
         while !reader_stop.load(Ordering::Relaxed) {
+            if restricted {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             let mut cmd = Command::new(&rex_bin);
             cmd.args(["events", "--json"]);
             if let Some(ref s) = session_arg {
@@ -283,7 +292,14 @@ pub fn wait_for_events(service: &HubService, req: &WaitEventsRequest) -> Result<
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
     let rex_bin = service.rex_client().rex_bin().clone();
     let stop_clone = Arc::clone(&stop);
+    let restricted=super::scope::Scope::load()?.is_restricted();
     let _listener = thread::spawn(move || {
+        if restricted {
+            while !stop_clone.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+            }
+            return;
+        }
         let mut cmd = Command::new(&rex_bin);
         cmd.args(["events", "--json"])
             .stdin(Stdio::null())
@@ -363,20 +379,25 @@ pub fn wait_for_events(service: &HubService, req: &WaitEventsRequest) -> Result<
         }
 
         let mut new_interventions = Vec::new();
+        let mut gaps=Vec::new();
+        let mut has_more=false;
         if req.include_interventions {
-            if let Ok(iv) = service.user_interventions(InterventionsRequest {
+            let iv = service.user_interventions(InterventionsRequest {
                 consumer: consumer.clone(),
                 session: None,
                 since: None,
                 limit: None,
-                advance_cursor: true,
-            }) {
-                new_interventions = iv.interventions;
-            }
+                advance_cursor: false,
+            })?;
+            new_interventions = iv.interventions;
+            gaps=iv.gaps;
+            has_more=iv.has_more;
         }
 
-        if !matched.is_empty() || !new_interventions.is_empty() {
+        if !matched.is_empty() || !new_interventions.is_empty() || !gaps.is_empty() || has_more {
             break WaitEventsResult {
+                gaps,
+                has_more,
                 timed_out: false,
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 matched_conversations: matched,
@@ -389,6 +410,8 @@ pub fn wait_for_events(service: &HubService, req: &WaitEventsRequest) -> Result<
         let now = Instant::now();
         if now >= deadline {
             break WaitEventsResult {
+                gaps,
+                has_more,
                 timed_out: true,
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 matched_conversations: Vec::new(),

@@ -1,8 +1,10 @@
 use crate::hub::discovery::{ConversationState, ConversationSummary};
-use crate::hub::sessions::UserIntervention;
-use anyhow::{Context, Result};
-use chrono::{Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::hub::scope::Scope;
+use crate::hub::sessions::{EngineLogRoots, SourceSnapshot, UserIntervention, scan_interventions};
+use crate::hub::{InterventionsRequest, InterventionsResponse};
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -26,7 +28,64 @@ pub struct HubStore {
     conn: Connection,
 }
 
+struct SourceBatch {
+    key: String,
+    previous: Option<String>,
+    snapshot: Option<SourceSnapshot>,
+    items: Vec<UserIntervention>,
+}
+
+fn source_snapshot(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT snapshot FROM intervention_sources WHERE source = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 impl HubStore {
+    pub(crate) fn read_only(path: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let path = path.canonicalize().context("未找到已有的 Hub 数据库")?;
+        let sidecar = |suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        };
+        let wal = sidecar("-wal");
+        let shm = sidecar("-shm");
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let conn = if wal.try_exists()? {
+            ensure!(
+                shm.try_exists()?,
+                "Hub 数据库 WAL 缺少共享内存文件，无法无写入地读取"
+            );
+            Connection::open_with_flags(&path, flags)?
+        } else {
+            ensure!(
+                !shm.try_exists()? && !sidecar("-journal").try_exists()?,
+                "Hub 数据库正在切换日志，请重试"
+            );
+            let before = path.metadata()?.modified()?;
+            let mut uri = url::Url::from_file_path(&path)
+                .map_err(|_| anyhow::anyhow!("Hub 数据库路径无效"))?;
+            uri.set_query(Some("mode=ro&immutable=1"));
+            let conn =
+                Connection::open_with_flags(uri.as_str(), flags | OpenFlags::SQLITE_OPEN_URI)?;
+            conn.query_row("PRAGMA schema_version", [], |_| Ok(()))?;
+            ensure!(
+                !wal.try_exists()?
+                    && !shm.try_exists()?
+                    && before == path.metadata()?.modified()?,
+                "只读打开时 Hub 数据库发生变化，请重试"
+            );
+            conn
+        };
+        Ok(Self { conn })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -102,6 +161,11 @@ impl HubStore {
                 intervention_id TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
                 PRIMARY KEY (consumer, intervention_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS intervention_sources (
+                source TEXT PRIMARY KEY,
+                snapshot TEXT NOT NULL
             );
 
             -- Phase 1: Orca-grade orchestration tables
@@ -293,6 +357,9 @@ impl HubStore {
         items: &[ConversationSummary],
         prune_missing: bool,
     ) -> Result<Vec<HubEvent>> {
+        if Scope::load()?.is_restricted() {
+            return Ok(Vec::new());
+        }
         let now = Utc::now().to_rfc3339();
         let prev_states: HashMap<String, String> = {
             let mut stmt = self
@@ -416,6 +483,9 @@ impl HubStore {
     }
 
     pub fn list_cached_conversations(&self) -> Result<Vec<ConversationSummary>> {
+        if Scope::load()?.is_restricted() {
+            return Ok(Vec::new());
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT summary_json FROM conversations ORDER BY label ASC")?;
@@ -431,6 +501,10 @@ impl HubStore {
     }
 
     pub fn record_event(&self, event: &HubEvent) -> Result<i64> {
+        anyhow::ensure!(
+            !Scope::load()?.is_restricted(),
+            "纳管模式不记录缺少引擎身份的事件"
+        );
         let payload_json = serde_json::to_string(&event.payload)?;
         self.conn.execute(
             "INSERT INTO events (
@@ -452,6 +526,9 @@ impl HubStore {
     }
 
     pub fn recent_events(&self, limit: usize, since_id: Option<i64>) -> Result<Vec<HubEvent>> {
+        if Scope::load()?.is_restricted() {
+            return Ok(Vec::new());
+        }
         let limit_i64 = limit.min(500) as i64;
         let mut out = Vec::new();
         if let Some(sid) = since_id {
@@ -501,84 +578,236 @@ impl HubStore {
         Ok(())
     }
 
-    /// Filter user interventions for an independent `consumer` cursor, deduplicating already-seen
-    /// intervention IDs and optionally advancing the consumer's cursor atomically.
+    pub(super) fn apply_patrol_progress(
+        &self,
+        policy: &Scope,
+        conv: &mut ConversationSummary,
+        last: Option<&UserIntervention>,
+    ) {
+        let Some(last) = last else { return };
+        let key = policy.source_key("patrol", conv);
+        let pending = self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM seen_interventions WHERE consumer=?1 AND intervention_id=?2)
+             FROM intervention_sources WHERE source=?1",
+            params![key, last.id], |row| row.get::<_,bool>(0),
+        );
+        if let Ok(pending) = pending {
+            conv.has_new_intervention = pending;
+            conv.triage = super::classify_triage(conv);
+        }
+    }
+
+    pub(super) fn intervention_page(
+        &mut self,
+        req: InterventionsRequest,
+        conversations: &[ConversationSummary],
+        self_bid: Option<&str>,
+        roots: &EngineLogRoots,
+    ) -> Result<InterventionsResponse> {
+        let policy = Scope::load()?;
+        let mut gaps = policy.missing_sources(req.session.as_deref(), conversations);
+        let mut batches = Vec::new();
+        let mut sources = HashSet::new();
+        for conv in conversations {
+            if !conv.engine.is_ai_agent()
+                || self_bid.is_some_and(|id| super::is_same_block(&conv.block_id, id))
+            {
+                continue;
+            }
+            let key = policy.source_key(&req.consumer, conv);
+            let previous = source_snapshot(&self.conn, &key)?;
+            let Ok(prior) = previous
+                .as_deref()
+                .map(serde_json::from_str::<SourceSnapshot>)
+                .transpose()
+            else {
+                gaps.push(format!(
+                    "{} 上次插话读取记录损坏，需核对来源",
+                    conv.block_id
+                ));
+                continue;
+            };
+            match scan_interventions(conv, &policy, roots, prior.as_ref(), req.since.is_some()) {
+                Ok((current, items)) => {
+                    if sources.insert(key.clone()) {
+                        batches.push(SourceBatch {
+                            key,
+                            previous,
+                            snapshot: Some(current),
+                            items,
+                        });
+                    }
+                }
+                Err(error) => gaps.push(format!("{} {error}", conv.block_id)),
+            }
+        }
+        self.consume_page(req, batches, gaps)
+    }
+
     pub fn consume_interventions(
         &mut self,
         consumer: &str,
         since_override: Option<&str>,
-        mut items: Vec<UserIntervention>,
+        items: Vec<UserIntervention>,
         advance: bool,
     ) -> Result<(String, Option<String>, Vec<UserIntervention>)> {
-        let stored_cursor = self.get_cursor(consumer)?;
-        let effective_since = match since_override {
-            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-            _ => stored_cursor
-                .clone()
-                .unwrap_or_else(|| (Utc::now() - Duration::hours(2)).to_rfc3339()),
+        let batch = SourceBatch {
+            key: consumer.to_string(),
+            previous: None,
+            snapshot: None,
+            items,
         };
+        let result = self.consume_page(
+            InterventionsRequest {
+                consumer: consumer.to_string(),
+                since: since_override.map(String::from),
+                advance_cursor: advance,
+                ..Default::default()
+            },
+            vec![batch],
+            Vec::new(),
+        )?;
+        Ok((
+            result.since,
+            result.cursor_advanced_to,
+            result.interventions,
+        ))
+    }
 
-        let seen: HashSet<String> = if since_override.is_some() {
-            HashSet::new()
+    fn consume_page(
+        &mut self,
+        req: InterventionsRequest,
+        batches: Vec<SourceBatch>,
+        gaps: Vec<String>,
+    ) -> Result<InterventionsResponse> {
+        let since = req
+            .since
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(DateTime::parse_from_rfc3339)
+            .transpose()
+            .context("since 必须是带时区的 RFC3339 时间")?
+            .map(|t| t.with_timezone(&Utc));
+        let advance = req.advance_cursor && !batches.is_empty() && req.limit != Some(0);
+        let behavior = if advance {
+            TransactionBehavior::Immediate
         } else {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT intervention_id FROM seen_interventions WHERE consumer = ?1")?;
-            let rows = stmt.query_map(params![consumer], |row| row.get::<_, String>(0))?;
-            let mut set = HashSet::new();
-            for row in rows {
-                set.insert(row?);
-            }
-            set
+            TransactionBehavior::Deferred
         };
-
-        items.retain(|item| {
-            item.timestamp.as_str() >= effective_since.as_str() && !seen.contains(&item.id)
-        });
-        items.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
-
-        let new_cursor = if advance {
-            let now = Utc::now().to_rfc3339();
-            let max_ts = items
-                .iter()
-                .map(|i| i.timestamp.as_str())
-                .max()
-                .unwrap_or(now.as_str());
-            let cursor_val = if max_ts > now.as_str() {
-                max_ts.to_string()
-            } else {
-                now.clone()
-            };
-
-            let tx = self.conn.transaction()?;
-            tx.execute(
-                "INSERT INTO intervention_cursors (consumer, last_timestamp, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(consumer) DO UPDATE SET
-                     last_timestamp = excluded.last_timestamp,
-                     updated_at = excluded.updated_at",
-                params![consumer, cursor_val, now],
-            )?;
-            for item in &items {
-                tx.execute(
-                    "INSERT OR IGNORE INTO seen_interventions (consumer, intervention_id, timestamp)
-                     VALUES (?1, ?2, ?3)",
-                    params![consumer, item.id, item.timestamp],
+        let tx = self.conn.transaction_with_behavior(behavior)?;
+        if advance {
+            super::desk::guard(&tx, true)?;
+        }
+        let mut pending = Vec::new();
+        let mut cursors = HashMap::new();
+        let mut floor = None;
+        let mut snapshots = Vec::new();
+        for batch in batches {
+            let key = batch.key;
+            if let Some(snapshot) = batch.snapshot {
+                ensure!(
+                    source_snapshot(&tx, &key)? == batch.previous,
+                    "该接收人的读取进度已更新，请重试"
+                );
+                if advance {
+                    snapshots.push((key.clone(), batch.previous, snapshot));
+                }
+            }
+            let cursor: Option<String> = tx
+                .query_row(
+                    "SELECT last_timestamp FROM intervention_cursors WHERE consumer = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let last = cursor
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&Utc))
+                .unwrap_or(DateTime::UNIX_EPOCH);
+            floor = Some(floor.map_or(last, |prev: DateTime<Utc>| prev.min(last)));
+            cursors.insert(key.clone(), last);
+            let mut seen = HashSet::new();
+            if !batch.items.is_empty() && (since.is_none() || req.advance_cursor) {
+                let mut stmt = tx.prepare(
+                    "SELECT intervention_id FROM seen_interventions WHERE consumer = ?1",
                 )?;
+                for row in stmt.query_map([&key], |row| row.get::<_, String>(0))? {
+                    seen.insert(row?);
+                }
             }
-            // Keep seen_interventions table tidy (drop entries older than 7 days)
-            let cutoff = (Utc::now() - Duration::days(7)).to_rfc3339();
+            for mut item in batch.items {
+                let timestamp = DateTime::parse_from_rfc3339(&item.timestamp)
+                    .context("插话缺少有效时间")?
+                    .with_timezone(&Utc);
+                if since.is_some_and(|min| timestamp < min) || !seen.insert(item.id.clone()) {
+                    continue;
+                }
+                item.timestamp = timestamp.to_rfc3339();
+                pending.push((timestamp, key.clone(), item));
+            }
+        }
+        pending.sort_by_key(|(time, _, _)| *time);
+        let limit = req.limit.unwrap_or(usize::MAX);
+        let has_more = pending.len() > limit;
+        let incomplete: HashSet<_> = pending
+            .iter()
+            .skip(limit)
+            .map(|(_, key, _)| key.as_str())
+            .collect();
+        for (key, previous, mut snapshot) in snapshots {
+            if since.is_some() || incomplete.contains(key.as_str()) {
+                snapshot.resume_offset = previous
+                    .as_deref()
+                    .map(serde_json::from_str::<SourceSnapshot>)
+                    .transpose()?
+                    .map_or(0, |prior| prior.resume_offset);
+            }
+            let json = serde_json::to_string(&snapshot)?;
+            if previous.as_ref() == Some(&json) {
+                continue;
+            }
             tx.execute(
-                "DELETE FROM seen_interventions WHERE timestamp < ?1",
-                params![cutoff],
+                "INSERT INTO intervention_sources(source, snapshot) VALUES (?1, ?2)
+                 ON CONFLICT(source) DO UPDATE SET snapshot = excluded.snapshot",
+                params![key, json],
             )?;
-            tx.commit()?;
-            Some(cursor_val)
-        } else {
-            None
-        };
-
-        Ok((effective_since, new_cursor, items))
+        }
+        pending.truncate(limit);
+        let mut advanced: Option<DateTime<Utc>> = None;
+        let mut changed = HashSet::new();
+        let mut interventions = Vec::new();
+        for (timestamp, key, item) in pending {
+            if advance {
+                tx.execute(
+                    "INSERT INTO seen_interventions (consumer, intervention_id, timestamp) VALUES (?1, ?2, ?3)",
+                    params![key, item.id, item.timestamp],
+                )?;
+                let cursor = cursors.get_mut(&key).context("找不到插话来源")?;
+                *cursor = (*cursor).max(timestamp);
+                advanced = Some(advanced.map_or(*cursor, |t| t.max(*cursor)));
+                changed.insert(key);
+            }
+            interventions.push(item);
+        }
+        for key in changed {
+            tx.execute(
+                "INSERT INTO intervention_cursors (consumer, last_timestamp, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(consumer) DO UPDATE SET last_timestamp = excluded.last_timestamp, updated_at = excluded.updated_at",
+                params![key, cursors[&key].to_rfc3339(), Utc::now().to_rfc3339()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(InterventionsResponse {
+            consumer: req.consumer,
+            since: since.or(floor).unwrap_or(DateTime::UNIX_EPOCH).to_rfc3339(),
+            cursor_advanced_to: advanced.map(|t| t.to_rfc3339()),
+            count: interventions.len(),
+            interventions,
+            gaps,
+            has_more,
+        })
     }
 }
 
@@ -596,4 +825,47 @@ fn parse_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HubEvent> {
         new_state: row.get(7)?,
         payload,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HubStore;
+
+    #[test]
+    fn read_only_includes_wal_and_never_creates_missing_sidecars() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("preview ?#.db");
+        let wal = root.path().join("preview ?#.db-wal");
+        let shm = root.path().join("preview ?#.db-shm");
+        assert!(HubStore::read_only(&path).is_err());
+        assert!(!path.exists());
+        {
+            let writer = HubStore::open(&path).unwrap();
+            writer
+                .conn()
+                .execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+            writer.set_cursor("tmp", "committed-in-wal").unwrap();
+            assert!(wal.metadata().unwrap().len() > 0 && shm.is_file());
+            let reader = HubStore::read_only(&path).unwrap();
+            assert_eq!(
+                reader.get_cursor("tmp").unwrap().as_deref(),
+                Some("committed-in-wal")
+            );
+            assert!(reader.set_cursor("tmp", "not committed").is_err());
+        }
+        assert!(!wal.exists() && !shm.exists());
+        {
+            let reader = HubStore::read_only(&path).unwrap();
+            assert_eq!(
+                reader.get_cursor("tmp").unwrap().as_deref(),
+                Some("committed-in-wal")
+            );
+            assert!(reader.set_cursor("tmp", "not committed").is_err());
+        }
+        assert!(!wal.exists() && !shm.exists());
+        std::fs::write(&wal, b"incomplete").unwrap();
+        assert!(HubStore::read_only(&path).is_err());
+        assert!(!shm.exists());
+    }
 }

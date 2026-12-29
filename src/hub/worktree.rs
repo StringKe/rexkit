@@ -194,6 +194,7 @@ pub fn wt_create(rex: &RexClient, req: &WorktreeCreateRequest) -> Result<Worktre
                 prompt: req.prompt.clone(),
                 task_file: None,
                 focus: false,
+                resume: None,
             },
         )?;
         Some(res)

@@ -243,6 +243,17 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "hub_desk",
+            "description": "本机调度台。查询在岗职责、按业务结果签收和验收，保留暂停与换代记录。只接受当前 Rex 实例身份。资金、发布、对外操作仅能登记已核实的结果，不执行。",
+            "inputSchema": {
+                "type":"object","properties":{
+                    "action":{"type":"string","enum":["who","board","snapshot","roles","log","init","register","ack","create","adopt","start","depend","pause","resume","note","wait","offer","claim","submit","reject","accept","published","verify","revise","reopen","cancel-task","effect","unlock","receive","process","prepare","ready","switch","cancel","retire","limits","seal","rebind"]},
+                    "data":{"type":"object","description":"操作字段。任务变更带 task_id 和 revision，角色换代带 name 和 epoch，唯一 request_id 支持安全重试。"},
+                    "preview":{"type":"boolean"}
+                },"required":["action"],"additionalProperties":false
+            }
+        }),
         // --- Phase 1: Orca Orchestration (Run / Task DAG / Worker / Mailbox / Ask & Gate) ---
         json!({
             "name": "hub_run_create",
@@ -327,7 +338,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "task_id": { "type": "string", "description": "目标 Task ID" },
-                    "agent": { "type": "string", "enum": ["claude", "agy", "codex", "shell"], "description": "执行的引擎类型，默认 claude" },
+                    "agent": { "type": "string", "enum": ["claude", "agy", "codex", "opencode", "grok", "shell"], "description": "执行的引擎类型，默认 claude" },
                     "worktree_mode": { "type": "string", "description": "Worktree 模式：new | current | <已有路径>" },
                     "repo": { "type": "string", "description": "可选仓库根目录（worktree_mode=new 时使用）" },
                     "branch_from": { "type": "string", "description": "可选基准分支（如 origin/main）" },
@@ -405,7 +416,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "dispatch_id": { "type": "string", "description": "原 Dispatch ID" },
-                    "agent": { "type": "string", "enum": ["claude", "agy", "codex", "shell"], "description": "可选，切换重试引擎" }
+                    "agent": { "type": "string", "enum": ["claude", "agy", "codex", "opencode", "grok", "shell"], "description": "可选，切换重试引擎" }
                 },
                 "required": ["dispatch_id"],
                 "additionalProperties": false
@@ -528,7 +539,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "name": { "type": "string", "description": "Worktree 与分支名称" },
                     "repo": { "type": "string", "description": "可选主仓库路径" },
                     "from_ref": { "type": "string", "description": "可选基准引用（如 origin/main）" },
-                    "agent": { "type": "string", "enum": ["claude", "agy", "codex", "shell"], "description": "可选启动引擎" },
+                    "agent": { "type": "string", "enum": ["claude", "agy", "codex", "opencode", "grok", "shell"], "description": "可选启动引擎" },
                     "spawn_in_rex": { "type": "boolean", "description": "创建后是否立即在 Rex 启动对应引擎" },
                     "session": { "type": "string", "description": "可选 Rex session ID" },
                     "prompt": { "type": "string", "description": "可选首条提示词" }
@@ -772,7 +783,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string", "description": "可选，仅筛选指定 Rex session ID 或名称" },
-                    "engine": { "type": "string", "description": "可选，按引擎过滤：claude | agy | codex | opencode | shell" },
+                    "engine": { "type": "string", "description": "可选，按引擎过滤：claude | agy | codex | opencode | grok | shell" },
                     "state": { "type": "string", "description": "可选，按状态过滤：awaiting_approval | error | working | idle" },
                     "include_shell": { "type": "boolean", "description": "是否包含普通 shell 窗格（默认 true）" }
                 },
@@ -805,7 +816,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string", "description": "可选，仅巡视指定 Rex session" },
-                    "consumer": { "type": "string", "description": "游标消费者名称（默认 default）" },
+                    "consumer": { "type": "string", "description": "游标消费者名称（默认 patrol）" },
                     "advance_cursor": { "type": "boolean", "description": "巡视后是否推进该消费者的用户插话游标（默认 false）" },
                     "auto_approve": { "type": "boolean", "description": "巡视时是否对命中严格白名单的确认框自动放行（默认 false）" }
                 },
@@ -875,12 +886,13 @@ pub fn tool_definitions() -> Vec<Value> {
                     "cwd": { "type": "string", "description": "工作目录路径" },
                     "engine": {
                         "type": "string",
-                        "enum": ["claude", "agy", "codex", "shell"],
+                        "enum": ["claude", "agy", "codex", "opencode", "grok", "shell"],
                         "description": "启动的引擎类型，默认 claude"
                     },
                     "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
                     "prompt": { "type": "string", "description": "可选初始提示词" },
                     "task_file": { "type": "string", "description": "可选初始交接任务文件" },
+                    "resume": { "type": "string", "description": "恢复已有引擎会话，填会话 ID" },
                     "focus": { "type": "boolean", "description": "创建后是否聚焦该标签（默认 false）" }
                 },
                 "required": ["label", "cwd"],
@@ -895,7 +907,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": { "type": "string", "description": "目标对话 label 或 block_id" },
                     "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
-                    "engine": { "type": "string", "enum": ["claude", "agy", "codex", "shell"], "description": "可选，覆盖重启后的引擎" },
+                    "engine": { "type": "string", "enum": ["claude", "agy", "codex", "opencode", "grok", "shell"], "description": "可选，覆盖重启后的引擎" },
                     "cwd": { "type": "string", "description": "可选，覆盖工作目录" },
                     "prompt": { "type": "string", "description": "可选重启后发送的首条消息" },
                     "task_file": { "type": "string", "description": "可选重启后交接文件" }
@@ -1230,6 +1242,11 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
             Ok(serde_json::to_value(res)?)
         }
         // --- Phase 1 Orchestration ---
+        "hub_desk" => {
+            let op=req_str(args,"action")?;
+            if matches!(op.as_str(),"identify"|"attach"|"detach"|"recover"|"display"|"screen") {return Err(anyhow!("仅本机 CLI 可登记终端身份"));}
+            HubService::new(cfg.clone())?.desk(&op,args.get("data").cloned().unwrap_or_else(||json!({})),opt_bool(args,"preview").unwrap_or(false))
+        }
         "hub_run_create" => {
             let svc = HubService::new(cfg.clone())?;
             Ok(serde_json::to_value(svc.run_create(RunCreateRequest {
@@ -1572,7 +1589,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
             let svc = HubService::new(cfg.clone())?;
             let req = PatrolRequest {
                 session: opt_str(args, "session"),
-                consumer: opt_str(args, "consumer").unwrap_or_else(|| "default".into()),
+                consumer: opt_str(args, "consumer").unwrap_or_else(|| "patrol".into()),
                 advance_cursor: opt_bool(args, "advance_cursor").unwrap_or(false),
                 auto_approve: opt_bool(args, "auto_approve").unwrap_or(false),
             };
@@ -1627,6 +1644,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 prompt: opt_str(args, "prompt"),
                 task_file: opt_str(args, "task_file").map(PathBuf::from),
                 focus: opt_bool(args, "focus").unwrap_or(false),
+                resume: opt_str(args, "resume"),
             };
             Ok(serde_json::to_value(svc.spawn(req)?)?)
         }
@@ -1741,7 +1759,7 @@ mod tests {
         )
         .expect("tools/list response");
         let tools = resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 54);
+        assert_eq!(tools.len(), 55);
 
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
@@ -1749,6 +1767,7 @@ mod tests {
             "preview_markdown",
             "preview_mermaid",
             "hub_dashboard",
+            "hub_desk",
             "hub_approvals",
             "hub_approve",
             "hub_deny",

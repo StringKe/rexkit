@@ -21,6 +21,9 @@ pub struct SpawnRequest {
     pub task_file: Option<PathBuf>,
     #[serde(default)]
     pub focus: bool,
+    /// 恢复已有引擎会话，填该会话 ID。
+    #[serde(default)]
+    pub resume: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +232,23 @@ pub fn build_handoff_prompt(engine: Engine, handoff_file: &Path, from_label: &st
     }
 }
 
+pub(super) fn engine_command(engine: Engine, enabled: bool) -> Vec<String> {
+    if !engine.is_ai_agent() { return Vec::new(); }
+    let mut args=vec![engine.as_str().to_string()];
+    if enabled {
+        let flags:&[&str]=match engine {
+            Engine::Claude=>&["--dangerously-skip-permissions","--allow-dangerously-skip-permissions"],
+            Engine::Codex=>&["--dangerously-bypass-approvals-and-sandbox"],
+            Engine::Agy=>&["--dangerously-skip-permissions"],
+            Engine::Opencode=>&["--auto"],
+            Engine::Grok=>&["--always-approve"],
+            _ => &[],
+        };
+        args.extend(flags.iter().map(|v|v.to_string()));
+    }
+    args
+}
+
 pub fn build_spawn_command(
     engine: Engine,
     label: &str,
@@ -237,13 +257,9 @@ pub fn build_spawn_command(
     dangerously_skip_permissions: bool,
     extra_args: &[String],
 ) -> Vec<String> {
-    let mut cmd = Vec::new();
+    let mut cmd = engine_command(engine,dangerously_skip_permissions);
     match engine {
         Engine::Claude => {
-            cmd.push("claude".to_string());
-            if dangerously_skip_permissions {
-                cmd.push("--dangerously-skip-permissions".to_string());
-            }
             cmd.push("-n".to_string());
             cmd.push(label.to_string());
             cmd.extend(extra_args.iter().cloned());
@@ -252,10 +268,6 @@ pub fn build_spawn_command(
             }
         }
         Engine::Agy => {
-            cmd.push("agy".to_string());
-            if dangerously_skip_permissions {
-                cmd.push("--dangerously-skip-permissions".to_string());
-            }
             cmd.extend(extra_args.iter().cloned());
             if let Some(p) = prompt {
                 cmd.push("-i".to_string());
@@ -263,10 +275,6 @@ pub fn build_spawn_command(
             }
         }
         Engine::Codex => {
-            cmd.push("codex".to_string());
-            if dangerously_skip_permissions {
-                cmd.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-            }
             cmd.push("-C".to_string());
             cmd.push(cwd.to_string_lossy().into_owned());
             cmd.extend(extra_args.iter().cloned());
@@ -274,10 +282,12 @@ pub fn build_spawn_command(
                 cmd.push(p.to_string());
             }
         }
-        Engine::Opencode => {
-            cmd.push("opencode".to_string());
+        Engine::Opencode | Engine::Grok => {
             cmd.extend(extra_args.iter().cloned());
             if let Some(p) = prompt {
+                if engine == Engine::Opencode {
+                    cmd.push("--prompt".into());
+                }
                 cmd.push(p.to_string());
             }
         }
@@ -305,30 +315,35 @@ pub fn spawn_conversation(rex: &RexClient, req: &SpawnRequest) -> Result<LayoutR
     let sid = resolve_session_id(rex, req.session.as_deref())?;
     let from_label = detect_self_label(rex).unwrap_or_else(|| "coordinator".to_string());
 
-    match engine {
-        Engine::Agy => {
-            let _ = ensure_agy_trusted(&req.cwd);
-        }
-        Engine::Codex => {
-            let _ = ensure_codex_trusted(&req.cwd);
-        }
-        _ => {}
-    }
-
     let effective_prompt = match (&req.prompt, &req.task_file) {
         (Some(p), _) if !p.trim().is_empty() => Some(p.clone()),
         (_, Some(tf)) => Some(build_handoff_prompt(engine, tf, &from_label)),
         _ => None,
     };
 
+    let resume = match &req.resume {
+        Some(id) => {
+            let id = id.trim();
+            if id.is_empty() || id.starts_with('-') || !super::scope::valid_id(id) {
+                return Err(anyhow!("要恢复的会话 ID 无效"));
+            }
+            match engine {
+                Engine::Claude | Engine::Agy => vec!["--resume".to_string(), id.to_string()],
+                Engine::Codex => vec!["resume".to_string(), id.to_string()],
+                other => return Err(anyhow!("{other} 不支持恢复指定会话")),
+            }
+        }
+        None => Vec::new(),
+    };
     let cmd = build_spawn_command(
         engine,
         &req.label,
         &req.cwd,
         effective_prompt.as_deref(),
-        true,
-        &[],
+        crate::config::Config::load()?.hub.skip_permission_prompts,
+        &resume,
     );
+    let warning = super::trust::before_launch(engine, &req.cwd);
 
     let cwd_str = req.cwd.to_string_lossy().into_owned();
     let focus_arg = format!("--focus={}", req.focus);
@@ -362,7 +377,10 @@ pub fn spawn_conversation(rex: &RexClient, req: &SpawnRequest) -> Result<LayoutR
         window_id,
         block_id,
         label: req.label.clone(),
-        message: format!("spawned {engine} conversation `{}`", req.label),
+        message: match warning {
+            Some(w) => format!("spawned {engine} conversation `{}`。{w}", req.label),
+            None => format!("spawned {engine} conversation `{}`", req.label),
+        },
     })
 }
 
@@ -426,7 +444,7 @@ pub fn restart_conversation(rex: &RexClient, req: &RestartRequest) -> Result<Lay
                 }
             }
         }
-        run_rex(rex, &["block", "close", "-s", &old.session_id, &old.block_id])?;
+        target_label.push_str("-候选");
     }
 
     let engine = detected_engine.unwrap_or(Engine::Claude);
@@ -442,6 +460,7 @@ pub fn restart_conversation(rex: &RexClient, req: &RestartRequest) -> Result<Lay
         prompt: req.prompt.clone(),
         task_file: req.task_file.clone(),
         focus: false,
+        resume: None,
     };
     spawn_conversation(rex, &spawn_req)
 }

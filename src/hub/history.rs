@@ -1,5 +1,6 @@
 use crate::hub::discovery::{Engine, truncate_chars};
-use crate::hub::layout::{LayoutResult, ensure_agy_trusted, ensure_codex_trusted};
+use crate::hub::layout::{LayoutResult, engine_command};
+use crate::hub::scope::Scope;
 use crate::hub::sessions::{
     EngineLogRoots, ParsedSession, parse_agy_transcript, parse_claude_jsonl, parse_codex_rollout,
 };
@@ -73,6 +74,7 @@ struct DiscoveredLogFile {
 /// Incrementally scan all local engine log files (Claude, Codex, Antigravity, OpenCode) and update
 /// `session_history` + `session_history_fts` ONLY for files whose `(mtime, size)` changed.
 pub fn refresh_history_index(store: &mut HubStore, roots: &EngineLogRoots) -> Result<usize> {
+    anyhow::ensure!(!Scope::load()?.is_restricted(), "纳管模式禁用全局历史索引");
     let opencode_dir = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".local")
@@ -117,11 +119,14 @@ pub fn refresh_history_index(store: &mut HubStore, roots: &EngineLogRoots) -> Re
 
     let mut parsed_rows = Vec::with_capacity(to_parse.len());
     for item in to_parse {
-        if let Some(row) = parse_history_file(&item) {
+        if let Some(row) = parse_history_file(&item, None) {
             parsed_rows.push(row);
         }
     }
+    save_rows(store, parsed_rows)
+}
 
+fn save_rows(store: &mut HubStore, parsed_rows: Vec<HistoryRowInput>) -> Result<usize> {
     let refreshed = parsed_rows.len();
     if refreshed == 0 {
         return Ok(0);
@@ -202,18 +207,18 @@ struct HistoryRowInput {
     resume_command: String,
 }
 
-fn parse_history_file(item: &DiscoveredLogFile) -> Option<HistoryRowInput> {
+fn parse_history_file(item: &DiscoveredLogFile, block: Option<&str>) -> Option<HistoryRowInput> {
     match item.engine {
         Engine::Claude => {
-            let parsed = parse_claude_jsonl(&item.path, "", None, &[]).ok()?;
+            let parsed = parse_claude_jsonl(&item.path, "", block, &[]).ok()?;
             Some(row_from_parsed(item, parsed))
         }
         Engine::Codex => {
-            let parsed = parse_codex_rollout(&item.path, "", None, &[]).ok()?;
+            let parsed = parse_codex_rollout(&item.path, "", block, &[]).ok()?;
             Some(row_from_parsed(item, parsed))
         }
         Engine::Agy => {
-            let parsed = parse_agy_transcript(&item.path, "", None, &[]).ok()?;
+            let parsed = parse_agy_transcript(&item.path, "", block, &[]).ok()?;
             // Skip subagent/swarm worker transcripts without top-level user prompt to keep search high-signal
             if !parsed.has_user_explicit && parsed.user_messages.is_empty() {
                 return None;
@@ -496,15 +501,57 @@ pub fn history_search(
     roots: &EngineLogRoots,
     req: &HistorySearchRequest,
 ) -> Result<HistorySearchResponse> {
+    anyhow::ensure!(
+        !Scope::load()?.is_restricted(),
+        "纳管模式禁止访问全局历史缓存"
+    );
     let refreshed_files = if req.refresh {
         refresh_history_index(store, roots)?
     } else {
         0
     };
 
+    search_index(store, req, refreshed_files)
+}
+
+pub(super) fn scoped_search(
+    rex: &RexClient,
+    scope: &Scope,
+    roots: &EngineLogRoots,
+    req: &HistorySearchRequest,
+) -> Result<HistorySearchResponse> {
+    let mut index = HubStore::open_in_memory()?;
+    let mut rows = Vec::new();
+    if req.refresh {
+        for (engine, block, path) in scope.history_sources(rex, roots) {
+            let Some((mtime, size)) = file_mtime_size(&path) else {
+                continue;
+            };
+            let item = DiscoveredLogFile {
+                engine,
+                path,
+                mtime,
+                size,
+            };
+            if let Some(row) = parse_history_file(&item, Some(&block)) {
+                rows.push(row);
+            }
+        }
+    }
+    let refreshed_files = save_rows(&mut index, rows)?;
+    search_index(&index, req, refreshed_files)
+}
+
+fn search_index(
+    store: &HubStore,
+    req: &HistorySearchRequest,
+    refreshed_files: usize,
+) -> Result<HistorySearchResponse> {
     let indexed_total: usize = store
         .conn()
-        .query_row("SELECT COUNT(*) FROM session_history", [], |r| r.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM session_history", [], |r| {
+            r.get::<_, i64>(0)
+        })
         .unwrap_or(0) as usize;
 
     let limit = req.limit.unwrap_or(30).clamp(1, 200) as i64;
@@ -616,9 +663,8 @@ pub fn history_search(
                  ORDER BY updated_at DESC
                  LIMIT ?4",
             )?;
-            let rows = stmt.query_map(
-                params![like_pat, agent_filter, repo_filter, limit],
-                |row| {
+            let rows =
+                stmt.query_map(params![like_pat, agent_filter, repo_filter, limit], |row| {
                     let first_prompt: String = row.get(5)?;
                     let body: String = row.get(6)?;
                     let snippet = extract_match_snippet(&first_prompt, &body, query_trimmed);
@@ -635,8 +681,7 @@ pub fn history_search(
                         resume_command: row.get(9)?,
                         log_path: row.get(10)?,
                     })
-                },
-            )?;
+                })?;
             for r in rows {
                 results.push(r?);
             }
@@ -670,13 +715,21 @@ pub fn history_resume(
     roots: &EngineLogRoots,
     req: &HistoryResumeRequest,
 ) -> Result<LayoutResult> {
+    anyhow::ensure!(
+        !Scope::load()?.is_restricted(),
+        "纳管模式禁止通过旧历史索引启动会话"
+    );
     let mut entry = lookup_history_entry(store, &req.session_id)?;
     if entry.is_none() {
         let _ = refresh_history_index(store, roots);
         entry = lookup_history_entry(store, &req.session_id)?;
     }
-    let entry = entry
-        .ok_or_else(|| anyhow!("session `{}` not found in local history index", req.session_id))?;
+    let entry = entry.ok_or_else(|| {
+        anyhow!(
+            "session `{}` not found in local history index",
+            req.session_id
+        )
+    })?;
 
     let cwd = entry
         .cwd
@@ -686,16 +739,6 @@ pub fn history_resume(
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    match entry.engine.as_str() {
-        "agy" => {
-            let _ = ensure_agy_trusted(&cwd);
-        }
-        "codex" => {
-            let _ = ensure_codex_trusted(&cwd);
-        }
-        _ => {}
-    }
-
     let sid = if let Some(ref s) = req.target_session {
         s.clone()
     } else {
@@ -704,32 +747,16 @@ pub fn history_resume(
             .ok_or_else(|| anyhow!("no active rex session; specify target_session"))?
     };
 
-    let cmd: Vec<String> = match entry.engine.as_str() {
-        "claude" => vec![
-            "claude".into(),
-            "--dangerously-skip-permissions".into(),
-            "--resume".into(),
-            entry.session_id.clone(),
-        ],
-        "codex" => vec![
-            "codex".into(),
-            "--dangerously-bypass-approvals-and-sandbox".into(),
-            "resume".into(),
-            entry.session_id.clone(),
-        ],
-        "agy" => vec![
-            "agy".into(),
-            "--dangerously-skip-permissions".into(),
-            "--resume".into(),
-            entry.session_id.clone(),
-        ],
-        "opencode" => vec![
-            "opencode".into(),
-            "--session".into(),
-            entry.session_id.clone(),
-        ],
+    let engine=entry.engine.parse::<Engine>()?;
+    let option=match engine {
+        Engine::Claude | Engine::Agy => "--resume",
+        Engine::Codex => "resume",
+        Engine::Opencode => "--session",
         other => return Err(anyhow!("unsupported engine for resume: {other}")),
     };
+    let mut cmd=engine_command(engine,crate::config::Config::load()?.hub.skip_permission_prompts);
+    cmd.extend([option.into(),entry.session_id.clone()]);
+    super::trust::before_launch(engine, &cwd);
 
     let short_id: String = entry.session_id.chars().take(8).collect();
     let label = format!("resume-{}-{short_id}", entry.engine);

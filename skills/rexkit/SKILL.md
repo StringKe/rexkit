@@ -9,6 +9,14 @@ description: 使用 rexkit 统一打开终端路径、在 Rex 窗格内嵌或独
 
 ## 核心能力速览
 
+### 调度台启用时优先检查
+
+用户在 RexKit 配置中启用了 `hub.skip_permission_prompts` 时，spawn、worker、retry 和新工作树按各引擎原生免确认方式启动。不要另加手动审批模式。业务回报只交在任调度台，实施窗与旧回退窗口不接业务。
+
+先在本人终端执行 `rexkit hub desk who --json`。状态为 lead 或 worker 时用 `desk board` 看本人有权处理的工作，用 `desk ack` 签收工作方式。换代走 prepare、ready、switch，不能用 restart 代替。候选、回退、冻结或身份核验失败时不派单、不关窗、不代表用户批准。邮箱先查后用 receive、process 分开确认。按本机范围限定可查询的窗格和历史。指定版本的 desk-workflow 技能说明验收、交接与本人接管边界。
+
+窗口用 `--resume` 重开后，首次执行 `rexkit hub desk who --json` 会自动接续原角色，不要手改数据库。看到 `rebind_error` 时按原因处理，或由调度台用 `desk rebind` 指定。看到 `scope_issues` 时先用 `rexkit hub scope check` 核对，再用 `rexkit hub scope repair` 写回。重开对话用 `rexkit hub spawn 标签 --cwd 目录 --resume 会话ID`，直接用 `rex window new` 前先执行 `rexkit hub trust 目录`，避免停在信任提示。
+
 ### 1. 智能路径打开与双模预览
 
 - 路径打开：`rexkit open <target> [--cwd <dir>] [--alt] [--dry-run] [--json]`（目录进 Finder，可执行二进制 `open -R` 定位，Markdown 默认右侧分屏内嵌预览）

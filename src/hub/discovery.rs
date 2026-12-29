@@ -22,6 +22,7 @@ pub enum Engine {
     Agy,
     Codex,
     Opencode,
+    Grok,
     Shell,
     Other,
 }
@@ -33,6 +34,7 @@ impl Engine {
             Engine::Agy => "agy",
             Engine::Codex => "codex",
             Engine::Opencode => "opencode",
+            Engine::Grok => "grok",
             Engine::Shell => "shell",
             Engine::Other => "other",
         }
@@ -44,6 +46,7 @@ impl Engine {
             Engine::Agy => 2,
             Engine::Codex => 3,
             Engine::Opencode => 4,
+            Engine::Grok => 5,
             Engine::Shell => 8,
             Engine::Other => 9,
         }
@@ -52,7 +55,7 @@ impl Engine {
     pub fn is_ai_agent(&self) -> bool {
         matches!(
             self,
-            Engine::Claude | Engine::Agy | Engine::Codex | Engine::Opencode
+            Engine::Claude | Engine::Agy | Engine::Codex | Engine::Opencode | Engine::Grok
         )
     }
 }
@@ -72,6 +75,7 @@ impl FromStr for Engine {
             "agy" | "antigravity" | "antigravity-cli" => Ok(Engine::Agy),
             "codex" => Ok(Engine::Codex),
             "opencode" => Ok(Engine::Opencode),
+            "grok" => Ok(Engine::Grok),
             "shell" | "zsh" | "bash" | "fish" | "sh" => Ok(Engine::Shell),
             "other" => Ok(Engine::Other),
             other => Err(anyhow::anyhow!("unknown engine: {other}")),
@@ -962,6 +966,9 @@ fn match_engine_from_str(raw: &str) -> Option<Engine> {
     if base == "opencode" || lower.ends_with("/opencode") {
         return Some(Engine::Opencode);
     }
+    if base == "grok" {
+        return Some(Engine::Grok);
+    }
     None
 }
 
@@ -1443,7 +1450,12 @@ fn pick_latest_osc_status(mut records: Vec<ProgramStatusRecord>) -> Option<OscSt
     if records.is_empty() {
         return None;
     }
-    records.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+    records.sort_by(|a, b| {
+        super::sessions::compare_timestamp(
+            a.updated_at.as_deref().unwrap_or_default(),
+            b.updated_at.as_deref().unwrap_or_default(),
+        )
+    });
     records.pop().map(OscStatus::from)
 }
 

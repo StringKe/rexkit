@@ -723,6 +723,9 @@ fn git_metadata_and_utf8_truncation_and_error_depth() {
 // 8. Orca v2 Phase 1: Run / Task DAG / Dispatch Authority / Archive / Gate / Mailbox
 // ---------------------------------------------------------------------------
 
+#[path = "support/orchestration_rex.rs"]
+mod orchestration_rex;
+
 #[test]
 fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
     use rexkit::config::Config;
@@ -732,12 +735,11 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
         WorkerStartRequest,
     };
     use rexkit::hub::sessions::EngineLogRoots;
-    use rexkit::rex_client::RexClient;
 
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("hub.db");
     let svc = HubService::with_overrides(
-        RexClient::new(),
+        orchestration_rex::fixture(dir.path()),
         Config::default(),
         db_path,
         EngineLogRoots {
@@ -805,7 +807,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
         .is_err()
     );
 
-    // 2. Start T1 (dry_run), then retry -> old dispatch d1_old must be rejected by completion authority!
+    // 2. Start T1, then retry -> old dispatch d1_old must be rejected by completion authority!
     let d1_old = svc
         .worker_start(WorkerStartRequest {
             task_id: t1.id.clone(),
@@ -816,7 +818,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
             model: None,
             label: Some("t1-worker".to_string()),
             session: None,
-            dry_run: true,
+            dry_run: false,
         })
         .unwrap();
     let d1_new = svc
@@ -930,7 +932,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
             model: None,
             label: None,
             session: None,
-            dry_run: true,
+            dry_run: false,
         })
         .unwrap();
     let done2 = svc
@@ -1380,7 +1382,6 @@ fn idempotent_migration_coordinator_binding_and_non_fatal_wake() {
         AskRequest, HubService, RunCreateRequest, TaskCreateRequest, WorkerDoneRequest,
         WorkerStartRequest,
     };
-    use rexkit::rex_client::RexClient;
 
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("legacy-hub.db");
@@ -1403,7 +1404,7 @@ fn idempotent_migration_coordinator_binding_and_non_fatal_wake() {
 
     // Opening HubService must idempotently ALTER TABLE without losing legacy rows!
     let svc = HubService::with_overrides(
-        RexClient::new(),
+        orchestration_rex::fixture(dir.path()),
         Config::default(),
         db_path.clone(),
         EngineLogRoots {
@@ -1458,7 +1459,7 @@ fn idempotent_migration_coordinator_binding_and_non_fatal_wake() {
             model: None,
             label: None,
             session: None,
-            dry_run: true,
+            dry_run: false,
         })
         .unwrap();
 
@@ -1477,6 +1478,13 @@ fn idempotent_migration_coordinator_binding_and_non_fatal_wake() {
     assert_eq!(ask_res.gate.status, "open");
     let ask_wake = ask_res.coordinator_wake.expect("coordinator_wake should be present");
     assert_eq!(ask_wake.status, DeliveryStatus::NotFound);
+
+    svc.gate_resolve(rexkit::hub::GateResolveRequest {
+        gate_id: ask_res.gate.id,
+        resolution: "A".to_string(),
+        resolved_by: Some("coordinator".to_string()),
+    })
+    .unwrap();
 
     // `worker_done` with wake=true: marks task completed even when wake target does not exist!
     let done_res = svc
@@ -2215,7 +2223,7 @@ fn pre_send_user_input_guard_and_dual_sample_anti_race() {
     assert_eq!(calls, 1, "must abort on sample 1 without sleeping or pasting");
     assert_eq!(err.0, DeliveryStatus::BlockedByUserInput);
     assert!(err.1.contains("未提交用户输入"));
-    assert!(err.1.contains("先别发，我在打字"));
+    assert!(!err.1.contains("先别发，我在打字"), "drafts must stay out of receipts and persistent logs");
 
     // Case 2: Dual-sample anti-race — sample 1 is clean, user starts typing during the 250ms gap!
     let mut race_calls = 0usize;

@@ -157,6 +157,8 @@ pub struct ApprovalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HubConfig {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_permission_prompts: bool,
     pub poll_interval_secs: u64,
     pub summary_user_turns: usize,
     pub deliver_timeout_secs: u64,
@@ -217,6 +219,7 @@ impl Default for PreviewConfig {
 impl Default for HubConfig {
     fn default() -> Self {
         Self {
+            skip_permission_prompts: false,
             poll_interval_secs: 15,
             summary_user_turns: 5,
             deliver_timeout_secs: 20,

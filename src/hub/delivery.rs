@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::hub::discovery::{
     ConversationState, OscStatus, classify_state, detect_prompt_draft,
     has_unsubmitted_input_in_prompt, is_screen_busy, is_screen_confirming, is_screen_prompt_empty,
-    is_screen_queued, tail_non_empty_lines, truncate_chars,
+    is_screen_queued, tail_non_empty_lines,
 };
 use crate::rex_client::{FlatBlock, RexClient};
 use anyhow::{Context, Result, anyhow};
@@ -98,14 +98,20 @@ pub fn resolve_target_block(
     target: &str,
     session_filter: Option<&str>,
 ) -> Result<Option<FlatBlock>> {
-    let mut blocks = rex.list_all_blocks()?;
+    let policy=super::scope::Scope::load()?;
+    let mut blocks = rex.list_layout_blocks()?;
     if let Some(sf) = session_filter {
         let sf = sf.trim();
         if !sf.is_empty() {
             blocks.retain(|b| b.session_id == sf || b.session_label == sf);
         }
     }
-    resolve_target_from_list(&blocks, target)
+    blocks.retain(|b|policy.allows(&b.session_id,&b.block_id));
+    let found=resolve_target_from_list(&blocks,target)?;
+    if let Some(ref block)=found {
+        policy.verify(rex,&block.session_id,&block.block_id)?;
+    }
+    Ok(found)
 }
 
 pub fn resolve_target_from_list(blocks: &[FlatBlock], target: &str) -> Result<Option<FlatBlock>> {
@@ -375,11 +381,8 @@ where
     let approval_deadline = Instant::now() + Duration::from_secs(wait_approval_secs);
     let typing_deadline = Instant::now() + Duration::from_secs(wait_typing_secs);
 
-    let format_draft_abort = |draft: &str| {
-        let preview = truncate_chars(draft, 60);
-        format!(
-            "目标输入框中有未提交用户输入（「{preview}」），已中止发送以避免混发；请稍后重试或改用 hub mail send"
-        )
+    let format_draft_abort = |_: &str| {
+        "目标输入框中有未提交用户输入，已中止发送。请稍后重试或改用 hub mail send".to_string()
     };
     let format_approval_abort = || {
         format!(
@@ -444,6 +447,10 @@ where
 /// unsubmitted user-draft hard protection (dual-sample anti-race),
 /// two-phase `paste -> settle -> enter` submission, and busy-safe multi-signal receipt verification.
 pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<DeliveryResult> {
+    send_leased(rex,cfg,req,None)
+}
+
+pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:Option<rusqlite::Transaction<'_>>) -> Result<DeliveryResult> {
     if req.message.trim().is_empty() {
         return Err(anyhow!("cannot send empty message"));
     }
@@ -475,8 +482,8 @@ pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<
     } else {
         match wait_for_clean_input_box(
             &label,
-            req.wait_approval_secs,
-            req.wait_typing_secs,
+            if lease.is_some(){0}else{req.wait_approval_secs},
+            if lease.is_some(){0}else{req.wait_typing_secs},
             Duration::from_secs(3),
             Duration::from_millis(1500),
             Duration::from_millis(250),
@@ -504,13 +511,23 @@ pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<
     let char_len = req.message.chars().count();
     let initial_settle = Duration::from_millis(paste_settle_ms(char_len));
 
-    rex.terminal_input_paste(&sid, &bid, &req.message)
-        .with_context(|| format!("paste failed for `{label}` ({bid})"))?;
-    thread::sleep(initial_settle);
-    let (_, post_paste_screen) = read_live_osc_and_screen(rex, &sid, &bid);
-    rex.terminal_send_key(&sid, &bid, "enter")
-        .with_context(|| format!("enter key failed for `{label}` ({bid})"))?;
+    let managed = lease.is_some() || super::scope::Scope::load()?.is_restricted();
+    let post_paste_screen = if managed {
+        anyhow::ensure!(!req.force && !pre_screen.trim().is_empty(), "无法确认输入状态，改用持久邮箱");
+        rex.terminal_input_paste_enter(&sid, &bid, &req.message)
+            .with_context(|| format!("submit failed for `{label}` ({bid})"))?;
+        pre_screen.clone()
+    } else {
+        rex.terminal_input_paste(&sid, &bid, &req.message)
+            .with_context(|| format!("paste failed for `{label}` ({bid})"))?;
+        thread::sleep(initial_settle);
+        let (_, post) = read_live_osc_and_screen(rex, &sid, &bid);
+        rex.terminal_send_key(&sid, &bid, "enter")
+            .with_context(|| format!("enter key failed for `{label}` ({bid})"))?;
+        post
+    };
 
+    drop(lease);
     let total_timeout = Duration::from_secs(
         req.timeout_secs
             .unwrap_or(cfg.hub.deliver_timeout_secs)
@@ -518,7 +535,7 @@ pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<
     );
     let retry_settle_ms: u64 = if char_len > 300 { 900 } else { 550 };
     let overall_deadline = Instant::now() + total_timeout;
-    let max_attempts: u32 = 4;
+    let max_attempts: u32 = if managed { 1 } else { 4 };
 
     for attempt in 1..=max_attempts {
         if attempt > 1 {
@@ -543,7 +560,7 @@ pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<
             rex.terminal_send_key(&sid, &bid, "enter")?;
         }
 
-        let poll_window = Duration::from_secs(if attempt == 1 { 3 } else { 3 });
+        let poll_window = Duration::from_secs(3);
         let slice_deadline = (Instant::now() + poll_window).min(overall_deadline);
 
         while Instant::now() < slice_deadline {
@@ -612,6 +629,11 @@ pub fn dispatch_task(
     req: &DispatchRequest,
     tasks_dir: &Path,
 ) -> Result<DispatchResult> {
+    dispatch_leased(rex,cfg,req,tasks_dir,None)
+}
+
+pub(super) fn dispatch_leased(rex:&RexClient,cfg:&Config,req:&DispatchRequest,tasks_dir:&Path,
+    lease:Option<rusqlite::Transaction<'_>>) -> Result<DispatchResult> {
     let (task_file, reply_file) = prepare_dispatch_files(req, tasks_dir)?;
     let from_label = req
         .from_label
@@ -630,7 +652,7 @@ pub fn dispatch_task(
         force: false,
         timeout_secs: None,
     };
-    let delivery = send_message(rex, cfg, &send_req)?;
+    let delivery = send_leased(rex, cfg, &send_req, lease)?;
 
     Ok(DispatchResult {
         delivery,

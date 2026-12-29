@@ -78,6 +78,10 @@ impl RexClient {
         &self.rex_bin
     }
 
+    pub fn with_binary(path: PathBuf) -> Self {
+        Self { rex_bin: path }
+    }
+
     fn run_json<T: for<'de> Deserialize<'de>>(&self, args: &[&str]) -> Result<T> {
         let out = Command::new(&self.rex_bin)
             .args(args)
@@ -85,6 +89,9 @@ impl RexClient {
             .output()
             .with_context(|| format!("failed to execute {:?}", self.rex_bin))?;
         if !out.status.success() {
+            if crate::hub::scope::Scope::load()?.is_restricted() {
+                return Err(anyhow!("rex {} 执行失败 ({})，受限模式不回显终端数据",args.first().unwrap_or(&""),out.status));
+            }
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(anyhow!(
                 "rex {} failed ({}): {}",
@@ -94,13 +101,7 @@ impl RexClient {
             ));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
-        serde_json::from_str(&stdout).with_context(|| {
-            format!(
-                "failed to parse JSON from `rex {}`: {}",
-                args.join(" "),
-                &stdout[..stdout.len().min(300)]
-            )
-        })
+        serde_json::from_str(&stdout).with_context(|| format!("rex {} 响应不是有效 JSON",args.first().unwrap_or(&"")))
     }
 
     pub fn whoami(&self) -> Result<Whoami> {
@@ -123,6 +124,9 @@ impl RexClient {
         method: &str,
         args: Value,
     ) -> Result<T> {
+        if !matches!(method, "process" | "program_resume_records") {
+            crate::hub::scope::Scope::load()?.verify(self, session_id, block_id)?;
+        }
         let args_str = serde_json::to_string(&args)?;
         self.run_json(&[
             "block",
@@ -527,6 +531,7 @@ impl RexClient {
     }
 
     pub fn close_block(&self, session_id: &str, block_id: &str) -> Result<Value> {
+        crate::hub::scope::Scope::load()?.verify(self, session_id, block_id)?;
         let payload = Self::build_close_block_payload(session_id, block_id);
         let payload_str = serde_json::to_string(&payload)?;
         self.run_json(&[
@@ -613,10 +618,17 @@ impl RexClient {
 
     /// Find all blocks across all sessions with their labels and window info.
     pub fn list_all_blocks(&self) -> Result<Vec<FlatBlock>> {
+        let mut blocks = self.list_layout_blocks()?;
+        crate::hub::scope::Scope::load()?.filter_blocks(self, &mut blocks)?;
+        Ok(blocks)
+    }
+
+    pub fn list_layout_blocks(&self) -> Result<Vec<FlatBlock>> {
         let sessions = self.list_sessions()?;
         let mut out = Vec::new();
         for s in sessions {
-            if let Ok(view) = self.inspect_session(&s.session_id) {
+            {
+                let view = self.inspect_session(&s.session_id)?;
                 for w in view.windows {
                     let is_active_window = view.active_window_id.as_deref() == Some(&w.window_id);
                     for layer in w.layers {
