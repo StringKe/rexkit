@@ -345,6 +345,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "model": { "type": "string", "description": "可选模型名称" },
                     "label": { "type": "string", "description": "可选 Rex 标签名称" },
                     "session": { "type": "string", "description": "可选 Rex session ID" },
+                    "host": { "type": "string", "description": "可选目标 Rex 主机名（如 devbox-nl）" },
                     "dry_run": { "type": "boolean", "description": "仅创建 Dispatch 记录与 Preamble，不实际启动 Rex 窗格" }
                 },
                 "required": ["task_id"],
@@ -777,6 +778,15 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         // --- Core Discovery, Patrol, Delivery & Layout ---
         json!({
+            "name": "hub_hosts",
+            "description": "列出本机及已知远端 Rex 主机及其能力标签（capabilities）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "hub_list",
             "description": "列出 Rex 上全部活跃对话，包含四态分诊（needs_you/working/done/idle）、引擎类型、OSC 7501 状态、cwd、Git 信息与检查点。",
             "inputSchema": {
@@ -785,7 +795,9 @@ pub fn tool_definitions() -> Vec<Value> {
                     "session": { "type": "string", "description": "可选，仅筛选指定 Rex session ID 或名称" },
                     "engine": { "type": "string", "description": "可选，按引擎过滤：claude | agy | codex | opencode | grok | shell" },
                     "state": { "type": "string", "description": "可选，按状态过滤：awaiting_approval | error | working | idle" },
-                    "include_shell": { "type": "boolean", "description": "是否包含普通 shell 窗格（默认 true）" }
+                    "include_shell": { "type": "boolean", "description": "是否包含普通 shell 窗格（默认 true）" },
+                    "host": { "type": "string", "description": "可选，指定查询的 Rex 主机名（如 devbox-nl）" },
+                    "all_hosts": { "type": "boolean", "description": "是否聚合查询本机与全部已知远端主机" }
                 },
                 "additionalProperties": false
             }
@@ -798,6 +810,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "target": { "type": "string", "description": "目标对话的 label、window_label、block_id 或后缀" },
                     "session": { "type": "string", "description": "可选 Rex session ID 或名称，用于同名消歧" },
+                    "host": { "type": "string", "description": "可选，目标所在的 Rex 主机名（如 devbox-nl）" },
                     "depth": {
                         "type": "string",
                         "enum": ["summary", "recent_turns", "errors", "raw_screen"],
@@ -816,6 +829,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string", "description": "可选，仅巡视指定 Rex session" },
+                    "host": { "type": "string", "description": "可选，指定巡视的 Rex 主机名（如 devbox-nl）" },
+                    "all_hosts": { "type": "boolean", "description": "是否聚合巡视本机与全部已知远端主机" },
                     "consumer": { "type": "string", "description": "游标消费者名称（默认 patrol）" },
                     "advance_cursor": { "type": "boolean", "description": "巡视后是否推进该消费者的用户插话游标（默认 false）" },
                     "auto_approve": { "type": "boolean", "description": "巡视时是否对命中严格白名单的确认框自动放行（默认 false）" }
@@ -847,6 +862,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "target": { "type": "string", "description": "目标对话 label 或 block_id" },
                     "message": { "type": "string", "description": "要发送的消息正文" },
                     "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
+                    "host": { "type": "string", "description": "可选目标 Rex 主机名（如 devbox-nl）" },
                     "wait_approval_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "若目标在等待确认框，最多等待秒数" },
                     "wait_typing_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "若目标输入框存在用户未提交草稿，最多礼貌等待秒数（默认 15）" },
                     "force": { "type": "boolean", "description": "跳过确认框与草稿保护强制投递（谨慎使用）" },
@@ -867,6 +883,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "task": { "type": "string", "description": "内联任务正文（与 task_file 二选一，自动落盘）" },
                     "from_label": { "type": "string", "description": "派活方对话标识，用于对方完成后回报" },
                     "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
+                    "host": { "type": "string", "description": "可选目标 Rex 主机名（如 devbox-nl）" },
                     "swarm": { "type": "boolean", "description": "是否自动添加 /swarm 前缀" },
                     "reply_file": { "type": "string", "description": "可选回报文件路径（默认 <task_file>.reply.md）" },
                     "wait_approval_secs": { "type": "integer", "minimum": 0, "maximum": 600, "description": "遇到确认框时最多等待秒数" },
@@ -890,6 +907,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "description": "启动的引擎类型，默认 claude"
                     },
                     "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
+                    "host": { "type": "string", "description": "可选目标 Rex 主机名（如 devbox-nl）" },
                     "prompt": { "type": "string", "description": "可选初始提示词" },
                     "task_file": { "type": "string", "description": "可选初始交接任务文件" },
                     "resume": { "type": "string", "description": "恢复已有引擎会话，填会话 ID" },
@@ -1008,7 +1026,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "description": "目标对话 label 或 block_id" },
-                    "session": { "type": "string", "description": "可选 Rex session ID 或名称" }
+                    "session": { "type": "string", "description": "可选 Rex session ID 或名称" },
+                    "host": { "type": "string", "description": "可选目标 Rex 主机名（如 devbox-nl）" }
                 },
                 "required": ["target"],
                 "additionalProperties": false
@@ -1333,6 +1352,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 model: opt_str(args, "model"),
                 label: opt_str(args, "label"),
                 session: opt_str(args, "session"),
+                host: opt_str(args, "host"),
                 dry_run: opt_bool(args, "dry_run").unwrap_or(false),
             })?)?)
         }
@@ -1596,6 +1616,10 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
             )?)
         }
         // --- Core Discovery, Patrol, Delivery & Layout ---
+        "hub_hosts" => {
+            let svc = HubService::new(cfg.clone())?;
+            Ok(serde_json::to_value(svc.list_hosts()?)?)
+        }
         "hub_list" => {
             let svc = HubService::new(cfg.clone())?;
             let filter = ListFilter {
@@ -1603,6 +1627,8 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 engine: opt_str(args, "engine"),
                 state: opt_str(args, "state"),
                 include_shell: opt_bool(args, "include_shell").unwrap_or(true),
+                host: opt_str(args, "host"),
+                all_hosts: opt_bool(args, "all_hosts").unwrap_or(false),
             };
             Ok(serde_json::to_value(svc.list(filter)?)?)
         }
@@ -1617,6 +1643,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
             let req = InspectRequest {
                 target: req_str(args, "target")?,
                 session: opt_str(args, "session"),
+                host: opt_str(args, "host"),
                 depth,
                 turns: opt_usize(args, "turns"),
             };
@@ -1626,6 +1653,8 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
             let svc = HubService::new(cfg.clone())?;
             let req = PatrolRequest {
                 session: opt_str(args, "session"),
+                host: opt_str(args, "host"),
+                all_hosts: opt_bool(args, "all_hosts").unwrap_or(false),
                 consumer: opt_str(args, "consumer").unwrap_or_else(|| "patrol".into()),
                 advance_cursor: opt_bool(args, "advance_cursor").unwrap_or(false),
                 auto_approve: opt_bool(args, "auto_approve").unwrap_or(false),
@@ -1649,6 +1678,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 target: req_str(args, "target")?,
                 message: req_str(args, "message")?,
                 session: opt_str(args, "session"),
+                host: opt_str(args, "host"),
                 wait_approval_secs: opt_u64(args, "wait_approval_secs").unwrap_or(0),
                 wait_typing_secs: opt_u64(args, "wait_typing_secs").unwrap_or(15),
                 force: opt_bool(args, "force").unwrap_or(false),
@@ -1664,6 +1694,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 task: opt_str(args, "task"),
                 from_label: opt_str(args, "from_label"),
                 session: opt_str(args, "session"),
+                host: opt_str(args, "host"),
                 swarm: opt_bool(args, "swarm").unwrap_or(false),
                 reply_file: opt_str(args, "reply_file").map(PathBuf::from),
                 wait_approval_secs: opt_u64(args, "wait_approval_secs").unwrap_or(0),
@@ -1678,6 +1709,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                 cwd: PathBuf::from(req_str(args, "cwd")?),
                 engine: opt_str(args, "engine").unwrap_or_else(|| "claude".into()),
                 session: opt_str(args, "session"),
+                host: opt_str(args, "host"),
                 prompt: opt_str(args, "prompt"),
                 task_file: opt_str(args, "task_file").map(PathBuf::from),
                 focus: opt_bool(args, "focus").unwrap_or(false),
@@ -1751,6 +1783,7 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
             let req = FocusRequest {
                 target: req_str(args, "target")?,
                 session: opt_str(args, "session"),
+                host: opt_str(args, "host"),
             };
             Ok(serde_json::to_value(svc.focus(req)?)?)
         }
@@ -1796,7 +1829,7 @@ mod tests {
         )
         .expect("tools/list response");
         let tools = resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 55);
+        assert_eq!(tools.len(), 56);
 
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
@@ -1805,6 +1838,7 @@ mod tests {
             "preview_mermaid",
             "hub_dashboard",
             "hub_desk",
+            "hub_hosts",
             "hub_approvals",
             "hub_approve",
             "hub_deny",

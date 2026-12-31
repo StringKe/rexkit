@@ -8,7 +8,6 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +16,9 @@ pub struct SpawnRequest {
     pub cwd: PathBuf,
     pub engine: String,
     pub session: Option<String>,
+    /// Optional target Rex host (`None` or `"local"` = local host; e.g. `"devbox-nl"`).
+    #[serde(default)]
+    pub host: Option<String>,
     pub prompt: Option<String>,
     pub task_file: Option<PathBuf>,
     #[serde(default)]
@@ -92,6 +94,9 @@ pub struct SortTabsResult {
 pub struct FocusRequest {
     pub target: String,
     pub session: Option<String>,
+    /// Optional target Rex host (`None` or `"local"` = local host; e.g. `"devbox-nl"`).
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +108,8 @@ pub struct GroupSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutResult {
     pub ok: bool,
+    #[serde(default = "crate::rex_client::default_local_host")]
+    pub host: String,
     pub session_id: String,
     pub window_id: Option<String>,
     pub block_id: Option<String>,
@@ -111,20 +118,7 @@ pub struct LayoutResult {
 }
 
 fn run_rex(rex: &RexClient, args: &[&str]) -> Result<String> {
-    let out = Command::new(rex.rex_bin())
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to execute {:?}", rex.rex_bin()))?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "rex {} failed ({}): {}",
-            args.join(" "),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    rex.run_raw(args)
 }
 
 fn resolve_session_id(rex: &RexClient, session: Option<&str>) -> Result<String> {
@@ -299,16 +293,18 @@ pub fn build_spawn_command(
 }
 
 pub fn spawn_conversation(rex: &RexClient, req: &SpawnRequest) -> Result<LayoutResult> {
-    if !req.cwd.is_dir() {
-        return Err(anyhow!(
-            "spawn cwd does not exist or is not a directory: {}",
-            req.cwd.display()
-        ));
-    }
-    if let Some(ref tf) = req.task_file
-        && !tf.is_file()
-    {
-        return Err(anyhow!("task/handoff file does not exist: {}", tf.display()));
+    if !rex.is_remote() {
+        if !req.cwd.is_dir() {
+            return Err(anyhow!(
+                "spawn cwd does not exist or is not a directory: {}",
+                req.cwd.display()
+            ));
+        }
+        if let Some(ref tf) = req.task_file
+            && !tf.is_file()
+        {
+            return Err(anyhow!("task/handoff file does not exist: {}", tf.display()));
+        }
     }
 
     let engine = Engine::from_str(&req.engine)?;
@@ -343,7 +339,11 @@ pub fn spawn_conversation(rex: &RexClient, req: &SpawnRequest) -> Result<LayoutR
         crate::config::Config::load()?.hub.skip_permission_prompts,
         &resume,
     );
-    let warning = super::trust::before_launch(engine, &req.cwd);
+    let warning = if rex.is_remote() {
+        None
+    } else {
+        super::trust::before_launch(engine, &req.cwd)
+    };
 
     let cwd_str = req.cwd.to_string_lossy().into_owned();
     let focus_arg = format!("--focus={}", req.focus);
@@ -373,6 +373,7 @@ pub fn spawn_conversation(rex: &RexClient, req: &SpawnRequest) -> Result<LayoutR
 
     Ok(LayoutResult {
         ok: true,
+        host: rex.host_name().to_string(),
         session_id: sid,
         window_id,
         block_id,
@@ -457,6 +458,7 @@ pub fn restart_conversation(rex: &RexClient, req: &RestartRequest) -> Result<Lay
         cwd,
         engine: engine.as_str().to_string(),
         session: target_session,
+        host: rex.server().map(ToString::to_string),
         prompt: req.prompt.clone(),
         task_file: req.task_file.clone(),
         focus: false,
@@ -496,6 +498,7 @@ pub fn close_conversation(rex: &RexClient, req: &CloseRequest) -> Result<LayoutR
     };
     Ok(LayoutResult {
         ok: true,
+        host: rex.host_name().to_string(),
         session_id: block.session_id,
         window_id: Some(block.window_id),
         block_id: Some(block.block_id),
@@ -563,6 +566,7 @@ pub fn group_conversations(rex: &RexClient, req: &GroupRequest) -> Result<Layout
 
     Ok(LayoutResult {
         ok: true,
+        host: rex.host_name().to_string(),
         session_id: sid,
         window_id: Some(target_window),
         block_id: Some(blocks[0].block_id.clone()),
@@ -619,6 +623,7 @@ pub fn ungroup_window(rex: &RexClient, req: &UngroupRequest) -> Result<LayoutRes
     if members.len() <= 1 {
         return Ok(LayoutResult {
             ok: true,
+            host: rex.host_name().to_string(),
             session_id: sid,
             window_id: Some(target_window_id),
             block_id: members.first().map(|m| m.block_id.clone()),
@@ -658,6 +663,7 @@ pub fn ungroup_window(rex: &RexClient, req: &UngroupRequest) -> Result<LayoutRes
 
     Ok(LayoutResult {
         ok: true,
+        host: rex.host_name().to_string(),
         session_id: sid,
         window_id: Some(first.window_id.clone()),
         block_id: Some(first.block_id.clone()),
@@ -838,6 +844,7 @@ pub fn focus_conversation(rex: &RexClient, req: &FocusRequest) -> Result<LayoutR
     };
     Ok(LayoutResult {
         ok: true,
+        host: rex.host_name().to_string(),
         session_id: block.session_id,
         window_id: Some(block.window_id),
         block_id: Some(block.block_id),

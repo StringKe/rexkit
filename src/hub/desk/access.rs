@@ -120,7 +120,7 @@ pub(super) fn attach(svc: &HubService, data: &Value, preview: bool) -> Result<Va
         "需先建立本机 scope.json"
     );
     attach_worker(svc.rex_client(), &b.session_id, &b.block_id)?;
-    if let Some((role, sid, _)) = seat(&tx, &b.block_id)?
+    if let Some((role, sid, _, _)) = seat(&tx, &b.block_id)?
         && sid != b.session_id
     {
         tx.execute(

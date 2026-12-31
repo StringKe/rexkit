@@ -176,6 +176,9 @@ pub struct HubConfig {
     pub summary_user_turns: usize,
     pub deliver_timeout_secs: u64,
     pub approval: ApprovalConfig,
+    /// Optional per-host capability tags (e.g. `devbox-nl = ["linux-96c", "docker"]`).
+    #[serde(default)]
+    pub host_capabilities: HashMap<String, Vec<String>>,
 }
 
 impl Default for Config {
@@ -249,6 +252,7 @@ impl Default for HubConfig {
             summary_user_turns: 5,
             deliver_timeout_secs: 20,
             approval: ApprovalConfig::default(),
+            host_capabilities: HashMap::new(),
         }
     }
 }

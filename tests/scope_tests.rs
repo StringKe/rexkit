@@ -210,7 +210,7 @@ fn scope_precedes_screen_cache_history_and_mcp() {
         stale.last_user_message = Some("PRIVATE_CACHE".into());
         drop(svc.open_store().unwrap());
         let db = Connection::open(svc.db_path()).unwrap();
-        db.execute("INSERT INTO conversations VALUES ('block:a','session:a','A','w','win','a','claude','idle','old',NULL,NULL,?1,'old')",
+        db.execute("INSERT INTO conversations (block_id,host,session_id,session_label,window_id,window_label,label,engine,state,state_reason,cwd,session_file,summary_json,updated_at) VALUES ('block:a','local','session:a','A','w','win','a','claude','idle','old',NULL,NULL,?1,'old')",
             params![serde_json::to_string(&stale).unwrap()]).unwrap();
         db.execute("INSERT INTO events (timestamp,event_type,payload_json) VALUES ('old','old','\"PRIVATE_EVENT\"')", []).unwrap();
         db.execute("INSERT INTO session_history VALUES ('private','claude','hidden',0,0,NULL,NULL,NULL,'PRIVATE_HISTORY','secret',1,'old','old')", []).unwrap();
@@ -241,6 +241,7 @@ fn scope_precedes_screen_cache_history_and_mcp() {
             svc.inspect(InspectRequest {
                 target: "block:private".into(),
                 session: None,
+                host: None,
                 depth: InspectDepth::RawScreen,
                 turns: None
             })

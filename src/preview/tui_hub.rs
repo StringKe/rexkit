@@ -647,6 +647,7 @@ fn force_fetch_detail(
             svc.inspect(InspectRequest {
                 target: bid.clone(),
                 session: Some(sid),
+                host: None,
                 depth: InspectDepth::Summary,
                 turns: Some(4),
             })
@@ -1522,6 +1523,7 @@ mod tests {
 
     fn dummy_conv(id: &str, triage: TriageBucket, state: ConversationState) -> ConversationSummary {
         ConversationSummary {
+            host: "local".into(),
             session_id: "s1".into(),
             session_label: "main".into(),
             window_id: "w1".into(),

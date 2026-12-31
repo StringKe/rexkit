@@ -960,6 +960,7 @@ mod tests {
         is_focused: bool,
     ) -> FlatBlock {
         FlatBlock {
+            host: "local".into(),
             session_id: session_id.into(),
             session_label: session_label.into(),
             window_id: window_id.into(),

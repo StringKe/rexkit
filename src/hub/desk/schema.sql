@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS desk_config(
 );
 CREATE TABLE IF NOT EXISTS desk_roles(
     name TEXT PRIMARY KEY,
+    host TEXT NOT NULL DEFAULT 'local',
     session_id TEXT NOT NULL,
     block_id TEXT UNIQUE NOT NULL,
     epoch INTEGER NOT NULL DEFAULT 1,
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS desk_alias(
 CREATE TABLE IF NOT EXISTS desk_transfer(
     name TEXT PRIMARY KEY,
     epoch INTEGER NOT NULL,
+    host TEXT NOT NULL DEFAULT 'local',
     target TEXT UNIQUE NOT NULL,
     session_id TEXT NOT NULL,
     packet TEXT NOT NULL,
@@ -35,6 +37,7 @@ CREATE TABLE IF NOT EXISTS desk_work(
     outcome TEXT NOT NULL,
     owner TEXT NOT NULL,
     next_owner TEXT,
+    host TEXT NOT NULL DEFAULT 'local',
     state TEXT NOT NULL,
     before_pause TEXT,
     revision INTEGER NOT NULL,

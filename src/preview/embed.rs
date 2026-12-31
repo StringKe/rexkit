@@ -1481,6 +1481,7 @@ mod tests {
     #[test]
     fn pick_anchor_from_blocks_selects_active_focused_without_env() {
         let mk = |sid: &str, bid: &str, active: bool, focused: bool| FlatBlock {
+            host: "local".into(),
             session_id: sid.into(),
             session_label: format!("label-{sid}"),
             window_id: "w1".into(),
@@ -1534,6 +1535,7 @@ mod tests {
     #[test]
     fn split_preview_replaces_other_managed_preview_in_same_window() {
         let mk = |sid: &str, wid: &str, bid: &str, label: &str, active: bool| FlatBlock {
+            host: "local".into(),
             session_id: sid.into(),
             session_label: sid.into(),
             window_id: wid.into(),
@@ -1612,6 +1614,7 @@ mod tests {
     #[test]
     fn decide_embed_toggle_handles_close_move_open_and_unmanaged_labels() {
         let mk = |sid: &str, wid: &str, bid: &str, label: &str, active: bool| FlatBlock {
+            host: "local".into(),
             session_id: sid.into(),
             session_label: sid.into(),
             window_id: wid.into(),

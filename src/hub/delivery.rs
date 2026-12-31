@@ -33,6 +33,9 @@ pub struct SendRequest {
     pub target: String,
     pub message: String,
     pub session: Option<String>,
+    /// Optional target Rex host (`None` or `"local"` = local host; e.g. `"devbox-nl"`).
+    #[serde(default)]
+    pub host: Option<String>,
     /// Seconds to wait if target is currently blocked on a confirmation prompt.
     /// `0` refuses to send immediately (`BlockedByApproval`) to prevent mis-clicking.
     #[serde(default)]
@@ -52,6 +55,8 @@ pub struct SendRequest {
 pub struct DeliveryResult {
     pub status: DeliveryStatus,
     pub target: String,
+    #[serde(default = "crate::rex_client::default_local_host")]
+    pub host: String,
     pub session_id: Option<String>,
     pub block_id: Option<String>,
     pub label: Option<String>,
@@ -70,6 +75,9 @@ pub struct DispatchRequest {
     /// Sender conversation label for unified cross-engine reporting (defaults to current block label or `"coordinator"`).
     pub from_label: Option<String>,
     pub session: Option<String>,
+    /// Optional target Rex host (`None` or `"local"` = local host; e.g. `"devbox-nl"`).
+    #[serde(default)]
+    pub host: Option<String>,
     /// Prefix `/swarm ` to trigger Antigravity swarm orchestration.
     #[serde(default)]
     pub swarm: bool,
@@ -455,10 +463,12 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
         return Err(anyhow!("cannot send empty message"));
     }
 
+    let host = rex.host_name().to_string();
     let Some(block) = resolve_target_block(rex, &req.target, req.session.as_deref())? else {
         return Ok(DeliveryResult {
             status: DeliveryStatus::NotFound,
             target: req.target.clone(),
+            host,
             session_id: None,
             block_id: None,
             label: None,
@@ -494,6 +504,7 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
                 return Ok(DeliveryResult {
                     status,
                     target: req.target.clone(),
+                    host: host.clone(),
                     session_id: Some(sid),
                     block_id: Some(bid),
                     label: Some(label.clone()),
@@ -545,6 +556,7 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
                     return Ok(DeliveryResult {
                         status: DeliveryStatus::BlockedByApproval,
                         target: req.target.clone(),
+                        host: host.clone(),
                         session_id: Some(sid),
                         block_id: Some(bid),
                         label: Some(label.clone()),
@@ -594,6 +606,7 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
                 return Ok(DeliveryResult {
                     status,
                     target: req.target.clone(),
+                    host: host.clone(),
                     session_id: Some(sid),
                     block_id: Some(bid),
                     label: Some(label.clone()),
@@ -612,6 +625,7 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
     Ok(DeliveryResult {
         status: DeliveryStatus::Timeout,
         target: req.target.clone(),
+        host,
         session_id: Some(sid),
         block_id: Some(bid),
         label: Some(label.clone()),
@@ -647,6 +661,7 @@ pub(super) fn dispatch_leased(rex:&RexClient,cfg:&Config,req:&DispatchRequest,ta
         target: req.target.clone(),
         message: prompt_text.clone(),
         session: req.session.clone(),
+        host: req.host.clone(),
         wait_approval_secs: req.wait_approval_secs,
         wait_typing_secs: req.wait_typing_secs,
         force: false,

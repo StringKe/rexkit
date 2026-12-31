@@ -283,6 +283,8 @@ pub fn classify_triage(conv: &ConversationSummary) -> TriageBucket {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
+    #[serde(default = "crate::rex_client::default_local_host")]
+    pub host: String,
     pub session_id: String,
     pub session_label: String,
     pub window_id: String,
@@ -1176,29 +1178,33 @@ pub(crate) fn discover_blocks(
     }
 
     let cwds: Vec<String> = unique_cwds.into_iter().collect();
-    let git_by_cwd: HashMap<String, Option<GitMetadata>> = std::thread::scope(|scope| {
-        let max_workers = 8usize.min(cwds.len().max(1));
-        let chunk_size = cwds.len().div_ceil(max_workers).max(1);
-        let mut handles = Vec::new();
-        for chunk in cwds.chunks(chunk_size) {
-            let handle = scope.spawn(move || {
-                chunk
-                    .iter()
-                    .map(|c| (c.clone(), collect_git_metadata(Path::new(c))))
-                    .collect::<Vec<_>>()
-            });
-            handles.push(handle);
-        }
-        let mut map = HashMap::new();
-        for h in handles {
-            if let Ok(pairs) = h.join() {
-                for (k, v) in pairs {
-                    map.insert(k, v);
+    let git_by_cwd: HashMap<String, Option<GitMetadata>> = if rex.is_remote() {
+        HashMap::new()
+    } else {
+        std::thread::scope(|scope| {
+            let max_workers = 8usize.min(cwds.len().max(1));
+            let chunk_size = cwds.len().div_ceil(max_workers).max(1);
+            let mut handles = Vec::new();
+            for chunk in cwds.chunks(chunk_size) {
+                let handle = scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|c| (c.clone(), collect_git_metadata(Path::new(c))))
+                        .collect::<Vec<_>>()
+                });
+                handles.push(handle);
+            }
+            let mut map = HashMap::new();
+            for h in handles {
+                if let Ok(pairs) = h.join() {
+                    for (k, v) in pairs {
+                        map.insert(k, v);
+                    }
                 }
             }
-        }
-        map
-    });
+            map
+        })
+    };
 
     let mut out = Vec::with_capacity(intermediate.len());
     for ((flat, proc, osc, resume_records, title, _pwd, screen_tail), cwd) in intermediate {
@@ -1238,6 +1244,7 @@ pub(crate) fn discover_blocks(
         };
 
         let mut item = ConversationSummary {
+            host: rex.host_name().to_string(),
             session_id: flat.session_id,
             session_label: flat.session_label,
             window_id: flat.window_id,
@@ -1304,9 +1311,12 @@ pub(crate) fn probe_single_conversation(
         });
 
     let cwd = extract_best_cwd(proc.as_ref(), pwd.as_deref());
-    let git = cwd
-        .as_deref()
-        .and_then(|c| collect_git_metadata(Path::new(c)));
+    let git = if rex.is_remote() {
+        None
+    } else {
+        cwd.as_deref()
+            .and_then(|c| collect_git_metadata(Path::new(c)))
+    };
     let (engine, pid, process_name, candidate_pids) = detect_engine_from_signals(
         proc.as_ref(),
         osc.as_ref(),
@@ -1339,6 +1349,7 @@ pub(crate) fn probe_single_conversation(
     };
 
     let mut item = ConversationSummary {
+        host: rex.host_name().to_string(),
         session_id: flat.session_id.clone(),
         session_label: flat.session_label.clone(),
         window_id: flat.window_id.clone(),

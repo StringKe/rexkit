@@ -191,6 +191,7 @@ pub fn wt_create(rex: &RexClient, req: &WorktreeCreateRequest) -> Result<Worktre
                 cwd: wt_path.clone(),
                 engine,
                 session: req.session.clone(),
+                host: rex.server().map(ToString::to_string),
                 prompt: req.prompt.clone(),
                 task_file: None,
                 focus: false,

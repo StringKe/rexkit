@@ -20,7 +20,7 @@ struct Item {
     depends_on: Vec<String>,
 }
 const SELECT:&str="SELECT json_object('task_id',w.task_id,'project',w.project,'outcome',w.outcome,'owner',w.owner,'next_owner',w.next_owner,
-    'state',w.state,'revision',w.revision,'candidate',w.candidate,'waiting',w.waiting,'evidence',w.evidence,
+    'host',w.host,'state',w.state,'revision',w.revision,'candidate',w.candidate,'waiting',w.waiting,'evidence',w.evidence,
     'terminal',w.terminal,'resource',w.resource,'before_pause',w.before_pause,'spec',json(t.spec),
     'depends_on',json(t.depends_on_json),'title',t.title,'updated_at',t.updated_at,'created_at',t.created_at)
     FROM desk_work w JOIN orch_tasks t ON w.task_id=t.id ";
@@ -141,8 +141,19 @@ fn create(tx: &Transaction<'_>, op: &str, d: &Value) -> Result<Value> {
         ON CONFLICT(id) DO UPDATE SET status='active',updated_at=excluded.updated_at",params![run,project,bid,sid,now])?;
     tx.execute("INSERT INTO orch_tasks(id,run_id,title,spec,status,created_at,updated_at) VALUES(?1,?2,?3,?4,'pending',?5,?5)",
         params![id,run,required(d,"title")?,spec.to_string(),now])?;
-    tx.execute("INSERT INTO desk_work(task_id,project,outcome,owner,state,revision,candidate,waiting,terminal,evidence,before_pause)
-        VALUES(?1,?2,?3,?4,?5,0,?6,?7,?8,?9,?10)",params![id,project,result,owner,state,required(d,"candidate")?,d["waiting"].as_str(),endpoint,d["evidence"].as_str(),(state=="paused").then_some("queued")])?;
+    let work_host = d["host"]
+        .as_str()
+        .map(|h| normalize_host_label(Some(h)))
+        .unwrap_or_else(|| {
+            tx.query_row(
+                "SELECT host FROM desk_roles WHERE name=?1",
+                [owner],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap_or_else(|_| "local".to_string())
+        });
+    tx.execute("INSERT INTO desk_work(task_id,project,outcome,owner,host,state,revision,candidate,waiting,terminal,evidence,before_pause)
+        VALUES(?1,?2,?3,?4,?5,?6,0,?7,?8,?9,?10,?11)",params![id,project,result,owner,work_host,state,required(d,"candidate")?,d["waiting"].as_str(),endpoint,d["evidence"].as_str(),(state=="paused").then_some("queued")])?;
     let mut item = get(tx, &id)?;
     if let Some(deps) = d.get("depends_on") {
         ensure!(state == "queued", "只给未启动任务新增依赖");

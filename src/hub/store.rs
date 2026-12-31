@@ -11,6 +11,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostCapabilityRecord {
+    pub host: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubEvent {
     #[serde(default)]
     pub id: i64,
@@ -121,6 +131,7 @@ impl HubStore {
 
             CREATE TABLE IF NOT EXISTS conversations (
                 block_id TEXT PRIMARY KEY,
+                host TEXT NOT NULL DEFAULT 'local',
                 session_id TEXT NOT NULL,
                 session_label TEXT NOT NULL,
                 window_id TEXT NOT NULL,
@@ -132,6 +143,13 @@ impl HubStore {
                 cwd TEXT,
                 session_file TEXT,
                 summary_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS host_capabilities (
+                host TEXT PRIMARY KEY,
+                capabilities_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT,
                 updated_at TEXT NOT NULL
             );
 
@@ -198,6 +216,7 @@ impl HubStore {
                 id TEXT PRIMARY KEY,
                 run_id TEXT NOT NULL,
                 task_id TEXT NOT NULL,
+                host TEXT NOT NULL DEFAULT 'local',
                 agent TEXT NOT NULL,
                 model TEXT,
                 label TEXT NOT NULL,
@@ -329,25 +348,139 @@ impl HubStore {
         Ok(())
     }
 
-    fn migrate_schema(&self) -> Result<()> {
-        let mut stmt = self.conn.prepare("PRAGMA table_info(orch_runs)")?;
+    fn ensure_column(&self, table: &str, column: &str, col_def: &str) -> Result<()> {
+        let table_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if !table_exists {
+            return Ok(());
+        }
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = self.conn.prepare(&pragma)?;
         let cols: HashSet<String> = stmt
             .query_map([], |row| row.get::<_, String>(1))?
             .filter_map(|r| r.ok())
             .collect();
-        if !cols.contains("coordinator_block_id") {
-            self.conn.execute(
-                "ALTER TABLE orch_runs ADD COLUMN coordinator_block_id TEXT",
-                [],
-            )?;
-        }
-        if !cols.contains("coordinator_session_id") {
-            self.conn.execute(
-                "ALTER TABLE orch_runs ADD COLUMN coordinator_session_id TEXT",
-                [],
-            )?;
+        if !cols.contains(column) {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}");
+            self.conn.execute(&alter, [])?;
         }
         Ok(())
+    }
+
+    fn migrate_schema(&self) -> Result<()> {
+        self.ensure_column("orch_runs", "coordinator_block_id", "TEXT")?;
+        self.ensure_column("orch_runs", "coordinator_session_id", "TEXT")?;
+        self.ensure_column("conversations", "host", "TEXT NOT NULL DEFAULT 'local'")?;
+        self.ensure_column("orch_dispatches", "host", "TEXT NOT NULL DEFAULT 'local'")?;
+        self.ensure_column("desk_roles", "host", "TEXT NOT NULL DEFAULT 'local'")?;
+        self.ensure_column("desk_work", "host", "TEXT NOT NULL DEFAULT 'local'")?;
+        self.ensure_column("desk_transfer", "host", "TEXT NOT NULL DEFAULT 'local'")?;
+        Ok(())
+    }
+
+    pub fn set_host_capabilities(
+        &self,
+        host: &str,
+        capabilities: &[String],
+        notes: Option<&str>,
+    ) -> Result<HostCapabilityRecord> {
+        let host = host.trim();
+        ensure!(!host.is_empty(), "host cannot be empty");
+        let now = Utc::now().to_rfc3339();
+        let caps_json = serde_json::to_string(capabilities)?;
+        self.conn.execute(
+            "INSERT INTO host_capabilities (host, capabilities_json, notes, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(host) DO UPDATE SET
+                 capabilities_json = excluded.capabilities_json,
+                 notes = excluded.notes,
+                 updated_at = excluded.updated_at",
+            params![host, caps_json, notes, now],
+        )?;
+        Ok(HostCapabilityRecord {
+            host: host.to_string(),
+            capabilities: capabilities.to_vec(),
+            notes: notes.map(ToString::to_string),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_host_capabilities(&self, host: &str) -> Result<Option<HostCapabilityRecord>> {
+        self.conn
+            .query_row(
+                "SELECT host, capabilities_json, notes, updated_at FROM host_capabilities WHERE host = ?1",
+                [host],
+                |row| {
+                    let caps_raw: String = row.get(1)?;
+                    let capabilities = serde_json::from_str(&caps_raw).unwrap_or_default();
+                    Ok(HostCapabilityRecord {
+                        host: row.get(0)?,
+                        capabilities,
+                        notes: row.get(2)?,
+                        updated_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_host_capabilities(&self) -> Result<Vec<HostCapabilityRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT host, capabilities_json, notes, updated_at FROM host_capabilities ORDER BY host ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let caps_raw: String = row.get(1)?;
+            let capabilities = serde_json::from_str(&caps_raw).unwrap_or_default();
+            Ok(HostCapabilityRecord {
+                host: row.get(0)?,
+                capabilities,
+                notes: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Look up `(host, block_id)` for a cached conversation by exact block_id, label, or window_label.
+    pub fn find_cached_conversation_host(&self, target: &str) -> Result<Option<(String, String)>> {
+        let q = target.trim();
+        if q.is_empty() {
+            return Ok(None);
+        }
+        let prefixed = if q.starts_with("block:") {
+            q.to_string()
+        } else {
+            format!("block:{q}")
+        };
+        if let Some(pair) = self
+            .conn
+            .query_row(
+                "SELECT host, block_id FROM conversations WHERE block_id = ?1 OR block_id = ?2 LIMIT 1",
+                params![q, prefixed],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(Some(pair));
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT host, block_id FROM conversations WHERE label = ?1 OR window_label = ?1",
+        )?;
+        let matches: Vec<(String, String)> = stmt
+            .query_map([q], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if matches.len() == 1 {
+            return Ok(matches.into_iter().next());
+        }
+        Ok(None)
     }
 
     /// Upsert current conversation snapshots, returning any newly detected state transitions.
@@ -357,16 +490,28 @@ impl HubStore {
         items: &[ConversationSummary],
         prune_missing: bool,
     ) -> Result<Vec<HubEvent>> {
+        self.upsert_conversations_for_hosts(items, prune_missing, None)
+    }
+
+    pub fn upsert_conversations_for_hosts(
+        &mut self,
+        items: &[ConversationSummary],
+        prune_missing: bool,
+        prune_host: Option<&str>,
+    ) -> Result<Vec<HubEvent>> {
         if Scope::load()?.is_restricted() {
             return Ok(Vec::new());
         }
         let now = Utc::now().to_rfc3339();
-        let prev_states: HashMap<String, String> = {
+        let prev_states: HashMap<String, (String, String)> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT block_id, state FROM conversations")?;
+                .prepare("SELECT block_id, state, host FROM conversations")?;
             let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                ))
             })?;
             let mut map = HashMap::new();
             for row in rows {
@@ -383,16 +528,22 @@ impl HubStore {
         for item in items {
             live_ids.insert(&item.block_id);
             let new_state_str = item.state.as_str().to_string();
-            let old_state = prev_states.get(&item.block_id).cloned();
+            let old_state = prev_states.get(&item.block_id).map(|(s, _)| s.clone());
+            let host_val = if item.host.trim().is_empty() {
+                "local"
+            } else {
+                item.host.as_str()
+            };
 
             let summary_json = serde_json::to_string(item)?;
             tx.execute(
                 "INSERT INTO conversations (
-                    block_id, session_id, session_label, window_id, window_label,
+                    block_id, host, session_id, session_label, window_id, window_label,
                     label, engine, state, state_reason, cwd, session_file,
                     summary_json, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                 ON CONFLICT(block_id) DO UPDATE SET
+                    host = excluded.host,
                     session_id = excluded.session_id,
                     session_label = excluded.session_label,
                     window_id = excluded.window_id,
@@ -407,6 +558,7 @@ impl HubStore {
                     updated_at = excluded.updated_at",
                 params![
                     item.block_id,
+                    host_val,
                     item.session_id,
                     item.session_label,
                     item.window_id,
@@ -431,6 +583,7 @@ impl HubStore {
             };
             if changed {
                 let payload = serde_json::json!({
+                    "host": host_val,
                     "engine": item.engine.as_str(),
                     "reason": item.state_reason,
                     "cwd": item.cwd,
@@ -468,8 +621,9 @@ impl HubStore {
         }
 
         if prune_missing {
-            for existing_id in prev_states.keys() {
-                if !live_ids.contains(existing_id.as_str()) {
+            for (existing_id, (_, existing_host)) in &prev_states {
+                let host_matches = prune_host.is_none_or(|h| existing_host == h);
+                if host_matches && !live_ids.contains(existing_id.as_str()) {
                     tx.execute(
                         "DELETE FROM conversations WHERE block_id = ?1",
                         params![existing_id],

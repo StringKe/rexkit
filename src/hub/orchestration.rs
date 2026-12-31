@@ -83,6 +83,8 @@ pub struct OrchDispatch {
     pub id: String,
     pub run_id: String,
     pub task_id: String,
+    #[serde(default = "crate::rex_client::default_local_host")]
+    pub host: String,
     pub agent: String,
     pub model: Option<String>,
     pub label: String,
@@ -188,6 +190,9 @@ pub struct WorkerStartRequest {
     pub model: Option<String>,
     pub label: Option<String>,
     pub session: Option<String>,
+    /// Optional target Rex host (`None` or `"local"` = local host; e.g. `"devbox-nl"`).
+    #[serde(default)]
+    pub host: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -318,6 +323,15 @@ pub(crate) struct ActiveBlockOrchContext {
 fn new_short_id(prefix: &str) -> String {
     let raw = uuid::Uuid::new_v4().simple().to_string();
     format!("{prefix}_{}", &raw[..8])
+}
+
+fn current_actor_block() -> Result<String> {
+    if let Some((_, Some(block))) = super::desk::current_actor_override()
+        && !block.trim().is_empty()
+    {
+        return Ok(block);
+    }
+    std::env::var("REX_BLOCK").context("REX_BLOCK is not set")
 }
 
 fn write_tx(store: &HubStore, coordinator: bool) -> Result<Transaction<'_>> {
@@ -523,10 +537,10 @@ pub fn run_create(
 
     let tx = write_tx(store, true)?;
     let (coord_block, coord_session) = if super::desk::active(&tx)? {
-        let target = req
-            .coordinator_block_id
-            .clone()
-            .unwrap_or(std::env::var("REX_BLOCK")?);
+        let target = match req.coordinator_block_id.clone() {
+            Some(id) => id,
+            None => current_actor_block()?,
+        };
         let block =
             super::desk::route(&tx, target.trim())?.context("coordinator has no current role")?;
         let session: String = tx.query_row(
@@ -599,11 +613,15 @@ fn resolve_run_coordinator(
     }
 
     let who = rex.whoami().ok();
-    let block_id = who.as_ref().and_then(|w| w.block_id.clone()).or_else(|| {
-        std::env::var("REX_BLOCK")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    });
+    let block_id = super::desk::current_actor_override()
+        .and_then(|(_, b)| b)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| who.as_ref().and_then(|w| w.block_id.clone()))
+        .or_else(|| {
+            std::env::var("REX_BLOCK")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
     let session_id = explicit_session
         .map(ToString::to_string)
         .or_else(|| who.and_then(|w| w.session_id))
@@ -986,7 +1004,7 @@ fn check_worker(
 
 fn check_worker_sender(store: &HubStore, dispatch: &OrchDispatch) -> Result<()> {
     if super::desk::active(store.conn())? {
-        let block = std::env::var("REX_BLOCK").context("worker identity is missing")?;
+        let block = current_actor_block().context("worker identity is missing")?;
         ensure!(
             !block.is_empty() && dispatch.block_id.as_ref() == Some(&block),
             "only the assigned worker may report for this dispatch"
@@ -1127,13 +1145,14 @@ fn start_worker(
     )",
     )?;
     tx.execute(
-        "INSERT INTO orch_dispatches (id, run_id, task_id, agent, model, label, session_id,
+        "INSERT INTO orch_dispatches (id, run_id, task_id, host, agent, model, label, session_id,
          worktree_path, branch, status, preamble, files_modified_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'starting', ?10, '[]', ?11)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'starting', ?11, '[]', ?12)",
         params![
             dispatch_id,
             task.run_id,
             task.id,
+            rex.host_name(),
             engine.as_str(),
             req.model,
             label,
@@ -1519,7 +1538,7 @@ pub fn worker_show(store: &HubStore, dispatch_id: &str) -> Result<OrchDispatch> 
     store
         .conn()
         .query_row(
-            "SELECT id, run_id, task_id, agent, model, label, session_id, block_id,
+            "SELECT id, run_id, task_id, host, agent, model, label, session_id, block_id,
                     worktree_path, branch, status, preamble, outcome, result_body,
                     files_modified_json, archive_output, created_at, finished_at
              FROM orch_dispatches WHERE id = ?1",
@@ -1671,7 +1690,7 @@ fn verify_release(
     );
     let run = format!("run:{}", dispatch.run_id);
     ensure!(
-        owns_address(db, &std::env::var("REX_BLOCK")?, &run)?,
+        owns_address(db, &current_actor_block()?, &run)?,
         "须由本次运行的现任协调者回收"
     );
     let occupied: bool = db.query_row(
@@ -1947,6 +1966,7 @@ pub fn worker_retry(
             model: old.model,
             label: Some(old.label),
             session: old.session_id,
+            host: Some(old.host),
             dry_run: false,
         },
         Some(dispatch_id),
@@ -2116,6 +2136,7 @@ pub fn mail_send(
                     target: target_block.clone(),
                     message: wake_text,
                     session: wake_session,
+                    host: rex.server().map(ToString::to_string),
                     wait_approval_secs: 0,
                     wait_typing_secs: 2,
                     force: false,
@@ -2294,6 +2315,7 @@ fn wake_run_coordinator(
             target: block_id.clone(),
             message: wake_message.to_string(),
             session: session_id.clone(),
+            host: rex.server().map(ToString::to_string),
             wait_approval_secs: 0,
             wait_typing_secs: 2,
             force: false,
@@ -2305,6 +2327,7 @@ fn wake_run_coordinator(
         Err(err) => Some(DeliveryResult {
             status: DeliveryStatus::Timeout,
             target: block_id,
+            host: rex.host_name().to_string(),
             session_id,
             block_id: None,
             label: None,
@@ -2331,7 +2354,7 @@ pub fn mail_check(store: &HubStore, req: &MailCheckRequest) -> Result<MailCheckR
             to = Some(current);
         }
         if super::desk::active(&tx)? {
-            let actor = std::env::var("REX_BLOCK")?;
+            let actor = current_actor_block()?;
             if to.is_none() && req.run_id.is_none() {
                 to = Some(actor.clone());
             }
@@ -2942,7 +2965,7 @@ pub(crate) fn load_active_block_orch_contexts(
 
 fn list_dispatches_for_run(store: &HubStore, run_id: &str) -> Result<Vec<OrchDispatch>> {
     let mut stmt = store.conn().prepare(
-        "SELECT id, run_id, task_id, agent, model, label, session_id, block_id,
+        "SELECT id, run_id, task_id, host, agent, model, label, session_id, block_id,
                 worktree_path, branch, status, preamble, outcome, result_body,
                 files_modified_json, archive_output, created_at, finished_at
          FROM orch_dispatches WHERE run_id = ?1 ORDER BY created_at DESC",
@@ -2999,27 +3022,28 @@ fn parse_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrchTask> {
 }
 
 fn parse_dispatch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrchDispatch> {
-    let files_str: String = row.get(14)?;
+    let files_str: String = row.get(15)?;
     let files_modified: Vec<String> = serde_json::from_str(&files_str).unwrap_or_default();
     Ok(OrchDispatch {
         id: row.get(0)?,
         run_id: row.get(1)?,
         task_id: row.get(2)?,
-        agent: row.get(3)?,
-        model: row.get(4)?,
-        label: row.get(5)?,
-        session_id: row.get(6)?,
-        block_id: row.get(7)?,
-        worktree_path: row.get(8)?,
-        branch: row.get(9)?,
-        status: row.get(10)?,
-        preamble: row.get(11)?,
-        outcome: row.get(12)?,
-        result_body: row.get(13)?,
+        host: row.get(3)?,
+        agent: row.get(4)?,
+        model: row.get(5)?,
+        label: row.get(6)?,
+        session_id: row.get(7)?,
+        block_id: row.get(8)?,
+        worktree_path: row.get(9)?,
+        branch: row.get(10)?,
+        status: row.get(11)?,
+        preamble: row.get(12)?,
+        outcome: row.get(13)?,
+        result_body: row.get(14)?,
         files_modified,
-        archive_output: row.get(15)?,
-        created_at: row.get(16)?,
-        finished_at: row.get(17)?,
+        archive_output: row.get(16)?,
+        created_at: row.get(17)?,
+        finished_at: row.get(18)?,
     })
 }
 

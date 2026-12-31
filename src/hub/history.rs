@@ -834,6 +834,7 @@ pub fn history_resume(
 
     Ok(LayoutResult {
         ok: true,
+        host: rex.host_name().to_string(),
         session_id: sid,
         window_id,
         block_id,

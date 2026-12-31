@@ -112,6 +112,7 @@ pub fn run_daemon(
         engine: None,
         state: None,
         include_shell: true,
+        ..Default::default()
     });
     let _ = service.list_or_process_approvals(ApprovalsRequest {
         session: opts.session.clone(),
@@ -227,6 +228,7 @@ pub fn run_daemon(
                     engine: None,
                     state: None,
                     include_shell: true,
+                    ..Default::default()
                 });
                 let _ = service.list_or_process_approvals(ApprovalsRequest {
                     session: opts.session.clone(),
@@ -243,6 +245,7 @@ pub fn run_daemon(
                         engine: None,
                         state: None,
                         include_shell: true,
+                        ..Default::default()
                     });
                     let _ = service.list_or_process_approvals(ApprovalsRequest {
                         session: opts.session.clone(),
@@ -333,6 +336,7 @@ pub fn wait_for_events(service: &HubService, req: &WaitEventsRequest) -> Result<
             engine: None,
             state: None,
             include_shell: false,
+            ..Default::default()
         })?;
 
         let watched: Vec<ConversationSummary> = list_resp

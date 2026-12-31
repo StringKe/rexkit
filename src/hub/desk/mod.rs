@@ -7,17 +7,83 @@ pub use access::render_board;
 pub(crate) use access::{attach_worker, detach_worker};
 
 use super::{HubService, HubStore, delivery, orchestration, scope, scope_file};
+use crate::rex_client::RexClient;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::time::Duration;
 
-fn who() -> Result<String> {
-    std::env::var("REX_BLOCK")
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorIdentity {
+    pub host: String,
+    pub block_id: String,
+}
+
+thread_local! {
+    static ACTOR_OVERRIDE: RefCell<Option<(Option<String>, Option<String>)>> = const { RefCell::new(None) };
+}
+
+struct ActorOverrideGuard {
+    prev: Option<(Option<String>, Option<String>)>,
+}
+
+impl Drop for ActorOverrideGuard {
+    fn drop(&mut self) {
+        ACTOR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Scoped override of the current actor's `(host, block_id)` used by `hub serve`
+/// so remote callers authenticated via `X-Rex-Host` / `X-Rex-Block` are first-class actors.
+pub(crate) fn with_actor_override<F, R>(host: Option<String>, block_id: Option<String>, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let prev = ACTOR_OVERRIDE.with(|cell| cell.borrow_mut().replace((host, block_id)));
+    let _guard = ActorOverrideGuard { prev };
+    f()
+}
+
+pub(crate) fn normalize_host_label(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "local".to_string())
+}
+
+pub(crate) fn hosts_match(registered: &str, caller: &str) -> bool {
+    normalize_host_label(Some(registered)) == normalize_host_label(Some(caller))
+}
+
+pub(crate) fn current_actor_override() -> Option<(Option<String>, Option<String>)> {
+    ACTOR_OVERRIDE.with(|cell| cell.borrow().clone())
+}
+
+pub(crate) fn who_identity() -> Result<ActorIdentity> {
+    if let Some((ov_host, ov_block)) = current_actor_override() {
+        let block_id = ov_block
+            .filter(|s| s.starts_with("block:") && s.len() > 6)
+            .context("此操作需要可核验的 Rex 窗格（请通过 X-Rex-Block 传入有效 block_id）")?;
+        let host = normalize_host_label(ov_host.as_deref());
+        return Ok(ActorIdentity { host, block_id });
+    }
+    let block_id = std::env::var("REX_BLOCK")
         .ok()
         .filter(|s| s.starts_with("block:") && s.len() > 6)
-        .context("此操作需要可核验的 Rex 窗格。共享 MCP 未带窗格身份时请在本人窗格使用 CLI")
+        .context("此操作需要可核验的 Rex 窗格。共享 MCP 未带窗格身份时请在本人窗格使用 CLI")?;
+    let host_env = std::env::var("REX_HOST")
+        .ok()
+        .or_else(|| std::env::var("REXKIT_HOST").ok());
+    let host = normalize_host_label(host_env.as_deref());
+    Ok(ActorIdentity { host, block_id })
+}
+
+fn who() -> Result<String> {
+    who_identity().map(|a| a.block_id)
 }
 
 pub(crate) fn active(db: &Connection) -> Result<bool> {
@@ -57,12 +123,12 @@ fn installer(db: &Connection, actor: &str) -> Result<bool> {
     Ok(is_installer)
 }
 
-fn seat(db: &Connection, actor: &str) -> Result<Option<(String, String, i64)>> {
+fn seat(db: &Connection, actor: &str) -> Result<Option<(String, String, i64, String)>> {
     Ok(db
         .query_row(
-            "SELECT name,session_id,epoch FROM desk_roles WHERE block_id=?1",
+            "SELECT name,session_id,epoch,host FROM desk_roles WHERE block_id=?1",
             [actor],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?)
 }
@@ -71,18 +137,32 @@ fn lead(db: &Connection) -> Result<String> {
     Ok(db.query_row("SELECT lead FROM desk_config", [], |r| r.get(0))?)
 }
 
-fn check_actor(db: &Connection, actor: &str, manage: bool) -> Result<()> {
-    if !active(db)? || installer(db, actor)? {
+fn check_actor(db: &Connection, actor: &ActorIdentity, manage: bool) -> Result<()> {
+    if !active(db)? || installer(db, &actor.block_id)? {
         return Ok(());
     }
-    let Some((role, sid, _)) = seat(db, actor)? else {
-        if !manage && let Some(sid) = db.query_row(
-          "SELECT d.session_id FROM orch_dispatches d JOIN orch_tasks t ON d.id=t.active_dispatch_id WHERE d.block_id=?1 AND d.status='running'",
-          [actor],|r|r.get::<_,String>(0)).optional()?{
-            return scope::Scope::load()?.verify(&crate::rex_client::RexClient::new(),&sid,actor);
+    let Some((role, sid, _, role_host)) = seat(db, &actor.block_id)? else {
+        if !manage && let Some((sid, disp_host)) = db.query_row(
+          "SELECT d.session_id, d.host FROM orch_dispatches d JOIN orch_tasks t ON d.id=t.active_dispatch_id WHERE d.block_id=?1 AND d.status='running'",
+          [&actor.block_id],|r|Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))).optional()?{
+            ensure!(hosts_match(&disp_host, &actor.host), "调用方主机与派发主机不匹配");
+            return scope::Scope::load()?.verify(&RexClient::with_host(Some(&disp_host)),&sid,&actor.block_id);
         }
-        bail!("非当前任职窗格，拒绝已交接、候选或未知实例操作");
+        let primary = lead(db).unwrap_or_else(|_| "调度台".to_string());
+        bail!(
+            "非当前任职窗格（host={}, block={}, status=unbound），拒绝已交接、候选或未知实例执行{}；若需向调度台回报请用 `rexkit hub tell {} \"<内容>\"`，若窗格已重开请由调度台执行 `rexkit hub desk rebind <角色名>`",
+            actor.host,
+            actor.block_id,
+            if manage { "管理操作" } else { "对非调度台的操作" },
+            primary
+        );
     };
+    ensure!(
+        hosts_match(&role_host, &actor.host),
+        "调用方主机（{}）与角色任职主机（{}）不匹配",
+        actor.host,
+        role_host
+    );
     ensure!(!manage || role == lead(db)?, "仅当前调度台可管理");
     let frozen: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM desk_transfer WHERE name=?1)",
@@ -91,61 +171,127 @@ fn check_actor(db: &Connection, actor: &str, manage: bool) -> Result<()> {
     )?;
     ensure!(!frozen, "交接期间暂停该角色的写操作");
     let sc = scope::Scope::load()?;
-    sc.verify(&crate::rex_client::RexClient::new(), &sid, actor)?;
+    sc.verify(&RexClient::with_host(Some(&role_host)), &sid, &actor.block_id)?;
     Ok(())
+}
+
+pub(crate) fn is_genuinely_unbound(db: &Connection, actor_block: &str) -> Result<bool> {
+    if !active(db)? {
+        return Ok(false);
+    }
+    if seat(db, actor_block)?.is_some() || installer(db, actor_block)? {
+        return Ok(false);
+    }
+    let is_candidate: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM desk_transfer WHERE target=?1)",
+        [actor_block],
+        |r| r.get(0),
+    )?;
+    if is_candidate {
+        return Ok(false);
+    }
+    Ok(route(db, actor_block)?.is_none())
+}
+
+pub(crate) fn is_lead_target(db: &Connection, target: &str) -> Result<bool> {
+    if !active(db)? {
+        return Ok(false);
+    }
+    let primary = lead(db)?;
+    let resolved_name: Option<String> = db
+        .query_row(
+            "SELECT name FROM desk_roles WHERE name=COALESCE((SELECT name FROM desk_alias WHERE alias=?1),?1)",
+            [target],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(resolved_name.as_deref() == Some(primary.as_str()))
 }
 
 pub(crate) fn guard(db: &Connection, manage: bool) -> Result<()> {
     if active(db)? {
-        check_actor(db, &who()?, manage)?;
+        check_actor(db, &who_identity()?, manage)?;
     }
     Ok(())
 }
 
-pub(crate) fn route(db: &Connection, target: &str) -> Result<Option<String>> {
+pub(crate) fn route_with_host(db: &Connection, target: &str) -> Result<Option<(String, String)>> {
     if !active(db)? {
         return Ok(None);
     }
-    Ok(db.query_row("SELECT block_id FROM desk_roles WHERE name=COALESCE((SELECT name FROM desk_alias WHERE alias=?1),?1)",
-        [target],|r|r.get(0)).optional()?)
+    Ok(db
+        .query_row(
+            "SELECT host, block_id FROM desk_roles WHERE name=COALESCE((SELECT name FROM desk_alias WHERE alias=?1),?1)",
+            [target],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
 }
 
+pub(crate) fn route(db: &Connection, target: &str) -> Result<Option<String>> {
+    Ok(route_with_host(db, target)?.map(|(_, bid)| bid))
+}
+
+/// Returns `(optional_lease_tx, optional_unbound_caller_provenance)`.
+/// Always allows any valid Rex pane (including `unbound` panes on any host) to send/tell TO the
+/// active `lead` (`调度台`) when `manage == false`, while still blocking `unbound` panes from
+/// managing (`manage == true`) or sending to non-lead implementation windows.
 pub(crate) fn outgoing<'a>(
     store: &'a mut HubStore,
     target: &mut String,
     session: &mut Option<String>,
+    host: &mut Option<String>,
     manage: bool,
     force: bool,
-) -> Result<Option<Transaction<'a>>> {
+) -> Result<(Option<Transaction<'a>>, Option<ActorIdentity>)> {
     if !active(store.conn())? {
-        return Ok(None);
+        return Ok((None, None));
     }
     ensure!(!force, "已纳管窗口不允许强制覆盖输入");
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    guard(&tx, manage)?;
-    let mut current = route(&tx, target)?;
+    let actor = who_identity()?;
+    let mut unbound_provenance: Option<ActorIdentity> = None;
+
+    if let Err(err) = check_actor(&tx, &actor, manage) {
+        if !manage
+            && is_lead_target(&tx, target)?
+            && is_genuinely_unbound(&tx, &actor.block_id)?
+        {
+            // Genuinely unbound Rex pane reporting to the active lead (`调度台`): allowed with provenance.
+            unbound_provenance = Some(actor.clone());
+        } else {
+            return Err(err);
+        }
+    }
+
+    let mut current = route_with_host(&tx, target)?;
     if current.is_none() {
-        let rex = crate::rex_client::RexClient::new();
+        let rex = RexClient::with_host(host.as_deref());
         let block = delivery::resolve_target_block(&rex, target, session.as_deref())?
             .context("未找到唯一在岗目标")?;
-        current = route(&tx, &block.block_id)?;
+        current = route_with_host(&tx, &block.block_id)?;
         *target = block.block_id;
     }
-    let candidate: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM desk_transfer WHERE target=?1)",
-        [&*target],
-        |r| r.get(0),
-    )?;
+    let candidate_host: Option<String> = tx
+        .query_row(
+            "SELECT host FROM desk_transfer WHERE target=?1",
+            [&*target],
+            |r| r.get(0),
+        )
+        .optional()?;
     ensure!(
         !(installer(&tx, target)? && seat(&tx, target)?.is_none()),
         "实施窗口不接收业务回报，请直接投给当前调度台"
     );
-    if candidate {
+    if let Some(cand_host) = candidate_host {
         guard(&tx, true)?;
         ensure!(!manage, "候选只可接收交接说明");
-    } else if let Some(bid) = current {
+        if host.is_none() && cand_host != "local" {
+            *host = Some(cand_host);
+        }
+    } else if let Some((role_host, bid)) = current {
         let frozen:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM desk_transfer t JOIN desk_roles r USING(name) WHERE r.block_id=?1)",[&bid],|r|r.get(0))?;
         ensure!(
             !frozen,
@@ -153,8 +299,11 @@ pub(crate) fn outgoing<'a>(
         );
         *target = bid;
         *session = None;
+        if host.is_none() && role_host != "local" {
+            *host = Some(role_host);
+        }
     }
-    Ok(Some(tx))
+    Ok((Some(tx), unbound_provenance))
 }
 
 fn required<'a>(data: &'a Value, field: &str) -> Result<&'a str> {
@@ -208,7 +357,8 @@ fn register(db: &Connection, data: &Value, is_lead: bool) -> Result<Value> {
     let sid = required(data, "session_id")?;
     let bid = required(data, "block_id")?;
     let version = required(data, "version")?;
-    scope::Scope::load()?.verify(&crate::rex_client::RexClient::new(), sid, bid)?;
+    let host = normalize_host_label(data["host"].as_str());
+    scope::Scope::load()?.verify(&RexClient::with_host(Some(&host)), sid, bid)?;
     let kind = if is_lead {
         "lead"
     } else {
@@ -230,11 +380,11 @@ fn register(db: &Connection, data: &Value, is_lead: bool) -> Result<Value> {
         )?,
         "候选窗格已被占用"
     );
-    let n=db.execute("INSERT INTO desk_roles(name,session_id,block_id,kind,note,version) VALUES(?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(name) DO UPDATE SET session_id=excluded.session_id,note=excluded.note,kind=excluded.kind,
+    let n=db.execute("INSERT INTO desk_roles(name,host,session_id,block_id,kind,note,version) VALUES(?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(name) DO UPDATE SET host=excluded.host,session_id=excluded.session_id,note=excluded.note,kind=excluded.kind,
          acknowledged=CASE WHEN version=excluded.version THEN acknowledged END,receipt=CASE WHEN version=excluded.version THEN receipt END,version=excluded.version
          WHERE block_id=excluded.block_id AND kind=excluded.kind",
-         params![name,sid,bid,kind,required(data,"note")?,version])?;
+         params![name,host,sid,bid,kind,required(data,"note")?,version])?;
     ensure!(
         n == 1,
         "同名角色已在岗，不能覆盖，使用 prepare 和 switch 办理交接"
@@ -249,27 +399,34 @@ fn register(db: &Connection, data: &Value, is_lead: bool) -> Result<Value> {
             bind_alias(db, a, name)?;
         }
     }
-    Ok(json!({"name":name,"kind":kind,"version":version,"registered":true}))
+    Ok(json!({"name":name,"host":host,"kind":kind,"version":version,"registered":true}))
 }
 
-fn read_view(db: &Connection, actor: &str, op: &str, input: &Value) -> Result<Value> {
+fn read_view(db: &Connection, actor_id: &ActorIdentity, op: &str, input: &Value) -> Result<Value> {
     if !active(db)? {
         return Ok(json!({"enabled":false}));
     }
+    let actor = actor_id.block_id.as_str();
     let own = seat(db, actor)?;
     let primary = lead(db)?;
     let is_lead = own.as_ref().is_some_and(|s| s.0 == primary);
     let admin = installer(db, actor)? || is_lead;
-    let pending: Option<(String, String, i64)> = db
+    let pending: Option<(String, String, i64, String)> = db
         .query_row(
-            "SELECT name,session_id,epoch FROM desk_transfer WHERE target=?1",
+            "SELECT name,session_id,epoch,host FROM desk_transfer WHERE target=?1",
             [actor],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
     let role = own.as_ref().or(pending.as_ref());
-    if let Some((_, sid, _)) = role {
-        scope::Scope::load()?.verify(&crate::rex_client::RexClient::new(), sid, actor)?;
+    if let Some((_, sid, _, role_host)) = role {
+        ensure!(
+            hosts_match(role_host, &actor_id.host),
+            "调用方主机（{}）与角色任职主机（{}）不匹配",
+            actor_id.host,
+            role_host
+        );
+        scope::Scope::load()?.verify(&RexClient::with_host(Some(role_host)), sid, actor)?;
     }
     if op == "who" {
         let frozen:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM desk_transfer t JOIN desk_roles r USING(name) WHERE r.block_id=?1)",[actor],|r|r.get(0))?;
@@ -289,9 +446,54 @@ fn read_view(db: &Connection, actor: &str, op: &str, input: &Value) -> Result<Va
             "unbound"
         };
         let seq = watermark(db)?;
-        let mut result = json!({"enabled":true,"status":status,"name":role.map(|s|&s.0),"epoch":role.map(|s|s.2),"lead":primary,"seq":seq});
+        let mut result = json!({"enabled":true,"status":status,"host":actor_id.host,"block_id":actor,"name":role.map(|s|&s.0),"epoch":role.map(|s|s.2),"lead":primary,"seq":seq});
+        if status == "unbound" {
+            let mut stale_roles = Vec::new();
+            if let Ok(mut stmt) = db.prepare("SELECT name, host, block_id, epoch FROM desk_roles")
+                && let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+            {
+                let live_blocks: Option<std::collections::HashSet<String>> =
+                    RexClient::with_host(Some(&actor_id.host))
+                        .list_layout_blocks()
+                        .ok()
+                        .map(|list| list.into_iter().map(|b| b.block_id).collect());
+                for (rname, rhost, rbid, repoch) in rows.flatten() {
+                    if hosts_match(&rhost, &actor_id.host)
+                        && live_blocks
+                            .as_ref()
+                            .is_some_and(|set| !set.contains(&rbid))
+                    {
+                        stale_roles.push(json!({
+                            "name": rname,
+                            "host": rhost,
+                            "stale_block_id": rbid,
+                            "epoch": repoch,
+                        }));
+                    }
+                }
+            }
+            let suggested = stale_roles.first().and_then(|s| s["name"].as_str()).map(|rname| {
+                format!("rexkit hub desk rebind {rname}")
+            });
+            result["hint"] = json!({
+                "message": format!(
+                    "当前窗格未绑定角色（unbound）；可直接向调度台回报（rexkit hub tell {primary} \"<内容>\"），若原角色窗格已关闭/重开请由调度台执行 rebind"
+                ),
+                "can_tell_lead": true,
+                "lead": primary,
+                "stale_roles": stale_roles,
+                "suggested_command": suggested,
+            });
+        }
         if (frozen || pending.is_some())
-            && let Some((name, _, epoch)) = role
+            && let Some((name, _, epoch, _)) = role
         {
             result["handoff"] = db.query_row(
                 "SELECT t.packet, r.version, t.ready, t.seen FROM desk_transfer t
@@ -332,9 +534,9 @@ fn read_view(db: &Connection, actor: &str, op: &str, input: &Value) -> Result<Va
         let rows=s.query_map(params![key,input["since"].as_i64().unwrap_or(0)],|r|Ok(json!({"seq":r.get::<_,i64>(0)?,"at":r.get::<_,String>(1)?,"event":r.get::<_,String>(2)?,"detail":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         return Ok(json!(rows));
     }
-    let mut s=db.prepare("SELECT r.name,r.kind,r.epoch,r.note,r.version,r.acknowledged,r.receipt,t.packet,t.ready,r.session_id,r.block_id,t.seen FROM desk_roles r LEFT JOIN desk_transfer t USING(name) WHERE ?1 IS NULL OR r.name=?1 ORDER BY r.kind,r.name")?;
+    let mut s=db.prepare("SELECT r.name,r.kind,r.epoch,r.note,r.version,r.acknowledged,r.receipt,t.packet,t.ready,r.session_id,r.block_id,t.seen,r.host FROM desk_roles r LEFT JOIN desk_transfer t USING(name) WHERE ?1 IS NULL OR r.name=?1 ORDER BY r.kind,r.name")?;
     let roles=s.query_map([filter],|r|{
-        let mut role=json!({"name":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"epoch":r.get::<_,i64>(2)?,"note":r.get::<_,String>(3)?,"version":r.get::<_,String>(4)?,"ack":r.get::<_,Option<String>>(5)?,"receipt":r.get::<_,Option<String>>(6)?,"transfer":r.get::<_,Option<String>>(7)?,"ready":r.get::<_,Option<String>>(8)?,"seen":r.get::<_,Option<i64>>(11)?});
+        let mut role=json!({"name":r.get::<_,String>(0)?,"host":r.get::<_,String>(12)?,"kind":r.get::<_,String>(1)?,"epoch":r.get::<_,i64>(2)?,"note":r.get::<_,String>(3)?,"version":r.get::<_,String>(4)?,"ack":r.get::<_,Option<String>>(5)?,"receipt":r.get::<_,Option<String>>(6)?,"transfer":r.get::<_,Option<String>>(7)?,"ready":r.get::<_,Option<String>>(8)?,"seen":r.get::<_,Option<i64>>(11)?});
         if admin && op=="snapshot" {role["session_id"]=r.get::<_,String>(9)?.into();role["block_id"]=r.get::<_,String>(10)?.into();}
         Ok(role)
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -383,8 +585,9 @@ fn role_change(tx: &Transaction<'_>, op: &str, data: &Value, actor: &str) -> Res
     }
     if op == "prepare" {
         let to = required(data, "block_id")?;
+        let target_host = normalize_host_label(data["host"].as_str());
         scope::Scope::load()?.verify(
-            &crate::rex_client::RexClient::new(),
+            &RexClient::with_host(Some(&target_host)),
             required(data, "session_id")?,
             to,
         )?;
@@ -397,20 +600,21 @@ fn role_change(tx: &Transaction<'_>, op: &str, data: &Value, actor: &str) -> Res
         }
         ensure!(data["safe"] == true, "先核对在途进程、旧巡视和不可中断动作");
         tx.execute(
-            "INSERT INTO desk_transfer(name,epoch,target,session_id,packet) VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO desk_transfer(name,epoch,host,target,session_id,packet) VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 name,
                 epoch,
+                target_host,
                 to,
                 required(data, "session_id")?,
                 required(data, "packet")?
             ],
         )?;
-        return Ok(json!({"frozen":name,"epoch":epoch}));
+        return Ok(json!({"frozen":name,"epoch":epoch,"host":target_host}));
     }
-    let (new,sid,packet,ready,seen):(String,String,String,Option<String>,Option<i64>)=tx.query_row(
-        "SELECT target,session_id,packet,ready,seen FROM desk_transfer WHERE name=?1 AND epoch=?2",
-        params![name,epoch],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    let (new,sid,packet,ready,seen,target_host):(String,String,String,Option<String>,Option<i64>,String)=tx.query_row(
+        "SELECT target,session_id,packet,ready,seen,host FROM desk_transfer WHERE name=?1 AND epoch=?2",
+        params![name,epoch],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
     if op == "cancel" {
         tx.execute("DELETE FROM desk_transfer WHERE name=?1", [name])?;
         return Ok(json!({"restored":name,"epoch":epoch}));
@@ -421,7 +625,7 @@ fn role_change(tx: &Transaction<'_>, op: &str, data: &Value, actor: &str) -> Res
             actor == new && required(data, "version")? == version,
             "仅候选本人可核对当前工作流"
         );
-        scope::Scope::load()?.verify(&crate::rex_client::RexClient::new(), &sid, actor)?;
+        scope::Scope::load()?.verify(&RexClient::with_host(Some(&target_host)), &sid, actor)?;
         let seq = watermark(tx)?;
         ensure!(
             data["seen"].as_i64() == Some(seq),
@@ -443,19 +647,20 @@ fn role_change(tx: &Transaction<'_>, op: &str, data: &Value, actor: &str) -> Res
         data["seen"].as_i64() == Some(current) && seen.is_some_and(|x| x + 1 == current),
         "复述后有新的变化，必须先补读并再次 ready"
     );
-    scope::Scope::load()?.verify(&crate::rex_client::RexClient::new(), &sid, &new)?;
-    let affected=tx.execute("UPDATE desk_roles SET block_id=?1,session_id=?2,epoch=epoch+1,acknowledged=?3,receipt=?4 WHERE name=?5 AND epoch=?6 AND block_id=?7",
-        params![new,sid,clock(),ready,name,epoch,old])?;
+    scope::Scope::load()?.verify(&RexClient::with_host(Some(&target_host)), &sid, &new)?;
+    let affected=tx.execute("UPDATE desk_roles SET block_id=?1,session_id=?2,host=?3,epoch=epoch+1,acknowledged=?4,receipt=?5 WHERE name=?6 AND epoch=?7 AND block_id=?8",
+        params![new,sid,target_host,clock(),ready,name,epoch,old])?;
     ensure!(affected == 1, "角色已被转移");
     bind_alias(tx, &new, name)?;
     let runs = orchestration::rebind_coordinator(tx, &old, &new, &sid)?;
     let mail=tx.execute("UPDATE orch_messages SET to_addr=?1 WHERE acked_at IS NULL AND to_addr IN (SELECT alias FROM desk_alias WHERE name=?2) AND to_addr<>?1",
         params![new,name])?;
     tx.execute("DELETE FROM desk_transfer WHERE name=?1", [name])?;
-    Ok(json!({"switched":name,"epoch":epoch+1,"runs":runs,"redirected":mail}))
+    Ok(json!({"switched":name,"host":target_host,"epoch":epoch+1,"runs":runs,"redirected":mail}))
 }
 
-fn mutate(tx: &Transaction<'_>, op: &str, data: &Value, actor: &str) -> Result<Value> {
+fn mutate(tx: &Transaction<'_>, op: &str, data: &Value, actor_id: &ActorIdentity) -> Result<Value> {
+    let actor = actor_id.block_id.as_str();
     if op == "init" {
         ensure!(!active(tx)?, "调度台已启用，拒绝覆盖");
         scope::Scope::load()?.verify_actor(actor)?;
@@ -484,17 +689,17 @@ fn mutate(tx: &Transaction<'_>, op: &str, data: &Value, actor: &str) -> Result<V
     if op == "switch" || op == "cancel" {
         let name = required(data, "name")?;
         let old = seat(tx, actor)?;
-        if let Some((_, sid, _)) = &old {
-            scope::Scope::load()?.verify(&crate::rex_client::RexClient::new(), sid, actor)?;
+        if let Some((_, sid, _, role_host)) = &old {
+            scope::Scope::load()?.verify(&RexClient::with_host(Some(role_host)), sid, actor)?;
         }
         ensure!(
             installer(tx, actor)?
-                || old.is_some_and(|(r, _, _)| r == lead(tx).unwrap_or_default()
-                    && (name == r || check_actor(tx, actor, true).is_ok())),
+                || old.is_some_and(|(r, _, _, _)| r == lead(tx).unwrap_or_default()
+                    && (name == r || check_actor(tx, actor_id, true).is_ok())),
             "交接需原调度台或实施者核准"
         );
     } else if op != "ready" {
-        check_actor(tx, actor, admin)?;
+        check_actor(tx, actor_id, admin)?;
     }
     match op {
         "register" => register(tx, data, false),
@@ -558,7 +763,8 @@ fn mutate(tx: &Transaction<'_>, op: &str, data: &Value, actor: &str) -> Result<V
     }
 }
 
-fn write(store: &mut HubStore, op: &str, data: &Value, actor: &str) -> Result<Value> {
+fn write(store: &mut HubStore, op: &str, data: &Value, actor_id: &ActorIdentity) -> Result<Value> {
+    let actor = actor_id.block_id.as_str();
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -584,7 +790,7 @@ fn write(store: &mut HubStore, op: &str, data: &Value, actor: &str) -> Result<Va
             return Ok(res);
         }
     }
-    let mut answer = mutate(&tx, op, data, actor)?;
+    let mut answer = mutate(&tx, op, data, actor_id)?;
     let subject = answer["task_id"]
         .as_str()
         .or_else(|| data["name"].as_str())
@@ -626,6 +832,16 @@ impl HubService {
 
     pub fn desk(&self, op: &str, data: Value, preview: bool) -> Result<Value> {
         ensure!(data.is_object(), "参数必须为 JSON 对象");
+        if let Some(remote) = self.remote_client() {
+            return remote.post(
+                "/api/v1/desk",
+                &json!({
+                    "action": op,
+                    "data": data,
+                    "preview": preview,
+                }),
+            );
+        }
         if op == "rebind" {
             return reseat::rebind(self, &data, preview);
         }
@@ -701,19 +917,20 @@ impl HubService {
             }
             return Ok(json!({"allow":allow}));
         }
-        let actor = who()?;
+        let actor_id = who_identity()?;
         if matches!(op, "who" | "board" | "roles" | "snapshot" | "log") {
             if !self.db_path().exists() {
                 return Ok(json!({"enabled":false}));
             }
             let mut db = HubStore::read_only(self.db_path())?;
             let tx = db.conn_mut().transaction()?;
-            return read_view(&tx, &actor, op, &data);
+            return read_view(&tx, &actor_id, op, &data);
         }
         if matches!(op, "init" | "register" | "prepare") {
             let target = required(&data, "target")?;
+            let target_rex = self.rex_client().for_host(data["host"].as_str());
             let block = delivery::resolve_target_block(
-                self.rex_client(),
+                &target_rex,
                 target,
                 data["session"].as_str(),
             )?
@@ -726,6 +943,9 @@ impl HubService {
             );
             data["session_id"] = block.session_id.into();
             data["block_id"] = block.block_id.into();
+            if data.get("host").and_then(|v| v.as_str()).is_none() {
+                data["host"] = target_rex.host_name().into();
+            }
         }
         if preview {
             let mut memory = HubStore::open_in_memory()?;
@@ -734,8 +954,8 @@ impl HubService {
                 rusqlite::backup::Backup::new(source.conn(), memory.conn_mut())?
                     .run_to_completion(256, Duration::from_millis(5), None)?;
             }
-            return Ok(json!({"preview":true,"plan":write(&mut memory,op,&data,&actor)?}));
+            return Ok(json!({"preview":true,"plan":write(&mut memory,op,&data,&actor_id)?}));
         }
-        write(&mut self.open_store()?, op, &data, &actor)
+        write(&mut self.open_store()?, op, &data, &actor_id)
     }
 }

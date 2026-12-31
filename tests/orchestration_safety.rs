@@ -70,6 +70,7 @@ impl Scenario {
             model: None,
             label: None,
             session: Some("session:test".into()),
+            host: None,
             dry_run: false,
         }
     }

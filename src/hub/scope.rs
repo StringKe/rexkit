@@ -153,7 +153,9 @@ impl Scope {
             process_identity(&process) == Some((b.engine, b.pid)),
             "窗格进程身份已变化"
         );
-        if let Some(start) = &b.process_started_at {
+        if !rex.is_remote()
+            && let Some(start) = &b.process_started_at
+        {
             ensure!(
                 started_at(b.pid).as_ref() == Some(start),
                 "窗格进程启动时间不匹配"
@@ -166,11 +168,14 @@ impl Scope {
                 .and_then(|r| selected_session(&r.records, b.engine));
             let matched = match current {
                 Some(current_id) => current_id == *id,
-                None => open_session(b.pid, b.engine, &EngineLogRoots::default()).is_some_and(
-                    |(active, path)| {
-                        active == *id && b.session_file.as_ref().is_none_or(|p| p == &path)
-                    },
-                ),
+                None if !rex.is_remote() => {
+                    open_session(b.pid, b.engine, &EngineLogRoots::default()).is_some_and(
+                        |(active, path)| {
+                            active == *id && b.session_file.as_ref().is_none_or(|p| p == &path)
+                        },
+                    )
+                }
+                None => false,
             };
             ensure!(matched, "无法核实窗格的当前引擎会话");
         }

@@ -625,6 +625,7 @@ pub fn diff_send_batch(
         let dr = DeliveryResult {
             status,
             target: req.target_agent.clone(),
+            host: rex.host_name().to_string(),
             session_id: None,
             block_id: mr.woken_blocks.first().cloned(),
             label: Some(req.target_agent.clone()),
@@ -645,6 +646,7 @@ pub fn diff_send_batch(
                 target: req.target_agent.clone(),
                 message: prompt.clone(),
                 session: req.session.clone(),
+                host: rex.server().map(ToString::to_string),
                 wait_approval_secs: 0,
                 wait_typing_secs: default_wait_typing_secs(),
                 force: false,

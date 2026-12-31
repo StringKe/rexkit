@@ -112,7 +112,7 @@ fn evidence(
 
 fn free(db: &Connection, seat: &Seat, bid: &str) -> Result<()> {
     ensure!(
-        super::seat(db, bid)?.is_none_or(|(name, _, _)| name == seat.name)
+        super::seat(db, bid)?.is_none_or(|(name, _, _, _)| name == seat.name)
             && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM desk_transfer WHERE target=?1 UNION ALL
                  SELECT 1 FROM orch_dispatches WHERE block_id=?1 AND status='running')",
@@ -240,7 +240,7 @@ pub(super) fn follow_self(svc: &HubService, explicit: bool) -> Result<Option<Val
     }
     let rex = svc.rex_client();
     let current = seat(HubStore::read_only(svc.db_path())?.conn(), &actor)?;
-    if let Some((_, sid, _)) = current
+    if let Some((_, sid, _, _)) = current
         && scope::Scope::load()?.verify(rex, &sid, &actor).is_ok()
     {
         return Ok(None);

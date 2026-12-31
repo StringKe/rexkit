@@ -9,12 +9,12 @@ use rexkit::config::{Config, PreviewMode};
 use rexkit::hub::{
     ApprovalsRequest, ApproveRequest, AskRequest, CheckpointSetRequest, CloseRequest, DenyRequest,
     DiffAnnotateAddRequest, DiffSendBatchRequest, DispatchRequest, FocusRequest, GateCreateRequest,
-    GateResolveRequest, GroupRequest, HistoryResumeRequest, HistorySearchRequest, HubService,
-    InspectDepth, InspectRequest, InterventionsRequest, ListFilter, MailCheckRequest,
+    GateResolveRequest, GroupRequest, HistoryResumeRequest, HistorySearchRequest, HubServerOptions,
+    HubService, InspectDepth, InspectRequest, InterventionsRequest, ListFilter, MailCheckRequest,
     MailSendRequest, PatrolRequest, RegroupRequest, RestartRequest, RunCreateRequest, SendRequest,
     SortTabsRequest, SpawnRequest, TaskCreateRequest, TaskUpdateRequest, UngroupRequest,
     WaitEventsRequest, WorkerDoneRequest, WorkerStartRequest, WorktreeCleanRequest,
-    WorktreeCreateRequest,
+    WorktreeCreateRequest, run_hub_server,
 };
 use rexkit::install::{InstallOptions, UninstallOptions};
 use rexkit::opener::{HitTarget, ResolveContext};
@@ -358,6 +358,9 @@ enum WorkerCommands {
         label: Option<String>,
         #[arg(long, short = 's')]
         session: Option<String>,
+        /// 可选目标 Rex 主机名（如 devbox-nl；缺省为本机 local）
+        #[arg(long)]
+        host: Option<String>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -592,6 +595,8 @@ enum HubCommands {
     Desk {
         #[arg(default_value = "board")]
         action: String,
+        /// 可选位置参数（如 `rexkit hub desk rebind <角色名>`）
+        target: Option<String>,
         /// 操作参数。用 - 从标准输入读 JSON 对象
         #[arg(long, conflicts_with = "file")]
         data: Option<String>,
@@ -740,6 +745,12 @@ enum HubCommands {
         state: Option<String>,
         #[arg(long)]
         exclude_shell: bool,
+        /// 指定要查询的 Rex 主机名（如 devbox-nl；缺省为本机 local）
+        #[arg(long)]
+        host: Option<String>,
+        /// 聚合查询本机及全部已知远端 Rex 主机
+        #[arg(long)]
+        all_hosts: bool,
         #[arg(long)]
         json: bool,
     },
@@ -748,6 +759,9 @@ enum HubCommands {
         target: String,
         #[arg(long, short = 's')]
         session: Option<String>,
+        /// 指定目标所在的 Rex 主机名（如 devbox-nl）
+        #[arg(long)]
+        host: Option<String>,
         #[arg(long, value_enum, default_value_t = CliInspectDepth::Summary)]
         depth: CliInspectDepth,
         #[arg(long)]
@@ -806,6 +820,12 @@ enum HubCommands {
     Patrol {
         #[arg(long, short = 's')]
         session: Option<String>,
+        /// 指定要巡视的 Rex 主机名（如 devbox-nl）
+        #[arg(long)]
+        host: Option<String>,
+        /// 聚合巡视本机及全部已知远端 Rex 主机
+        #[arg(long)]
+        all_hosts: bool,
         #[arg(long, default_value = "patrol")]
         consumer: String,
         #[arg(long)]
@@ -836,6 +856,9 @@ enum HubCommands {
         message: String,
         #[arg(long, short = 's')]
         session: Option<String>,
+        /// 指定目标所在的 Rex 主机名（如 devbox-nl；未传时按角色/缓存自动路由）
+        #[arg(long)]
+        host: Option<String>,
         #[arg(long, default_value_t = 0)]
         wait_approval: u64,
         /// 目标输入框有用户未提交草稿时最多礼貌等待秒数（默认 15s）
@@ -859,6 +882,9 @@ enum HubCommands {
         from: Option<String>,
         #[arg(long, short = 's')]
         session: Option<String>,
+        /// 指定目标所在的 Rex 主机名（如 devbox-nl；未传时按角色/缓存自动路由）
+        #[arg(long)]
+        host: Option<String>,
         #[arg(long)]
         swarm: bool,
         #[arg(long)]
@@ -880,6 +906,9 @@ enum HubCommands {
         engine: String,
         #[arg(long, short = 's')]
         session: Option<String>,
+        /// 指定启动对话的 Rex 主机名（如 devbox-nl）
+        #[arg(long)]
+        host: Option<String>,
         #[arg(long)]
         prompt: Option<String>,
         #[arg(long)]
@@ -976,8 +1005,33 @@ enum HubCommands {
         target: String,
         #[arg(long, short = 's')]
         session: Option<String>,
+        /// 指定目标所在的 Rex 主机名（如 devbox-nl）
+        #[arg(long)]
+        host: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// 列出已知 Rex 主机与能力标签，或为指定主机设置能力标签
+    Hosts {
+        /// 与 --set-caps 配合指定目标主机名
+        #[arg(long)]
+        host: Option<String>,
+        /// 为 --host 设置逗号分隔的能力标签（如 linux-96c,docker）
+        #[arg(long, value_delimiter = ',')]
+        set_caps: Option<Vec<String>>,
+        /// 可选主机备注
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 启动本机权威 Hub HTTP/JSON 服务（仅绑定 localhost，配合 `tailscale serve --bg --https=7298`）
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7298")]
+        listen: String,
+        /// 可选：允许访问的 Tailscale-User-Login 白名单（逗号分隔）
+        #[arg(long, value_delimiter = ',')]
+        allow_login: Vec<String>,
     },
     /// 打开实时四态分诊对话态势看板（默认 Rex 内嵌分屏，支持 --mode split|float|window）
     Dashboard {
@@ -1661,6 +1715,30 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             let svc = HubService::new(daemon_cfg)?;
             return svc.run_daemon();
         }
+        HubCommands::Serve {
+            listen,
+            allow_login,
+        } => {
+            let svc = HubService::new_local(cfg)?;
+            let mut allowed_logins = allow_login;
+            if allowed_logins.is_empty()
+                && let Ok(env_logins) = std::env::var("REXKIT_HUB_ALLOWED_LOGINS")
+            {
+                allowed_logins = env_logins
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            }
+            return run_hub_server(
+                svc,
+                HubServerOptions {
+                    listen,
+                    allowed_logins,
+                },
+            );
+        }
         HubCommands::Scope { action, preview } => {
             let report = if action == "repair" {
                 rexkit::hub::scope_file::repair(preview)?
@@ -1692,9 +1770,9 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
     let svc = HubService::new(cfg)?;
     match action {
         HubCommands::Scope { .. } | HubCommands::Trust { .. } => unreachable!(),
-        HubCommands::Desk {action,data,file,preview,json:as_json} => {
+        HubCommands::Desk {action,target,data,file,preview,json:as_json} => {
             if action=="screen" {
-                anyhow::ensure!(!preview && !as_json && data.is_none() && file.is_none(),"screen 仅用于交互界面");
+                anyhow::ensure!(!preview && !as_json && data.is_none() && file.is_none() && target.is_none(),"screen 仅用于交互界面");
                 return svc.desk_screen();
             }
             let payload = match (data.as_deref(), file) {
@@ -1703,7 +1781,14 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 (Some(s),_) => s.to_owned(),
                 _ => "{}".to_owned(),
             };
-            let result = svc.desk(&action,serde_json::from_str(&payload)?,preview)?;
+            let mut val: Value = serde_json::from_str(&payload)?;
+            if let Some(pos_target) = target
+                && let Some(obj) = val.as_object_mut()
+                && !obj.contains_key("name")
+            {
+                obj.insert("name".to_string(), Value::String(pos_target));
+            }
+            let result = svc.desk(&action, val, preview)?;
             if !as_json && action=="board" && result["enabled"]==true {
                 print!("{}",rexkit::hub::desk::render_board(&result));
             } else {
@@ -1793,6 +1878,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 model,
                 label,
                 session,
+                host,
                 dry_run,
                 json: as_json,
             } => {
@@ -1805,6 +1891,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                     model,
                     label,
                     session,
+                    host,
                     dry_run,
                 })?;
                 if as_json {
@@ -2146,6 +2233,8 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             engine,
             state,
             exclude_shell,
+            host,
+            all_hosts,
             json: as_json,
         } => {
             let resp = svc.list(ListFilter {
@@ -2153,17 +2242,20 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 engine,
                 state,
                 include_shell: !exclude_shell,
+                host,
+                all_hosts,
             })?;
             if as_json {
                 print_json(&resp)?;
             } else {
                 println!(
-                    "{:<11} {:<26} {:<9} {:<16} {}",
-                    "TRIAGE", "LABEL", "ENGINE", "STATE", "CWD"
+                    "{:<14} {:<11} {:<26} {:<9} {:<16} {}",
+                    "HOST", "TRIAGE", "LABEL", "ENGINE", "STATE", "CWD"
                 );
                 for c in &resp.conversations {
                     println!(
-                        "{:<11} {:<26} {:<9} {:<16} {}",
+                        "{:<14} {:<11} {:<26} {:<9} {:<16} {}",
+                        c.host,
                         c.triage.as_str(),
                         c.label,
                         c.engine,
@@ -2176,6 +2268,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
         HubCommands::Inspect {
             target,
             session,
+            host,
             depth,
             turns,
             json: _,
@@ -2183,6 +2276,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             let resp = svc.inspect(InspectRequest {
                 target,
                 session,
+                host,
                 depth: depth.into(),
                 turns,
             })?;
@@ -2239,6 +2333,8 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
         }
         HubCommands::Patrol {
             session,
+            host,
+            all_hosts,
             consumer,
             advance,
             auto_approve,
@@ -2246,6 +2342,8 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
         } => {
             let resp = svc.patrol(PatrolRequest {
                 session,
+                host,
+                all_hosts,
                 consumer,
                 advance_cursor: advance,
                 auto_approve,
@@ -2273,6 +2371,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             target,
             message,
             session,
+            host,
             wait_approval,
             wait_typing,
             force,
@@ -2283,6 +2382,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 target,
                 message,
                 session,
+                host,
                 wait_approval_secs: wait_approval,
                 wait_typing_secs: wait_typing,
                 force,
@@ -2296,6 +2396,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             task,
             from,
             session,
+            host,
             swarm,
             reply_file,
             wait_approval,
@@ -2308,6 +2409,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 task,
                 from_label: from,
                 session,
+                host,
                 swarm,
                 reply_file,
                 wait_approval_secs: wait_approval,
@@ -2320,6 +2422,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
             cwd,
             engine,
             session,
+            host,
             prompt,
             task_file,
             focus,
@@ -2331,6 +2434,7 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
                 cwd,
                 engine,
                 session,
+                host,
                 prompt,
                 task_file,
                 focus,
@@ -2432,12 +2536,59 @@ fn run_hub_command(action: HubCommands, cfg: Config) -> Result<()> {
         HubCommands::Focus {
             target,
             session,
+            host,
             json: _,
         } => {
-            let resp = svc.focus(FocusRequest { target, session })?;
+            let resp = svc.focus(FocusRequest {
+                target,
+                session,
+                host,
+            })?;
             print_json(&resp)?;
         }
-        HubCommands::Dashboard { .. } | HubCommands::Diff { .. } | HubCommands::Daemon { .. } => {
+        HubCommands::Hosts {
+            host,
+            set_caps,
+            notes,
+            json: as_json,
+        } => {
+            if let Some(caps) = set_caps {
+                let target_host = host.ok_or_else(|| anyhow!("使用 --set-caps 时必须指定 --host"))?;
+                let rec = svc.set_host_capabilities(&target_host, &caps, notes.as_deref())?;
+                print_json(&rec)?;
+            } else {
+                let hosts = svc.list_hosts()?;
+                if as_json {
+                    print_json(&hosts)?;
+                } else {
+                    println!(
+                        "{:<24} {:<8} {:<24} {}",
+                        "HOST", "LOCAL", "CAPABILITIES", "ENDPOINTS"
+                    );
+                    for h in &hosts {
+                        println!(
+                            "{:<24} {:<8} {:<24} {}",
+                            h.label,
+                            if h.is_local { "yes" } else { "no" },
+                            if h.capabilities.is_empty() {
+                                "-".to_string()
+                            } else {
+                                h.capabilities.join(",")
+                            },
+                            if h.endpoints.is_empty() {
+                                "-".to_string()
+                            } else {
+                                h.endpoints.join(",")
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        HubCommands::Dashboard { .. }
+        | HubCommands::Diff { .. }
+        | HubCommands::Daemon { .. }
+        | HubCommands::Serve { .. } => {
             unreachable!()
         }
     }

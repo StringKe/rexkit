@@ -22,6 +22,7 @@ use tempfile::TempDir;
 
 fn sample_summary(block_id: &str, label: &str, engine: Engine, state: ConversationState) -> ConversationSummary {
     let mut s = ConversationSummary {
+        host: "local".to_string(),
         session_id: "session:demo".to_string(),
         session_label: "demo".to_string(),
         window_id: "window:1".to_string(),
@@ -547,6 +548,7 @@ fn dispatch_prompt_and_inline_task_persistence() {
     let req = DispatchRequest {
         target: "dev-agy".to_string(),
         session: None,
+        host: None,
         task_file: None,
         task: Some("# Task\nFix parser edge case".to_string()),
         reply_file: None,
@@ -576,6 +578,7 @@ fn dispatch_prompt_and_inline_task_persistence() {
 fn target_resolution_and_layout_helpers() {
     let blocks = vec![
         FlatBlock {
+            host: "local".to_string(),
             session_id: "session:1".to_string(),
             session_label: "main".to_string(),
             window_id: "window:1".to_string(),
@@ -587,6 +590,7 @@ fn target_resolution_and_layout_helpers() {
             is_focused: true,
         },
         FlatBlock {
+            host: "local".to_string(),
             session_id: "session:1".to_string(),
             session_label: "main".to_string(),
             window_id: "window:1".to_string(),
@@ -802,6 +806,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
             model: None,
             label: None,
             session: None,
+            host: None,
             dry_run: true,
         })
         .is_err()
@@ -818,6 +823,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
             model: None,
             label: Some("t1-worker".to_string()),
             session: None,
+            host: None,
             dry_run: false,
         })
         .unwrap();
@@ -932,6 +938,7 @@ fn orca_dag_dispatch_authority_gate_conflict_and_archive_read() {
             model: None,
             label: None,
             session: None,
+            host: None,
             dry_run: false,
         })
         .unwrap();
@@ -1459,6 +1466,7 @@ fn idempotent_migration_coordinator_binding_and_non_fatal_wake() {
             model: None,
             label: None,
             session: None,
+            host: None,
             dry_run: false,
         })
         .unwrap();
