@@ -86,6 +86,10 @@ local function build_env(opts)
     env.REXKIT_OPENER_MARKDOWN = tostring(opener.markdown)
     has_any = true
   end
+  if opener.editor_reuse_window ~= nil then
+    env.REXKIT_OPENER_EDITOR_REUSE_WINDOW = tostring(opener.editor_reuse_window)
+    has_any = true
+  end
   if not has_any then
     return nil
   end

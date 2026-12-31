@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,7 @@ pub struct Config {
     pub opener: OpenerConfig,
     pub companion: CompanionConfig,
     pub preview: PreviewConfig,
+    pub remote: RemoteConfig,
     pub hub: HubConfig,
 }
 
@@ -24,6 +26,17 @@ pub struct OpenerConfig {
     pub editor_app: Option<String>,
     pub editor_args: Option<Vec<String>>,
     pub editor_dir_args: Option<Vec<String>>,
+    pub editor_reuse_window: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteConfig {
+    pub enabled: bool,
+    pub cache_dir: Option<String>,
+    /// Map of SSH host alias -> remote path prefixes (e.g. `"{ devbox-nl = ["/data"] }"`).
+    /// Used as a fallback when the current Rex pane is not in an automatically detected SSH session.
+    pub remote_hosts: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +184,7 @@ impl Default for Config {
             opener: OpenerConfig::default(),
             companion: CompanionConfig::default(),
             preview: PreviewConfig::default(),
+            remote: RemoteConfig::default(),
             hub: HubConfig::default(),
         }
     }
@@ -188,6 +202,17 @@ impl Default for OpenerConfig {
             editor_app: None,
             editor_args: None,
             editor_dir_args: None,
+            editor_reuse_window: true,
+        }
+    }
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cache_dir: None,
+            remote_hosts: HashMap::new(),
         }
     }
 }
@@ -323,6 +348,11 @@ impl Config {
                 self.opener.editor_app = Some(trimmed.to_string());
             }
         }
+        if let Ok(v) = std::env::var("REXKIT_OPENER_EDITOR_REUSE_WINDOW")
+            && let Some(b) = parse_env_bool(&v)
+        {
+            self.opener.editor_reuse_window = b;
+        }
         if let Ok(v) = std::env::var("REXKIT_OPENER_MARKDOWN") {
             match v.trim().to_ascii_lowercase().as_str() {
                 "preview" => self.opener.markdown_action = MarkdownAction::Preview,
@@ -441,6 +471,31 @@ editor_dir_args = ["{path}"]
         assert_eq!(
             cfg.opener.editor_dir_args.as_deref(),
             Some(&["{path}".to_string()][..])
+        );
+
+        let cfg2: Config = toml::from_str(
+            r#"
+[opener]
+editor_reuse_window = false
+
+[remote]
+enabled = true
+cache_dir = "/tmp/custom-rexkit-remote"
+
+[remote.remote_hosts]
+"devbox-nl" = ["/data", "/opt"]
+"#,
+        )
+        .expect("parse remote config");
+        assert!(!cfg2.opener.editor_reuse_window);
+        assert!(cfg2.remote.enabled);
+        assert_eq!(
+            cfg2.remote.cache_dir.as_deref(),
+            Some("/tmp/custom-rexkit-remote")
+        );
+        assert_eq!(
+            cfg2.remote.remote_hosts.get("devbox-nl").map(Vec::as_slice),
+            Some(&["/data".to_string(), "/opt".to_string()][..])
         );
 
         assert_eq!(EditorKind::parse("vscode"), EditorKind::Code);

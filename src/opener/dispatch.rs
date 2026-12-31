@@ -7,8 +7,9 @@ use anyhow::{Context, Result};
 use crate::config::{Config, DefaultAction, EditorKind, FolderAction, MarkdownAction, PreviewMode};
 use crate::rex_client::RexClient;
 
+use super::remote;
 use super::resolve::is_executable_binary;
-use super::{DispatchOutcome, ResolvedTarget, TargetKind};
+use super::{DispatchOutcome, MissingPathTarget, ResolvedTarget, TargetKind};
 
 fn preview_mode_label(mode: PreviewMode) -> &'static str {
     match mode {
@@ -165,13 +166,355 @@ pub fn plan_dispatch_in_context(
             target: target.path.display().to_string(),
             detail: Some(format!("open -R {}", target.path.display())),
         },
-        TargetKind::Code | TargetKind::File => plan_editor_dispatch(target, &target_str, cfg),
+        TargetKind::Code => plan_editor_dispatch(target, &target_str, cfg),
+        TargetKind::File => DispatchOutcome {
+            action: "open".to_string(),
+            target: target.path.display().to_string(),
+            detail: Some(format!("open {}", target.path.display())),
+        },
         TargetKind::Image | TargetKind::Pdf => DispatchOutcome {
             action: "open".to_string(),
             target: target.path.display().to_string(),
             detail: Some(format!("open {}", target.path.display())),
         },
     }
+}
+
+#[derive(Debug, Clone)]
+enum RemoteExecPlan {
+    RemoteEditor {
+        editor: EditorKind,
+        args: Vec<String>,
+    },
+    LocalOpen,
+    LocalPreview {
+        anchor: Option<String>,
+    },
+    LocalEditor {
+        target: ResolvedTarget,
+    },
+}
+
+fn remote_pull_detail(host: &str, remote_path: &str, cfg: &Config) -> String {
+    let cached = remote::cache_path_for(host, remote_path, cfg)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| format!("<cache>/{host}{remote_path}"));
+    format!("pull {host}:{remote_path} -> {cached}")
+}
+
+fn build_remote_editor_plan(
+    host: &str,
+    remote_path: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+    loc: &str,
+    cfg: &Config,
+) -> (DispatchOutcome, RemoteExecPlan) {
+    let editor = &cfg.opener.editor;
+    let cli = editor_cli_label(editor, cfg);
+
+    if editor == &cfg.opener.editor
+        && let Some(tpl) = cfg.opener.editor_args.as_ref()
+    {
+        let args = remote::render_remote_editor_args(tpl, host, remote_path, line, column, loc);
+        let detail = format!("{cli} {}", args.join(" "));
+        return (
+            DispatchOutcome {
+                action: editor_action_name(editor),
+                target: loc.to_string(),
+                detail: Some(detail),
+            },
+            RemoteExecPlan::RemoteEditor {
+                editor: editor.clone(),
+                args,
+            },
+        );
+    }
+
+    if let Some(args) = remote::default_remote_editor_args(
+        editor,
+        host,
+        loc,
+        cfg.opener.editor_reuse_window,
+    ) {
+        let detail = format!("{cli} {}", args.join(" "));
+        return (
+            DispatchOutcome {
+                action: editor_action_name(editor),
+                target: loc.to_string(),
+                detail: Some(detail),
+            },
+            RemoteExecPlan::RemoteEditor {
+                editor: editor.clone(),
+                args,
+            },
+        );
+    }
+
+    // No Remote-SSH protocol: pull to local cache and open in the local editor as fallback.
+    let cached_path = remote::cache_path_for(host, remote_path, cfg)
+        .unwrap_or_else(|| PathBuf::from(remote_path));
+    let cached_loc = format_path_line_col(&cached_path, line, column);
+    let target = ResolvedTarget {
+        raw: remote_path.to_string(),
+        path: cached_path,
+        kind: TargetKind::Code,
+        line,
+        column,
+        anchor: None,
+        display: cached_loc.clone(),
+        span_utf16: None,
+    };
+    let args = default_editor_file_args(editor, &cached_loc, cfg.opener.editor_reuse_window);
+    let detail = format!("{cli} {}", args.join(" "));
+    (
+        DispatchOutcome {
+            action: editor_action_name(editor),
+            target: cached_loc,
+            detail: Some(detail),
+        },
+        RemoteExecPlan::LocalEditor { target },
+    )
+}
+
+fn build_remote_plan(
+    host: &str,
+    remote_path: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+    anchor: Option<String>,
+    alt: bool,
+    cfg: &Config,
+    session_id: Option<&str>,
+    block_id: Option<&str>,
+) -> (DispatchOutcome, RemoteExecPlan) {
+    let loc = remote::format_remote_loc(remote_path, line, column);
+    let kind = remote::classify_remote_path(remote_path);
+    let open_pull = || {
+        (
+            DispatchOutcome {
+                action: "open".to_string(),
+                target: remote_path.to_string(),
+                detail: Some(format!(
+                    "open {} ({})",
+                    remote::cache_path_for(host, remote_path, cfg)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| remote_path.to_string()),
+                    remote_pull_detail(host, remote_path, cfg)
+                )),
+            },
+            RemoteExecPlan::LocalOpen,
+        )
+    };
+
+    match kind {
+        TargetKind::Markdown => match effective_markdown_action(alt, cfg) {
+            MarkdownAction::Preview => {
+                let mut parts = vec![
+                    format!("mode={}", preview_mode_label(cfg.preview.mode)),
+                    format!("remote={host}"),
+                ];
+                if let Some(ref a) = anchor {
+                    parts.push(format!("anchor=#{a}"));
+                }
+                if let Some(sid) = session_id {
+                    parts.push(format!("session={sid}"));
+                }
+                if let Some(bid) = block_id {
+                    parts.push(format!("block={bid}"));
+                }
+                (
+                    DispatchOutcome {
+                        action: "preview_markdown".to_string(),
+                        target: remote_path.to_string(),
+                        detail: Some(parts.join(", ")),
+                    },
+                    RemoteExecPlan::LocalPreview { anchor },
+                )
+            }
+            MarkdownAction::Editor => {
+                build_remote_editor_plan(host, remote_path, line, column, &loc, cfg)
+            }
+            MarkdownAction::Open => open_pull(),
+        },
+        TargetKind::Code => {
+            if cfg.opener.editor == EditorKind::Open {
+                open_pull()
+            } else {
+                build_remote_editor_plan(host, remote_path, line, column, &loc, cfg)
+            }
+        }
+        TargetKind::Image | TargetKind::Pdf | TargetKind::File | TargetKind::Directory => {
+            open_pull()
+        }
+    }
+}
+
+/// Plans a remote dispatch without performing network or filesystem side effects.
+pub fn plan_remote_dispatch(
+    host: &str,
+    remote_path: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+    alt: bool,
+    cfg: &Config,
+    session_id: Option<&str>,
+    block_id: Option<&str>,
+) -> DispatchOutcome {
+    build_remote_plan(
+        host,
+        remote_path,
+        line,
+        column,
+        None,
+        alt,
+        cfg,
+        session_id,
+        block_id,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_remote_internal(
+    host: &str,
+    remote_path: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+    anchor: Option<String>,
+    alt: bool,
+    cfg: &Config,
+    session_id: Option<&str>,
+    block_id: Option<&str>,
+    dry_run: bool,
+) -> Result<DispatchOutcome> {
+    let (mut outcome, plan) = build_remote_plan(
+        host,
+        remote_path,
+        line,
+        column,
+        anchor,
+        alt,
+        cfg,
+        session_id,
+        block_id,
+    );
+    if dry_run {
+        return Ok(outcome);
+    }
+
+    match plan {
+        RemoteExecPlan::RemoteEditor { editor, args } => {
+            let override_bin = if editor == cfg.opener.editor {
+                cfg.opener.editor_bin.as_deref()
+            } else {
+                None
+            };
+            let bin = resolve_editor_cli(&editor, override_bin).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "failed to resolve editor CLI for remote open: {}",
+                    editor.as_str()
+                )
+            })?;
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            spawn_detached(&bin, &arg_refs)?;
+        }
+        RemoteExecPlan::LocalOpen => {
+            let cached = remote::pull_remote_file(host, remote_path, cfg)?;
+            spawn_open(&cached)?;
+        }
+        RemoteExecPlan::LocalPreview { anchor } => {
+            let cached = remote::pull_remote_file(host, remote_path, cfg)?;
+            let opts = crate::preview::PreviewOpenOptions {
+                mode: None,
+                session_id: session_id.map(ToOwned::to_owned),
+                block_id: block_id.map(ToOwned::to_owned),
+                ..Default::default()
+            };
+            let res = crate::preview::open_markdown_file_with_opts(
+                &cached,
+                anchor.as_deref(),
+                opts,
+                cfg,
+            )?;
+            outcome.detail = res.message.or(Some(format!(
+                "remote={host}, mode={}, tab_id={}",
+                res.mode, res.tab_id
+            )));
+        }
+        RemoteExecPlan::LocalEditor { target } => {
+            let _ = remote::pull_remote_file(host, remote_path, cfg)?;
+            spawn_editor_file(&target, cfg)?;
+        }
+    }
+    Ok(outcome)
+}
+
+/// Dispatches a target located on a remote SSH host (Remote-SSH for code/editors, local cache pull
+/// + system open / native preview for non-code files and Markdown preview).
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_remote_in_context(
+    host: &str,
+    remote_path: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+    alt: bool,
+    cfg: &Config,
+    session_id: Option<&str>,
+    block_id: Option<&str>,
+    dry_run: bool,
+) -> Result<DispatchOutcome> {
+    dispatch_remote_internal(
+        host,
+        remote_path,
+        line,
+        column,
+        None,
+        alt,
+        cfg,
+        session_id,
+        block_id,
+        dry_run,
+    )
+}
+
+/// When `missing` is a remote absolute path inside an SSH session (or matched by configured
+/// `remote.remote_hosts` prefixes), dispatch it to Remote-SSH or local cache pull. Returns
+/// `Ok(None)` when the target is not a remote context, so callers fall back to existing behavior.
+pub fn dispatch_missing_path_in_context(
+    missing: &MissingPathTarget,
+    alt: bool,
+    cfg: &Config,
+    session_id: Option<&str>,
+    block_id: Option<&str>,
+    dry_run: bool,
+) -> Result<Option<DispatchOutcome>> {
+    if !cfg.remote.enabled {
+        return Ok(None);
+    }
+    let Some((remote_path, loc, _kind)) = remote::remote_location_from_missing(missing) else {
+        return Ok(None);
+    };
+    let proc = match (session_id, block_id) {
+        (Some(sid), Some(bid)) => RexClient::new().terminal_process(sid, bid).ok(),
+        _ => None,
+    };
+    let Some(host) = remote::detect_remote_host(proc.as_ref(), &remote_path, cfg) else {
+        return Ok(None);
+    };
+    let outcome = dispatch_remote_internal(
+        &host,
+        &remote_path,
+        loc.line,
+        loc.column,
+        loc.anchor,
+        alt,
+        cfg,
+        session_id,
+        block_id,
+        dry_run,
+    )?;
+    Ok(Some(outcome))
 }
 
 fn render_file_args(template: &[String], target: &ResolvedTarget, loc: &str) -> Vec<String> {
@@ -214,12 +557,18 @@ fn render_dir_args(template: &[String], dir: &Path) -> Vec<String> {
     out
 }
 
-fn default_editor_file_args(editor: &EditorKind, loc: &str) -> Vec<String> {
+fn default_editor_file_args(editor: &EditorKind, loc: &str, reuse_window: bool) -> Vec<String> {
     match editor {
         EditorKind::Cursor
         | EditorKind::Code
         | EditorKind::Windsurf
-        | EditorKind::Antigravity => vec!["-g".to_string(), loc.to_string()],
+        | EditorKind::Antigravity => {
+            if reuse_window {
+                vec!["-r".to_string(), "-g".to_string(), loc.to_string()]
+            } else {
+                vec!["-g".to_string(), loc.to_string()]
+            }
+        }
         EditorKind::Zed | EditorKind::Subl | EditorKind::Custom(_) => vec![loc.to_string()],
         EditorKind::Open => vec![],
     }
@@ -236,7 +585,7 @@ fn effective_editor_file_args(
             return render_file_args(tpl, target, loc);
         }
     }
-    default_editor_file_args(editor, loc)
+    default_editor_file_args(editor, loc, cfg.opener.editor_reuse_window)
 }
 
 fn effective_editor_dir_args(editor: &EditorKind, dir: &Path, cfg: &Config) -> Vec<String> {
@@ -442,8 +791,11 @@ pub fn dispatch_target_in_context(
         TargetKind::File if is_executable_binary(&target.path) => {
             spawn_reveal_in_finder(&target.path)?;
         }
-        TargetKind::Code | TargetKind::File => {
+        TargetKind::Code => {
             spawn_editor_file(target, cfg)?;
+        }
+        TargetKind::File => {
+            spawn_open(&target.path)?;
         }
         TargetKind::Image | TargetKind::Pdf => {
             spawn_open(&target.path)?;

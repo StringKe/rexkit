@@ -290,6 +290,47 @@ pub fn is_executable_binary(path: &Path) -> bool {
     }
 }
 
+/// Returns true if `path` is a plain-text file (extension-based allowlist, or extensionless
+/// content that looks like UTF-8 text without NUL bytes). Used so unknown non-text files
+/// (`.xlsx`, `.docx`, archives, media, …) go to the system default `open` handler while code
+/// and plain text still open in the configured editor.
+pub fn is_plain_text_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if let Some(ext) = ext.as_deref() {
+        return matches!(
+            ext,
+            "txt" | "text" | "log" | "csv" | "tsv" | "rst" | "adoc" | "org" | "nfo" | "srt"
+        );
+    }
+
+    // Extensionless files (e.g. `README`, `sss`): sniff the first 8 KiB for NUL bytes / binary.
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; 8192.min(meta.len() as usize)];
+    let n = match file.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    if n == 0 {
+        return true;
+    }
+    let bytes = &buf[..n];
+    if bytes.contains(&0) {
+        return false;
+    }
+    std::str::from_utf8(bytes).is_ok()
+}
+
 /// Classifies an existing filesystem path into a `TargetKind`.
 pub fn classify_path(path: &Path) -> TargetKind {
     if let Ok(meta) = fs::metadata(path) {
@@ -319,7 +360,13 @@ pub fn classify_path(path: &Path) -> TargetKind {
             | "hcl" | "nix" | "cmake" | "gradle" | "groovy" | "ini" | "cfg" | "conf" | "env"
             | "properties" | "vim" | "el" | "lisp" | "scm" | "sol" | "move" | "wgsl"
             | "glsl" | "hlsl" | "tex" | "bib" | "diff" | "patch" | "lock" => TargetKind::Code,
-            _ => TargetKind::File,
+            _ => {
+                if is_plain_text_file(path) {
+                    TargetKind::Code
+                } else {
+                    TargetKind::File
+                }
+            }
         };
     }
 
@@ -345,6 +392,10 @@ pub fn classify_path(path: &Path) -> TargetKind {
         ) {
             return TargetKind::Code;
         }
+    }
+
+    if is_plain_text_file(path) {
+        return TargetKind::Code;
     }
 
     TargetKind::File

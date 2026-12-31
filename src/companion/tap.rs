@@ -100,7 +100,7 @@ fn action_label_for_target(target: &ResolvedTarget, alt: bool, cfg: &Config) -> 
             if crate::opener::is_executable_binary(&target.path) {
                 "在 Finder 显示".to_string()
             } else {
-                editor_display_label(&cfg.opener.editor, cfg)
+                "打开".to_string()
             }
         }
         TargetKind::Image | TargetKind::Pdf => "预览".to_string(),
@@ -496,26 +496,48 @@ mod macos {
                             }
                         }
                         HitTarget::MissingPath(missing) => {
-                            if let Some(ancestor_target) = missing_path_to_ancestor_target(&missing) {
-                                if let Err(err) = crate::opener::dispatch_target_in_context(
-                                    &ancestor_target,
-                                    job.alt,
-                                    &cfg,
-                                    job.session_id.as_deref(),
-                                    job.block_id.as_deref(),
-                                    false,
-                                ) {
+                            let remote_outcome = crate::opener::dispatch_missing_path_in_context(
+                                &missing,
+                                job.alt,
+                                &cfg,
+                                job.session_id.as_deref(),
+                                job.block_id.as_deref(),
+                                false,
+                            );
+                            match remote_outcome {
+                                Ok(Some(_)) => {}
+                                Err(err) => {
                                     tracing::warn!(
-                                        path = %ancestor_target.path.display(),
+                                        path = %missing.candidate_path.display(),
                                         error = %err,
-                                        "companion failed to open ancestor directory for missing path"
+                                        "companion failed to dispatch remote missing path"
                                     );
                                 }
-                            } else {
-                                tracing::debug!(
-                                    path = %missing.candidate_path.display(),
-                                    "missing path has no existing local ancestor; ignoring click"
-                                );
+                                Ok(None) => {
+                                    if let Some(ancestor_target) =
+                                        missing_path_to_ancestor_target(&missing)
+                                    {
+                                        if let Err(err) = crate::opener::dispatch_target_in_context(
+                                            &ancestor_target,
+                                            job.alt,
+                                            &cfg,
+                                            job.session_id.as_deref(),
+                                            job.block_id.as_deref(),
+                                            false,
+                                        ) {
+                                            tracing::warn!(
+                                                path = %ancestor_target.path.display(),
+                                                error = %err,
+                                                "companion failed to open ancestor directory for missing path"
+                                            );
+                                        }
+                                    } else {
+                                        tracing::debug!(
+                                            path = %missing.candidate_path.display(),
+                                            "missing path has no existing local ancestor; ignoring click"
+                                        );
+                                    }
+                                }
                             }
                         }
                         HitTarget::Mermaid { code, title, .. } => {

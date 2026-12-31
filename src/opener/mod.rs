@@ -1,5 +1,6 @@
 pub mod dispatch;
 pub mod extract;
+pub mod remote;
 pub mod resolve;
 pub mod utf16;
 
@@ -10,15 +11,18 @@ use serde::{Deserialize, Serialize};
 use crate::rex_client::{find_git_root, BlockPathContext};
 
 pub use dispatch::{
-    dispatch_target, dispatch_target_in_context, editor_display_label, effective_folder_action,
-    effective_markdown_action, plan_dispatch, plan_dispatch_in_context, resolve_editor_cli,
+    dispatch_missing_path_in_context, dispatch_remote_in_context, dispatch_target,
+    dispatch_target_in_context, editor_display_label, effective_folder_action,
+    effective_markdown_action, plan_dispatch, plan_dispatch_in_context, plan_remote_dispatch,
+    resolve_editor_cli,
 };
 pub use extract::{
-    detect_at_utf16, detect_at_utf16_with_missing, extract_mermaid_blocks, resolve_input,
-    scan_paths,
+    detect_at_utf16, detect_at_utf16_with_missing, extract_mermaid_blocks,
+    resolve_missing_absolute_input, resolve_input, scan_paths,
 };
 pub use resolve::{
-    classify_path, is_executable_binary, normalize_path, parse_location_suffix, resolve_candidate,
+    classify_path, is_executable_binary, is_plain_text_file, normalize_path,
+    parse_location_suffix, resolve_candidate,
 };
 pub use utf16::{byte_span_to_utf16_span, byte_to_utf16_offset, utf16_len, utf16_to_byte_offset};
 

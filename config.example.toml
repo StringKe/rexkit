@@ -23,6 +23,19 @@ markdown_action = "preview"
 # editor_args = ["--line", "{line}", "--column", "{col}", "{path}"]
 # 自定义打开目录时的 CLI 参数模板，支持占位符 {path}
 # editor_dir_args = ["{path}"]
+# VS Code / Cursor / Windsurf / Antigravity 打开单文件时是否加 -r 复用已有窗口（默认 true）
+# 设为 false 退回仅 `-g <loc>`；若设置了 editor_args 则完全以模板为准
+editor_reuse_window = true
+
+[remote]
+# SSH 会话里 Cmd+Click 远端路径：点击代码/编辑器通过 Remote-SSH 打开并定位行列，
+# 非代码文件（.xlsx/.pdf/图片/办公文档）与 Markdown 预览经本机 SSH ControlMaster 拉取到本地缓存后打开。
+enabled = true
+# 本地临时缓存根目录（默认 /tmp/rexkit-remote/<host>/...，24 小时后自动清理过期文件）
+# cache_dir = "/tmp/rexkit-remote"
+# 无法从 Rex 窗格前台 ssh 进程识别目标主机时的路径前缀映射：host alias -> 远端路径前缀列表
+# [remote.remote_hosts]
+# "devbox-nl" = ["/data"]
 
 [companion]
 # 是否在按住 Cmd 悬停到可点击路径/Mermaid 块时显示高亮下划线与提示条

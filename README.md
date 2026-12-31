@@ -36,7 +36,8 @@
 
 恢复已有会话用 `rexkit hub spawn 标签 --cwd 目录 --resume 会话ID`。直接用 `rex window new` 启动时，先执行 `rexkit hub trust 目录`。
 
-- **万能路径打开（Opener）**：支持 `/abs`、`~/path`、`./path`、`./path.`、`../path`、裸相对路径、`file://`、`git diff` 的 `a/` `b/` 前缀，以及 `:line:col`、`(line,col)`、`#L10-L20`、`#heading` 等后缀。自动按 `foreground cwd -> child cwd -> ancestors -> pwd -> git root` 逐级校验真实文件；目录进 Finder，可执行二进制（Mach-O / ELF）用 `open -R` 安全定位，Markdown 默认右侧分屏内嵌预览，代码文件定位到 Cursor/Code/Zed 行列号。
+- **万能路径打开（Opener）**：支持 `/abs`、`~/path`、`./path`、`./path.`、`../path`、裸相对路径、`file://`、`git diff` 的 `a/` `b/` 前缀，以及 `:line:col`、`(line,col)`、`#L10-L20`、`#heading` 等后缀。自动按 `foreground cwd -> child cwd -> ancestors -> pwd -> git root` 逐级校验真实文件；目录进 Finder，可执行二进制（Mach-O / ELF）用 `open -R` 安全定位，非代码/纯文本文件（`.xlsx`、`.docx`、`.zip`、图片等）一律走系统默认 `open`，代码与纯文本文件定位到 Cursor/Code/Zed 行列号（VS Code / Cursor / Windsurf / Antigravity 默认加 `-r` 复用窗口，可用 `editor_reuse_window = false` 或 `editor_args` 覆盖），Markdown 默认右侧分屏内嵌预览。
+- **SSH 远端会话透明打开**：Rex 窗格前台为 `ssh <host>` 时，`Cmd+Click` 远端绝对路径会自动识别主机（也可用 `[remote.remote_hosts]` 路径前缀映射）：代码文件通过 Remote-SSH 打开并定位行列（Cursor / VS Code / Windsurf / Antigravity / Zed，复用窗口），`.xlsx` / `.pdf` / 图片等非代码文件与 `.md` 预览经本机 SSH `ControlMaster` 拉取到 `/tmp/rexkit-remote/<host>/...` 后用系统 `open` 或原生预览打开，过期缓存自动清理。无法识别远端会话时保持原有本地行为。
 - **Rex 内嵌与独立窗口双模预览（Preview）**：
   - **默认 Rex 右侧分屏内嵌（`split`）**与**窗内浮层（`float`）**：直接在 Rex 窗格内渲染富文本 Markdown（分级标题、Unicode 框线对齐表格、代码块、TOC、热重载、内嵌 Mermaid）、通过 Kitty Graphics Protocol 绘制高清 Mermaid 图、运行四态分诊 Hub 看板 TUI（含内置历史检索与 Diff 审阅）；按 `q`/`Esc` 自动关闭分屏，按 `w` 一键弹出独立 `WKWebView` 窗口。
   - **独立原生窗口（`window`）**：基于 `tao` + `wry`（macOS `WKWebView`）的单例多 Tab 窗口，离线嵌入全部前端资产，支持 Markdown/Mermaid SVG & PNG 导出、四态分诊看板、历史会话检索/Resume 与 **AI Diff 行级批注一键批量回传**。
@@ -94,6 +95,7 @@ require("rexkit").setup({
     folder = "finder",        -- "finder" | "editor" | "cursor" | "code" | "zed" | "rex_tab" | "open"
     folder_alt = "rex_tab",   -- Cmd+Option+Click 点击目录时的次级动作
     editor = "cursor",        -- 内置: "cursor" | "code" | "zed" | "windsurf" | "antigravity" | "subl" | "open"，或任意自定义命令/App 名
+    -- editor_reuse_window = true, -- VS Code 系默认 -r 复用窗口；false 时仅 -g
     -- editor_bin = "/usr/local/bin/webstorm",
     -- editor_app = "WebStorm",
     markdown = "preview",     -- "preview" | "editor" | "open"

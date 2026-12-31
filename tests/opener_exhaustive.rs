@@ -369,7 +369,7 @@ fn resolve_file_url_plain_and_percent_encoded() {
 
     let t = expect_path(resolve_input(&url, &ctx));
     assert_eq!(t.path, spaced);
-    assert_eq!(t.kind, TargetKind::File);
+    assert_eq!(t.kind, TargetKind::Code);
 
     let line = format!("open {url}, ok");
     let off = utf16_offset_of(&line, "file://");
@@ -1242,7 +1242,7 @@ fn classify_all_target_kinds() {
     assert_eq!(classify_path(&fx.repo.join("assets/logo.png")), TargetKind::Image);
     assert_eq!(classify_path(&fx.repo.join("assets/manual.pdf")), TargetKind::Pdf);
     assert_eq!(classify_path(&fx.repo.join("assets/raw.bin")), TargetKind::File);
-    assert_eq!(classify_path(&fx.repo.join("my dir/a b.txt")), TargetKind::File);
+    assert_eq!(classify_path(&fx.repo.join("my dir/a b.txt")), TargetKind::Code);
 }
 
 #[test]
@@ -1423,12 +1423,12 @@ fn dispatch_plan_editors_with_line_and_column() {
     let o1 = plan_dispatch(&code_target, false, &cfg);
     assert_eq!(o1.action, "cursor");
     assert_eq!(o1.target, expected_loc);
-    assert_eq!(o1.detail.as_deref(), Some(format!("cursor -g {expected_loc}").as_str()));
+    assert_eq!(o1.detail.as_deref(), Some(format!("cursor -r -g {expected_loc}").as_str()));
 
     cfg.opener.editor = EditorKind::Code;
     let o2 = plan_dispatch(&code_target, false, &cfg);
     assert_eq!(o2.action, "code");
-    assert_eq!(o2.detail.as_deref(), Some(format!("code -g {expected_loc}").as_str()));
+    assert_eq!(o2.detail.as_deref(), Some(format!("code -r -g {expected_loc}").as_str()));
 
     cfg.opener.editor = EditorKind::Zed;
     let o3 = plan_dispatch(&code_target, false, &cfg);
@@ -1473,7 +1473,7 @@ fn serde_roundtrip_types() {
     let outcome = DispatchOutcome {
         action: "cursor".to_string(),
         target: "/tmp/a.rs:10:2".to_string(),
-        detail: Some("cursor -g /tmp/a.rs:10:2".to_string()),
+        detail: Some("cursor -r -g /tmp/a.rs:10:2".to_string()),
     };
     let out_json = serde_json::to_string(&outcome).expect("serialize DispatchOutcome");
     assert!(out_json.contains("\"action\":\"cursor\""));
@@ -1708,7 +1708,7 @@ fn edge_file_kind_opens_in_editor() {
     cfg.opener.editor = EditorKind::Cursor;
 
     let txt = expect_path(resolve_input("./sss", &ctx));
-    assert_eq!(txt.kind, TargetKind::File);
+    assert_eq!(txt.kind, TargetKind::Code);
     let plan = plan_dispatch(&txt, false, &cfg);
     assert_eq!(plan.action, "cursor");
 }
@@ -2393,4 +2393,84 @@ fn missing_path_strict_negative_cases_and_existing_passthrough_priority() {
     let json = serde_json::to_string(&sample).expect("serialize MissingPath");
     let back: HitTarget = serde_json::from_str(&json).expect("deserialize MissingPath");
     assert_eq!(sample, back);
+}
+
+// =============================================================================
+// 12. Regressions: non-code files use system open; VS Code family reuses window
+// =============================================================================
+
+#[test]
+fn regression_non_code_file_targets_always_use_system_open() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let mut cfg = Config::default();
+    cfg.opener.default_action = DefaultAction::Editor;
+    cfg.opener.editor = EditorKind::Code;
+
+    fs::create_dir_all(fx.repo.join("docs")).unwrap();
+    for (name, bytes) in [
+        ("docs/report.xlsx", b"PK\x03\x04fake-xlsx".as_slice()),
+        ("docs/deck.pptx", b"PK\x03\x04fake-pptx".as_slice()),
+        ("docs/notes.docx", b"PK\x03\x04fake-docx".as_slice()),
+        ("docs/archive.zip", b"PK\x03\x04fake-zip".as_slice()),
+    ] {
+        fs::write(fx.repo.join(name), bytes).unwrap();
+        let target = expect_path(resolve_input(name, &ctx));
+        assert_eq!(target.kind, TargetKind::File, "{name} should classify as File");
+        let plan = plan_dispatch(&target, false, &cfg);
+        assert_eq!(plan.action, "open", "{name} must not open in editor");
+        assert_eq!(
+            plan.detail.as_deref(),
+            Some(format!("open {}", target.path.display()).as_str())
+        );
+        let dry = dispatch_target(&target, false, &cfg, None, true).unwrap();
+        assert_eq!(dry.action, "open");
+    }
+
+    // Plain-text files still go to the editor.
+    fs::write(fx.repo.join("docs/readme.txt"), "plain text\n").unwrap();
+    let txt = expect_path(resolve_input("docs/readme.txt", &ctx));
+    let plan = plan_dispatch(&txt, false, &cfg);
+    assert_eq!(plan.action, "code");
+}
+
+#[test]
+fn regression_vscode_family_reuses_window_and_allows_config_override() {
+    let fx = Fixture::new();
+    let ctx = fx.repo_ctx();
+    let code_target = expect_path(resolve_input("src/main.rs:42:10", &ctx));
+    let expected_loc = format!("{}:42:10", fx.repo.join("src/main.rs").display());
+
+    let mut cfg = Config::default();
+    for (editor, cli) in [
+        (EditorKind::Code, "code"),
+        (EditorKind::Cursor, "cursor"),
+        (EditorKind::Windsurf, "windsurf"),
+        (EditorKind::Antigravity, "agy"),
+    ] {
+        cfg.opener.editor = editor;
+        let plan = plan_dispatch(&code_target, false, &cfg);
+        assert_eq!(
+            plan.detail.as_deref(),
+            Some(format!("{cli} -r -g {expected_loc}").as_str())
+        );
+
+        // Config switch can disable reuse-window.
+        cfg.opener.editor_reuse_window = false;
+        let plan_no_reuse = plan_dispatch(&code_target, false, &cfg);
+        assert_eq!(
+            plan_no_reuse.detail.as_deref(),
+            Some(format!("{cli} -g {expected_loc}").as_str())
+        );
+        cfg.opener.editor_reuse_window = true;
+    }
+
+    // Explicit editor_args template still overrides defaults completely.
+    cfg.opener.editor = EditorKind::Code;
+    cfg.opener.editor_args = Some(vec!["--new-window".into(), "{loc}".into()]);
+    let custom = plan_dispatch(&code_target, false, &cfg);
+    assert_eq!(
+        custom.detail.as_deref(),
+        Some(format!("code --new-window {expected_loc}").as_str())
+    );
 }

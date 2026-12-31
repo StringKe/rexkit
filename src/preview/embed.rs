@@ -84,6 +84,9 @@ pub(crate) enum EmbedToggleAction {
     CloseInCurrentWindow { to_close: Vec<(String, String)> },
     /// Matching embedded pane(s) exist only in other windows/sessions -> close them, then open here (Move Here).
     MoveToCurrentWindow { to_close: Vec<(String, String)> },
+    /// A different managed preview pane already exists in the current window under split mode ->
+    /// close it before opening the new preview (at most one preview split per window).
+    ReplaceInCurrentWindow { to_close: Vec<(String, String)> },
     /// No matching embedded pane exists anywhere -> open fresh (Toggle On).
     OpenFresh,
 }
@@ -97,19 +100,36 @@ pub(crate) fn is_managed_embed_label(label: &str) -> bool {
         || label.starts_with("diff:")
 }
 
-/// Decide whether invoking an embedded preview should Toggle Off, Move Here, or Open Fresh.
+/// Decide whether invoking an embedded preview should Toggle Off, Move Here, Replace or Open Fresh.
+#[cfg(test)]
 pub(crate) fn decide_embed_toggle_action(
     blocks: &[FlatBlock],
     target_session_id: &str,
     target_window_id: Option<&str>,
     label: &str,
 ) -> EmbedToggleAction {
-    if !is_managed_embed_label(label) {
-        return EmbedToggleAction::OpenFresh;
-    }
+    decide_embed_toggle_action_with_mode(
+        blocks,
+        target_session_id,
+        target_window_id,
+        label,
+        PreviewMode::Split,
+    )
+}
 
-    let matching: Vec<&FlatBlock> = blocks.iter().filter(|b| b.block_label == label).collect();
-    if matching.is_empty() {
+/// Same as [`decide_embed_toggle_action`], aware of the active preview mode.
+///
+/// In `split` mode RexKit keeps at most one managed preview pane per window: opening a
+/// different `.md`/preview replaces the existing preview pane in the current window instead of
+/// stacking another split. `float`/`window` keep independent panes.
+pub(crate) fn decide_embed_toggle_action_with_mode(
+    blocks: &[FlatBlock],
+    target_session_id: &str,
+    target_window_id: Option<&str>,
+    label: &str,
+    mode: PreviewMode,
+) -> EmbedToggleAction {
+    if !is_managed_embed_label(label) {
         return EmbedToggleAction::OpenFresh;
     }
 
@@ -123,20 +143,47 @@ pub(crate) fn decide_embed_toggle_action(
         }
     };
 
-    let has_in_current = matching.iter().any(|b| is_in_current(b));
+    let matching: Vec<&FlatBlock> = blocks.iter().filter(|b| b.block_label == label).collect();
     let all_pairs: Vec<(String, String)> = matching
         .iter()
         .map(|b| (b.session_id.clone(), b.block_id.clone()))
         .collect();
+    let has_in_current = matching.iter().any(|b| is_in_current(b));
 
     if has_in_current {
-        EmbedToggleAction::CloseInCurrentWindow {
+        return EmbedToggleAction::CloseInCurrentWindow {
             to_close: all_pairs,
+        };
+    }
+
+    if mode == PreviewMode::Split {
+        let mut to_close = all_pairs.clone();
+        for b in blocks {
+            if is_in_current(b)
+                && is_managed_embed_label(&b.block_label)
+                && b.block_label != label
+            {
+                let pair = (b.session_id.clone(), b.block_id.clone());
+                if !to_close.contains(&pair) {
+                    to_close.push(pair);
+                }
+            }
         }
-    } else {
+        if !to_close.is_empty() {
+            return if matching.is_empty() {
+                EmbedToggleAction::ReplaceInCurrentWindow { to_close }
+            } else {
+                EmbedToggleAction::MoveToCurrentWindow { to_close }
+            };
+        }
+    }
+
+    if !all_pairs.is_empty() {
         EmbedToggleAction::MoveToCurrentWindow {
             to_close: all_pairs,
         }
+    } else {
+        EmbedToggleAction::OpenFresh
     }
 }
 
@@ -243,11 +290,12 @@ fn try_open_embedded(
         });
 
     if let Some(planned_label) = preview_embed_label(req) {
-        match decide_embed_toggle_action(
+        match decide_embed_toggle_action_with_mode(
             &all_blocks,
             &session_id,
             target_window_id.as_deref(),
             &planned_label,
+            mode,
         ) {
             EmbedToggleAction::CloseInCurrentWindow { to_close } => {
                 let mut last_closed = String::new();
@@ -263,7 +311,8 @@ fn try_open_embedded(
                     message: Some(format!("已关闭当前显示的 {planned_label}")),
                 });
             }
-            EmbedToggleAction::MoveToCurrentWindow { to_close } => {
+            EmbedToggleAction::MoveToCurrentWindow { to_close }
+            | EmbedToggleAction::ReplaceInCurrentWindow { to_close } => {
                 let closed_ids: std::collections::HashSet<&str> =
                     to_close.iter().map(|(_, bid)| bid.as_str()).collect();
                 for (sid, bid) in &to_close {
@@ -1479,6 +1528,84 @@ mod tests {
         assert_eq!(
             entries.iter().filter(|p| **p == PathBuf::from("/usr/bin")).count(),
             1
+        );
+    }
+
+    #[test]
+    fn split_preview_replaces_other_managed_preview_in_same_window() {
+        let mk = |sid: &str, wid: &str, bid: &str, label: &str, active: bool| FlatBlock {
+            session_id: sid.into(),
+            session_label: sid.into(),
+            window_id: wid.into(),
+            window_label: wid.into(),
+            block_id: bid.into(),
+            block_label: label.into(),
+            flavor: "com.superlogical.terminal.shell".into(),
+            is_active_window: active,
+            is_focused: active,
+        };
+        let blocks = vec![
+            mk("s1", "w1", "b1", "shell", true),
+            mk("s1", "w1", "b_md_old", "md:README.md", true),
+            mk("s1", "w2", "b_md_other", "md:OTHER.md", false),
+        ];
+
+        // Opening a different .md in the same split window replaces the old preview pane.
+        assert_eq!(
+            decide_embed_toggle_action_with_mode(
+                &blocks,
+                "s1",
+                Some("w1"),
+                "md:guide.md",
+                PreviewMode::Split
+            ),
+            EmbedToggleAction::ReplaceInCurrentWindow {
+                to_close: vec![("s1".into(), "b_md_old".into())],
+            }
+        );
+
+        // Same label in current window still toggles off (closes matching label only).
+        assert_eq!(
+            decide_embed_toggle_action_with_mode(
+                &blocks,
+                "s1",
+                Some("w1"),
+                "md:README.md",
+                PreviewMode::Split
+            ),
+            EmbedToggleAction::CloseInCurrentWindow {
+                to_close: vec![("s1".into(), "b_md_old".into())],
+            }
+        );
+
+        // Float mode keeps independent overlays, no replacement.
+        assert_eq!(
+            decide_embed_toggle_action_with_mode(
+                &blocks,
+                "s1",
+                Some("w1"),
+                "md:guide.md",
+                PreviewMode::Float
+            ),
+            EmbedToggleAction::OpenFresh
+        );
+
+        // Once only one preview row exists in the window, opening another replaces it.
+        let only_old = vec![
+            mk("s1", "w1", "b1", "shell", true),
+            mk("s1", "w1", "b_md_old", "md:README.md", true),
+        ];
+        assert_eq!(
+            decide_embed_toggle_action_with_mode(
+                &only_old,
+                "s1",
+                Some("w1"),
+                "md:guide.md",
+                PreviewMode::Split
+            ),
+            EmbedToggleAction::ReplaceInCurrentWindow {
+                to_close: vec![("s1".into(), "b_md_old".into())],
+            }
         );
     }
 

@@ -1165,9 +1165,46 @@ fn dispatch_tool_call(name: &str, args: &Value, cfg: &Config) -> Result<Value> {
                     }
                 }
                 Some(HitTarget::MissingPath(missing)) => {
-                    Err(anyhow!("路径不存在：{}", missing.display))
+                    if let Some(outcome) = crate::opener::dispatch_missing_path_in_context(
+                        &missing,
+                        alt,
+                        cfg,
+                        session.as_deref(),
+                        block.as_deref(),
+                        dry_run,
+                    )? {
+                        Ok(json!({
+                            "matched": "remote_path",
+                            "dry_run": dry_run,
+                            "missing": missing,
+                            "outcome": outcome,
+                        }))
+                    } else {
+                        Err(anyhow!("路径不存在：{}", missing.display))
+                    }
                 }
-                None => Err(anyhow!("未找到有效路径或目标：{target}")),
+                None => {
+                    let missing = crate::opener::resolve_missing_absolute_input(&target, &ctx);
+                    if let Some(missing) = missing
+                        && let Some(outcome) = crate::opener::dispatch_missing_path_in_context(
+                            &missing,
+                            alt,
+                            cfg,
+                            session.as_deref(),
+                            block.as_deref(),
+                            dry_run,
+                        )?
+                    {
+                        Ok(json!({
+                            "matched": "remote_path",
+                            "dry_run": dry_run,
+                            "missing": missing,
+                            "outcome": outcome,
+                        }))
+                    } else {
+                        Err(anyhow!("未找到有效路径或目标：{target}"))
+                    }
+                }
             }
         }
         "preview_markdown" => {

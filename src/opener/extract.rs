@@ -4,8 +4,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::resolve::{
-    is_passthrough_url, resolve_candidate_with_range, resolve_missing_candidate_with_range,
-    strip_outer_wrappers, MissingWithRange, ResolvedWithRange,
+    is_passthrough_url, parse_location_suffix, resolve_candidate_with_range,
+    resolve_missing_candidate_with_range, strip_outer_wrappers, MissingWithRange,
+    ResolvedWithRange,
 };
 use super::utf16::{byte_span_to_utf16_span, utf16_to_byte_offset};
 use super::{HitTarget, MissingPathTarget, ResolveContext, ResolvedTarget};
@@ -623,6 +624,24 @@ pub fn resolve_input(raw: &str, ctx: &ResolveContext) -> Option<HitTarget> {
 
     // Standard path resolution (allow bare `..` for direct CLI input)
     resolve_candidate_with_range(trimmed, ctx, None, true).map(|r| HitTarget::Path(r.target))
+}
+
+/// Resolves a direct CLI/MCP input that is a non-existent absolute path (e.g. an SSH remote
+/// path). Relative missing paths are left to the existing `resolve_input` contract.
+pub fn resolve_missing_absolute_input(
+    raw: &str,
+    ctx: &ResolveContext,
+) -> Option<MissingPathTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (base_raw, _) = parse_location_suffix(trimmed);
+    let base = base_raw.trim();
+    if !base.starts_with('/') || base.starts_with("//") {
+        return None;
+    }
+    resolve_missing_candidate_with_range(trimmed, ctx).map(|r| r.target)
 }
 
 /// Scans an entire terminal buffer and returns all valid, deduplicated resolved paths

@@ -1179,10 +1179,59 @@ fn main() -> Result<()> {
                     }
                 }
                 Some(HitTarget::MissingPath(missing)) => {
-                    return Err(anyhow!("路径不存在：{}", missing.display));
+                    if let Some(outcome) = rexkit::opener::dispatch_missing_path_in_context(
+                        &missing,
+                        alt,
+                        &cfg,
+                        session.as_deref(),
+                        block.as_deref(),
+                        dry_run,
+                    )? {
+                        if as_json {
+                            print_json(&json!({
+                                "matched": "remote_path",
+                                "dry_run": dry_run,
+                                "missing": missing,
+                                "outcome": outcome,
+                            }))?;
+                        } else {
+                            println!(
+                                "{} -> {} [{}]",
+                                missing.display, outcome.target, outcome.action
+                            );
+                        }
+                    } else {
+                        return Err(anyhow!("路径不存在：{}", missing.display));
+                    }
                 }
                 None => {
-                    return Err(anyhow!("未识别到有效路径：{target}"));
+                    let missing = rexkit::opener::resolve_missing_absolute_input(&target, &ctx);
+                    if let Some(missing) = missing
+                        && let Some(outcome) = rexkit::opener::dispatch_missing_path_in_context(
+                            &missing,
+                            alt,
+                            &cfg,
+                            session.as_deref(),
+                            block.as_deref(),
+                            dry_run,
+                        )?
+                    {
+                        if as_json {
+                            print_json(&json!({
+                                "matched": "remote_path",
+                                "dry_run": dry_run,
+                                "missing": missing,
+                                "outcome": outcome,
+                            }))?;
+                        } else {
+                            println!(
+                                "{} -> {} [{}]",
+                                missing.display, outcome.target, outcome.action
+                            );
+                        }
+                    } else {
+                        return Err(anyhow!("未识别到有效路径：{target}"));
+                    }
                 }
             }
         }
