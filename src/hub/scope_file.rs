@@ -109,7 +109,7 @@ fn check_entry(entry: &Value) -> Result<Binding, ScopeIssue> {
     }
     if entry["pid"]
         .as_u64()
-        .is_none_or(|p| p == 0 || p > u32::MAX.into())
+        .is_none_or(|p| p == 0 || p > u64::from(u32::MAX))
     {
         return Err(issue("pid", "必须是正整数进程号"));
     }
