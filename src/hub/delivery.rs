@@ -523,20 +523,34 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
     let initial_settle = Duration::from_millis(paste_settle_ms(char_len));
 
     let managed = lease.is_some() || super::scope::Scope::load()?.is_restricted();
-    let post_paste_screen = if managed {
-        anyhow::ensure!(!req.force && !pre_screen.trim().is_empty(), "无法确认输入状态，改用持久邮箱");
-        rex.terminal_input_paste_enter(&sid, &bid, &req.message)
-            .with_context(|| format!("submit failed for `{label}` ({bid})"))?;
-        pre_screen.clone()
-    } else {
-        rex.terminal_input_paste(&sid, &bid, &req.message)
-            .with_context(|| format!("paste failed for `{label}` ({bid})"))?;
-        thread::sleep(initial_settle);
-        let (_, post) = read_live_osc_and_screen(rex, &sid, &bid);
-        rex.terminal_send_key(&sid, &bid, "enter")
-            .with_context(|| format!("enter key failed for `{label}` ({bid})"))?;
-        post
-    };
+    if managed {
+        anyhow::ensure!(
+            !req.force && !pre_screen.trim().is_empty(),
+            "无法确认输入状态，改用持久邮箱"
+        );
+    }
+
+    rex.terminal_input_paste(&sid, &bid, &req.message)
+        .with_context(|| format!("paste failed for `{label}` ({bid})"))?;
+    thread::sleep(initial_settle);
+    let (post_osc, post_paste_screen) = read_live_osc_and_screen(rex, &sid, &bid);
+    if !req.force && is_awaiting_approval(post_osc.as_ref(), &post_paste_screen) {
+        return Ok(DeliveryResult {
+            status: DeliveryStatus::BlockedByApproval,
+            target: req.target.clone(),
+            host: host.clone(),
+            session_id: Some(sid),
+            block_id: Some(bid),
+            label: Some(label.clone()),
+            attempts: 0,
+            message: format!(
+                "target `{label}` entered approval prompt after paste; aborted before Enter"
+            ),
+            delivered_text: None,
+        });
+    }
+    rex.terminal_send_key(&sid, &bid, "enter")
+        .with_context(|| format!("enter key failed for `{label}` ({bid})"))?;
 
     drop(lease);
     let total_timeout = Duration::from_secs(
@@ -546,30 +560,34 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
     );
     let retry_settle_ms: u64 = if char_len > 300 { 900 } else { 550 };
     let overall_deadline = Instant::now() + total_timeout;
-    let max_attempts: u32 = if managed { 1 } else { 4 };
+    let max_attempts: u32 = if managed { 3 } else { 4 };
 
     for attempt in 1..=max_attempts {
         if attempt > 1 {
-            if !req.force {
-                let (osc, screen) = read_live_osc_and_screen(rex, &sid, &bid);
-                if is_awaiting_approval(osc.as_ref(), &screen) {
-                    return Ok(DeliveryResult {
-                        status: DeliveryStatus::BlockedByApproval,
-                        target: req.target.clone(),
-                        host: host.clone(),
-                        session_id: Some(sid),
-                        block_id: Some(bid),
-                        label: Some(label.clone()),
-                        attempts: attempt - 1,
-                        message: format!(
-                            "target `{label}` entered approval prompt during retry; aborted"
-                        ),
-                        delivered_text: None,
-                    });
-                }
+            let (osc, screen) = read_live_osc_and_screen(rex, &sid, &bid);
+            if !req.force && is_awaiting_approval(osc.as_ref(), &screen) {
+                return Ok(DeliveryResult {
+                    status: DeliveryStatus::BlockedByApproval,
+                    target: req.target.clone(),
+                    host: host.clone(),
+                    session_id: Some(sid),
+                    block_id: Some(bid),
+                    label: Some(label.clone()),
+                    attempts: attempt - 1,
+                    message: format!(
+                        "target `{label}` entered approval prompt during retry; aborted"
+                    ),
+                    delivered_text: None,
+                });
             }
-            thread::sleep(Duration::from_millis(retry_settle_ms));
-            rex.terminal_send_key(&sid, &bid, "enter")?;
+            // In managed mode, only retry Enter when we positively observe our pasted text
+            // still sitting unsubmitted in the prompt box — never press Enter blindly.
+            let should_send_enter =
+                !managed || has_unsubmitted_input_in_prompt(&screen, &req.message);
+            if should_send_enter {
+                thread::sleep(Duration::from_millis(retry_settle_ms));
+                rex.terminal_send_key(&sid, &bid, "enter")?;
+            }
         }
 
         let poll_window = Duration::from_secs(3);

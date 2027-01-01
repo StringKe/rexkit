@@ -620,9 +620,9 @@ pub fn has_unsubmitted_input_in_prompt(screen: &str, message: &str) -> bool {
 
     let region = match prompt_idx {
         Some(idx) => {
-            // Take from the prompt line down to the next divider/status footer (max 6 lines)
+            // Take from the prompt line down to the next divider/status footer (max 10 lines)
             let mut slice = Vec::new();
-            for line in lines.iter().skip(idx).take(6) {
+            for line in lines.iter().skip(idx).take(10) {
                 let t = line.trim();
                 if slice.len() > 0 && (t.starts_with("───") || t.starts_with("━━━")) {
                     break;
@@ -642,7 +642,7 @@ pub fn has_unsubmitted_input_in_prompt(screen: &str, message: &str) -> bool {
         return true;
     }
 
-    // Check if the trailing non-whitespace signature of `message` is still present in the prompt region
+    // Check if the trailing or leading non-whitespace signature of `message` is still present in the prompt region
     let msg_compact: String = message.chars().filter(|c| !c.is_whitespace()).collect();
     if !msg_compact.is_empty() {
         let total_chars = msg_compact.chars().count();
@@ -655,8 +655,8 @@ pub fn has_unsubmitted_input_in_prompt(screen: &str, message: &str) -> bool {
         if sig_len >= 4 && region_compact.contains(&tail_sig) {
             return true;
         }
-        // Also check the head signature for short/single-line messages that wrap slightly
-        if total_chars >= 4 && total_chars <= 80 {
+        // Also check the head signature so long wrapped/scrolled prompts are still detected
+        if total_chars >= 4 {
             let head_sig: String = msg_compact.chars().take(total_chars.min(24)).collect();
             if region_compact.contains(&head_sig) {
                 return true;

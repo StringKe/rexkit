@@ -403,15 +403,25 @@ impl RexClient {
         block_id: &str,
         text: &str,
     ) -> Result<Value> {
-        self.block_call(
+        match self.block_call(
             session_id,
             block_id,
             "input",
             Self::build_terminal_paste_payload(text),
-        )
+        ) {
+            Ok(v) => Ok(v),
+            Err(err) if err.to_string().contains("has no method \"input\"") => {
+                // Fallback for Rex 1.0.x servers (e.g. Linux apt 1.0.1) without `input` block method.
+                let bracketed = format!("\x1b[200~{text}\x1b[201~");
+                self.run_raw(&["send", "-s", session_id, "-b", block_id, "--", &bracketed])?;
+                Ok(json!({"ok": true, "fallback": "send-paste"}))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Atomic paste + key submission via `com.superlogical.terminal.input`.
+    #[allow(dead_code)]
     pub fn terminal_input_paste_enter(
         &self,
         session_id: &str,
@@ -432,12 +442,25 @@ impl RexClient {
     }
 
     pub fn terminal_send_key(&self, session_id: &str, block_id: &str, key: &str) -> Result<Value> {
-        self.block_call(
+        match self.block_call(
             session_id,
             block_id,
             "input",
             json!({ "parts": [{ "key": key }] }),
-        )
+        ) {
+            Ok(v) => Ok(v),
+            Err(err) if err.to_string().contains("has no method \"input\"") => {
+                let raw = match key.to_ascii_lowercase().as_str() {
+                    "enter" | "return" => "\r",
+                    "escape" | "esc" => "\x1b",
+                    "tab" => "\t",
+                    _ => return Err(err),
+                };
+                self.run_raw(&["send", "-s", session_id, "-b", block_id, "--", raw])?;
+                Ok(json!({"ok": true, "fallback": "send-key"}))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) fn build_focus_args<'a>(session_id: &'a str, block_id: &'a str) -> Vec<&'a str> {

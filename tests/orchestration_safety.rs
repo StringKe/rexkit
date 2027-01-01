@@ -1153,7 +1153,11 @@ case "$1 $2" in
     ;;
 "block call")
     case "$7" in
-    input) printf '%s\n' "$6" >> wakes; printf '{"ok":true}' ;;
+    input)
+        case "${8:-}" in
+        *'"paste"'*) printf '%s\n' "$6" >> wakes ;;
+        esac
+        printf '{"ok":true}' ;;
     format) printf '{"text":"❯ "}' ;;
     *) exec ./base-rex "$@" ;;
     esac ;;
