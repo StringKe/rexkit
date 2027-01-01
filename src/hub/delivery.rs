@@ -1,8 +1,8 @@
 use crate::config::Config;
 use crate::hub::discovery::{
-    ConversationState, OscStatus, classify_state, detect_prompt_draft,
-    has_unsubmitted_input_in_prompt, is_screen_busy, is_screen_confirming, is_screen_prompt_empty,
-    is_screen_queued, tail_non_empty_lines,
+    ConversationState, OscStatus, classify_state, detect_prompt_draft, extract_full_prompt_text,
+    extract_user_draft_around_message, has_unsubmitted_input_in_prompt, is_screen_busy,
+    is_screen_confirming, is_screen_prompt_empty, is_screen_queued, tail_non_empty_lines,
 };
 use crate::rex_client::{FlatBlock, RexClient};
 use anyhow::{Context, Result, anyhow};
@@ -451,8 +451,132 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DraftBackup {
+    /// Claude Code native `Ctrl+S` (`chat:stash`) — preserves collapsed `[Pasted text #N]`
+    /// blocks, images, and multi-line drafts 100% losslessly inside Claude Code's own buffer.
+    ClaudeStash,
+    /// Plain-text snapshot extracted from the terminal screen and restored via bracketed paste.
+    Text(String),
+}
+
+fn is_claude_code_target(osc: Option<&OscStatus>, screen: &str) -> bool {
+    if let Some(app) = osc.and_then(|o| o.app.as_deref()) {
+        if app.to_ascii_lowercase().contains("claude") {
+            return true;
+        }
+    }
+    screen.lines().any(|l| l.trim_start().starts_with('❯'))
+        && screen.lines().any(|l| l.trim().starts_with("───"))
+}
+
+/// Wait briefly for the user to pause typing so we can safely snapshot/stash their draft.
+/// Returns `Some((draft_text, is_lossy))` when two consecutive samples (~450ms apart) are identical:
+/// - `draft_text == ""` means the prompt cleared on its own;
+/// - `is_lossy == true` means a collapsed `[Pasted text ...]` pill or overflow is present
+///   (safe ONLY with Claude Code native `Ctrl+S` stash, NEVER with `Ctrl+U` clear!).
+/// Returns `None` if the user is still actively typing or an approval dialog appeared.
+fn wait_for_stable_user_draft(
+    rex: &RexClient,
+    sid: &str,
+    bid: &str,
+    hub_message: Option<&str>,
+) -> Option<(String, bool)> {
+    let mut last_sample: Option<(String, bool)> = None;
+    for attempt in 0..6 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(450));
+        }
+        let (osc, screen) = read_live_osc_and_screen(rex, sid, bid);
+        if is_awaiting_approval(osc.as_ref(), &screen) {
+            return None;
+        }
+        let Some((full_text, is_lossy)) = extract_full_prompt_text(&screen) else {
+            return Some((String::new(), false));
+        };
+        let draft = match hub_message {
+            Some(msg) => extract_user_draft_around_message(&full_text, msg).unwrap_or_default(),
+            None => full_text,
+        };
+        let cur = (draft, is_lossy);
+        if last_sample.as_ref() == Some(&cur) {
+            return Some(cur);
+        }
+        last_sample = Some(cur);
+    }
+    None
+}
+
+/// Attempt Claude Code's native `Ctrl+S` (`\x13`, `chat:stash`) to losslessly stash the entire
+/// input box (including `[Pasted text #1 +N lines]` pills and multi-line content).
+/// Returns `true` ONLY when `is_screen_prompt_empty` positively confirms the input box cleared.
+fn try_claude_native_stash(rex: &RexClient, sid: &str, bid: &str) -> bool {
+    let (osc, screen) = read_live_osc_and_screen(rex, sid, bid);
+    if is_awaiting_approval(osc.as_ref(), &screen) || !is_claude_code_target(osc.as_ref(), &screen) {
+        return false;
+    }
+    if rex.terminal_write_raw(sid, bid, "\x13").is_err() {
+        return false;
+    }
+    for _ in 0..4 {
+        thread::sleep(Duration::from_millis(140));
+        let (cur_osc, cur_screen) = read_live_osc_and_screen(rex, sid, bid);
+        if is_awaiting_approval(cur_osc.as_ref(), &cur_screen) {
+            return false;
+        }
+        if is_screen_prompt_empty(&cur_screen) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Clear the bottom TUI input box using `Ctrl+E` + `Ctrl+U` (and `Backspace` for extra lines),
+/// never sending `Escape` (which could interrupt an active agent). Returns `true` only when
+/// `is_screen_prompt_empty` positively confirms the box is empty.
+fn clear_prompt_box_safely(rex: &RexClient, sid: &str, bid: &str) -> bool {
+    for round in 0..8 {
+        let (osc, screen) = read_live_osc_and_screen(rex, sid, bid);
+        if is_awaiting_approval(osc.as_ref(), &screen) {
+            return false;
+        }
+        if is_screen_prompt_empty(&screen) {
+            return true;
+        }
+        let seq = if round == 0 { "\x05\x15" } else { "\x05\x15\x7f" };
+        if rex.terminal_write_raw(sid, bid, seq).is_err() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(130));
+    }
+    let (osc, screen) = read_live_osc_and_screen(rex, sid, bid);
+    !is_awaiting_approval(osc.as_ref(), &screen) && is_screen_prompt_empty(&screen)
+}
+
+/// Restore a previously stashed or snapshotted user draft back into the input box WITHOUT pressing Enter.
+fn restore_user_draft(rex: &RexClient, sid: &str, bid: &str, backup: &DraftBackup) {
+    thread::sleep(Duration::from_millis(220));
+    let (osc, screen) = read_live_osc_and_screen(rex, sid, bid);
+    if is_awaiting_approval(osc.as_ref(), &screen) {
+        return;
+    }
+    match backup {
+        DraftBackup::ClaudeStash => {
+            // Claude Code may auto-restore on submit; only press Ctrl+S if prompt is still empty.
+            if is_screen_prompt_empty(&screen) {
+                let _ = rex.terminal_write_raw(sid, bid, "\x13");
+            }
+        }
+        DraftBackup::Text(draft) => {
+            if !draft.trim().is_empty() {
+                let _ = rex.terminal_input_paste(sid, bid, draft);
+            }
+        }
+    }
+}
+
 /// Reliably deliver a message to a Rex terminal block with confirmation-box protection,
-/// unsubmitted user-draft hard protection (dual-sample anti-race),
+/// unsubmitted user-draft hard protection (dual-sample anti-race + lossless save/clear/restore),
 /// two-phase `paste -> settle -> enter` submission, and busy-safe multi-signal receipt verification.
 pub fn send_message(rex: &RexClient, cfg: &Config, req: &SendRequest) -> Result<DeliveryResult> {
     send_leased(rex,cfg,req,None)
@@ -486,7 +610,8 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
         block.block_label.clone()
     };
 
-    // 1. Pre-send hard protection (approval box + user input draft + 250ms dual-sample anti-race)
+    // 1. Pre-send hard protection (approval box + user input draft + lossless stash/save/clear/restore)
+    let mut saved_user_draft: Option<DraftBackup> = None;
     let (pre_osc, pre_screen) = if req.force {
         read_live_osc_and_screen(rex, &sid, &bid)
     } else {
@@ -500,6 +625,44 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
             || read_live_osc_and_screen(rex, &sid, &bid),
         ) {
             Ok(snapshot) => snapshot,
+            Err((DeliveryStatus::BlockedByUserInput, message)) => {
+                // Once the user pauses typing:
+                // 1) Prefer Claude Code native `Ctrl+S` stash (preserves `[Pasted text #N]` 100% losslessly);
+                // 2) Otherwise, if plain visible text (`!is_lossy`), snapshot -> clear -> send -> restore.
+                // 3) If lossy (`[Pasted text]`) and native stash failed, abort safely without touching input!
+                let recovered: Option<Option<DraftBackup>> =
+                    wait_for_stable_user_draft(rex, &sid, &bid, None).and_then(|(draft, is_lossy)| {
+                        if draft.is_empty() {
+                            return Some(None);
+                        }
+                        if try_claude_native_stash(rex, &sid, &bid) {
+                            return Some(Some(DraftBackup::ClaudeStash));
+                        }
+                        if !is_lossy && clear_prompt_box_safely(rex, &sid, &bid) {
+                            return Some(Some(DraftBackup::Text(draft)));
+                        }
+                        None
+                    });
+                match recovered {
+                    Some(backup) => {
+                        saved_user_draft = backup;
+                        read_live_osc_and_screen(rex, &sid, &bid)
+                    }
+                    None => {
+                        return Ok(DeliveryResult {
+                            status: DeliveryStatus::BlockedByUserInput,
+                            target: req.target.clone(),
+                            host: host.clone(),
+                            session_id: Some(sid),
+                            block_id: Some(bid),
+                            label: Some(label.clone()),
+                            attempts: 0,
+                            message,
+                            delivered_text: None,
+                        });
+                    }
+                }
+            }
             Err((status, message)) => {
                 return Ok(DeliveryResult {
                     status,
@@ -518,7 +681,7 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
 
     let was_busy = is_working_signal(pre_osc.as_ref(), &pre_screen);
 
-    // 2. Two-phase submit: paste -> adaptive settle -> capture post-paste -> enter
+    // 2. Two-phase submit: paste -> adaptive settle -> collision/approval check -> enter
     let char_len = req.message.chars().count();
     let initial_settle = Duration::from_millis(paste_settle_ms(char_len));
 
@@ -533,7 +696,56 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
     rex.terminal_input_paste(&sid, &bid, &req.message)
         .with_context(|| format!("paste failed for `{label}` ({bid})"))?;
     thread::sleep(initial_settle);
-    let (post_osc, post_paste_screen) = read_live_osc_and_screen(rex, &sid, &bid);
+    let (mut post_osc, mut post_paste_screen) = read_live_osc_and_screen(rex, &sid, &bid);
+
+    // Post-paste collision guard: if the user typed right as our paste landed (e.g.
+    // `可以全部提交推送了【来自 调度台】...`), separate the user's text, clear the input box,
+    // re-paste ONLY the Hub message, and restore the user's draft after delivery.
+    // If a `[Pasted text ...]` pill is involved (`is_lossy == true`), NEVER clear with Ctrl+U —
+    // abort before Enter so the user's pasted content is never lost.
+    if !req.force
+        && let Some((full_text, _)) = extract_full_prompt_text(&post_paste_screen)
+        && extract_user_draft_around_message(&full_text, &req.message).is_some()
+    {
+        let separated = wait_for_stable_user_draft(rex, &sid, &bid, Some(&req.message))
+            .filter(|(_, is_lossy)| !is_lossy)
+            .filter(|_| clear_prompt_box_safely(rex, &sid, &bid));
+        match separated {
+            Some((collided_draft, _)) => {
+                if !collided_draft.is_empty() {
+                    saved_user_draft = Some(match saved_user_draft {
+                        Some(DraftBackup::Text(prev)) => {
+                            DraftBackup::Text(format!("{prev}\n{collided_draft}"))
+                        }
+                        Some(DraftBackup::ClaudeStash) => DraftBackup::ClaudeStash,
+                        None => DraftBackup::Text(collided_draft),
+                    });
+                }
+                rex.terminal_input_paste(&sid, &bid, &req.message)
+                    .with_context(|| format!("re-paste after draft separation failed for `{label}` ({bid})"))?;
+                thread::sleep(initial_settle);
+                let next = read_live_osc_and_screen(rex, &sid, &bid);
+                post_osc = next.0;
+                post_paste_screen = next.1;
+            }
+            None => {
+                return Ok(DeliveryResult {
+                    status: DeliveryStatus::BlockedByUserInput,
+                    target: req.target.clone(),
+                    host: host.clone(),
+                    session_id: Some(sid),
+                    block_id: Some(bid),
+                    label: Some(label.clone()),
+                    attempts: 0,
+                    message: format!(
+                        "目标 `{label}` 在粘贴瞬间检测到用户输入冲突（或含折叠粘贴块）且无法无损分离，已中止回车提交"
+                    ),
+                    delivered_text: None,
+                });
+            }
+        }
+    }
+
     if !req.force && is_awaiting_approval(post_osc.as_ref(), &post_paste_screen) {
         return Ok(DeliveryResult {
             status: DeliveryStatus::BlockedByApproval,
@@ -615,11 +827,17 @@ pub(super) fn send_leased(rex:&RexClient, cfg:&Config, req:&SendRequest, lease:O
                 osc_working,
                 &req.message,
             ) {
+                let restored_note = if let Some(ref draft) = saved_user_draft {
+                    restore_user_draft(rex, &sid, &bid, draft);
+                    " (已暂存并恢复用户输入草稿)"
+                } else {
+                    ""
+                };
                 let msg = match status {
                     DeliveryStatus::Queued => {
-                        format!("queued into `{label}` (attempt {attempt})")
+                        format!("queued into `{label}` (attempt {attempt}){restored_note}")
                     }
-                    _ => format!("delivered to `{label}` (attempt {attempt})"),
+                    _ => format!("delivered to `{label}` (attempt {attempt}){restored_note}"),
                 };
                 return Ok(DeliveryResult {
                     status,

@@ -463,6 +463,18 @@ impl RexClient {
         }
     }
 
+    /// Write raw control bytes directly to a terminal (works on both Rex 1.0.x and 1.1.x).
+    /// Used e.g. for `Ctrl+E` + `Ctrl+U` (`\x05\x15`) to clear an input line without sending Escape.
+    pub fn terminal_write_raw(&self, session_id: &str, block_id: &str, data: &str) -> Result<Value> {
+        match self.block_call(session_id, block_id, "write", json!({ "data": data })) {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                self.run_raw(&["send", "-s", session_id, "-b", block_id, "--", data])?;
+                Ok(json!({"ok": true, "fallback": "send-raw"}))
+            }
+        }
+    }
+
     pub(crate) fn build_focus_args<'a>(session_id: &'a str, block_id: &'a str) -> Vec<&'a str> {
         vec!["focus", "-s", session_id, block_id]
     }

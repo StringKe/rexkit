@@ -1586,6 +1586,34 @@ fn busy_safe_delivery_prevents_false_positives_and_catches_paste_pills() {
     );
 }
 
+#[test]
+fn extract_full_prompt_and_separate_collided_user_draft() {
+    use rexkit::hub::discovery::{extract_full_prompt_text, extract_user_draft_around_message};
+
+    let hub_msg = "【来自 调度台】本人已同意修复线上巡检问题，gw-tg 接管对话已推 origin/main：28bf1511cb。请立即优先发 gw-tg 固定提交 28bf1511cb。";
+
+    // Case 1: User typed prefix right before Hub message landed
+    let collided_screen = format!("─────\n❯ 可以全部提交推送了{hub_msg}\n─────");
+    let (full, is_lossy) = extract_full_prompt_text(&collided_screen).expect("should extract prompt");
+    assert!(!is_lossy);
+    assert_eq!(
+        extract_user_draft_around_message(&full, hub_msg).as_deref(),
+        Some("可以全部提交推送了")
+    );
+
+    // Case 2: Prompt holds ONLY the Hub message (no user draft)
+    let clean_hub_screen = format!("─────\n❯ {hub_msg}\n─────");
+    let (full2, is_lossy2) = extract_full_prompt_text(&clean_hub_screen).expect("should extract");
+    assert!(!is_lossy2);
+    assert_eq!(extract_user_draft_around_message(&full2, hub_msg), None);
+
+    // Case 3: Collapsed `[Pasted text #1 +12 lines]` pill is flagged as lossy (must use Ctrl+S stash, never Ctrl+U clear!)
+    let pasted_screen = "─────\n❯ 先看下这段日志 [Pasted text #1 +12 lines]\n─────";
+    let (full3, is_lossy3) = extract_full_prompt_text(pasted_screen).expect("should extract pill");
+    assert!(is_lossy3);
+    assert!(full3.contains("[Pasted text #1 +12 lines]"));
+}
+
 // ---------------------------------------------------------------------------
 // 13. Active Errors vs Historical Tool Trial-and-Error Filtering
 // ---------------------------------------------------------------------------

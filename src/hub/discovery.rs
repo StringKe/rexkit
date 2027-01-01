@@ -493,19 +493,15 @@ pub fn is_screen_prompt_empty(screen: &str) -> bool {
     prompt_empty_regex().is_match(&tail)
 }
 
-/// Detect whether the bottom terminal input box currently holds an unsubmitted user draft
-/// (e.g. partial Chinese/English typing, multi-line continuation, or a `[Pasted text ...]` pill)
-/// across Claude Code (`❯`), Antigravity (`>`), and Codex (`›`).
-///
-/// Returns `None` for all known empty input boxes (including NBSP `\u{00a0}` and gray
-/// placeholder text), approval prompts (handled separately by `is_screen_confirming`),
-/// and historical Markdown blockquotes (`> quote`) outside the active input box.
-pub fn detect_prompt_draft(screen: &str) -> Option<String> {
+/// Extract the full (untruncated) user text currently sitting inside the bottom terminal input box,
+/// along with a `is_lossy` flag (`true` if a collapsed `[Pasted text ...]` pill or overflow makes
+/// lossless save/clear/restore unsafe).
+pub fn extract_full_prompt_text(screen: &str) -> Option<(String, bool)> {
     if is_screen_confirming(screen) {
         return None;
     }
 
-    let tail = tail_non_empty_lines(screen, 22);
+    let tail = tail_non_empty_lines(screen, 26);
     let lines: Vec<&str> = tail.lines().collect();
     if lines.is_empty() {
         return None;
@@ -577,14 +573,17 @@ pub fn detect_prompt_draft(screen: &str) -> Option<String> {
     let has_bottom_divider = framed
         && lines[prompt_idx + 1..]
             .iter()
-            .take(10)
+            .take(16)
             .any(|l| is_input_box_divider(l));
 
-    for &line in lines[prompt_idx + 1..].iter().take(8) {
+    let mut hit_boundary = false;
+    for &line in lines[prompt_idx + 1..].iter().take(16) {
         if is_input_box_divider(line) {
+            hit_boundary = true;
             break;
         }
         if !has_bottom_divider && tui_footer_line_regex().is_match(line) {
+            hit_boundary = true;
             break;
         }
         let cont = trim_prompt_whitespace(line);
@@ -594,9 +593,79 @@ pub fn detect_prompt_draft(screen: &str) -> Option<String> {
     }
 
     if parts.is_empty() {
-        None
+        return None;
+    }
+
+    let joined = parts.join("\n");
+    let is_lossy = paste_pill_regex().is_match(&joined) || (parts.len() >= 16 && !hit_boundary);
+    Some((joined, is_lossy))
+}
+
+/// Detect whether the bottom terminal input box currently holds an unsubmitted user draft
+/// (e.g. partial Chinese/English typing, multi-line continuation, or a `[Pasted text ...]` pill)
+/// across Claude Code (`❯`), Antigravity (`>`), and Codex (`›`).
+///
+/// Returns `None` for all known empty input boxes (including NBSP `\u{00a0}` and gray
+/// placeholder text), approval prompts (handled separately by `is_screen_confirming`),
+/// and historical Markdown blockquotes (`> quote`) outside the active input box.
+pub fn detect_prompt_draft(screen: &str) -> Option<String> {
+    extract_full_prompt_text(screen).map(|(text, _)| truncate_chars(&text, 160))
+}
+
+/// When a Hub `message` collides with user text already sitting in the input box
+/// (e.g. `"可以全部提交推送了【来自 调度台】..."`), separate and return ONLY the user's draft
+/// around `message`. Returns `None` if `prompt_text` contains only `message` (no user draft).
+pub fn extract_user_draft_around_message(prompt_text: &str, message: &str) -> Option<String> {
+    let prompt_trimmed = prompt_text.trim();
+    let msg_trimmed = message.trim();
+    if prompt_trimmed.is_empty() || msg_trimmed.is_empty() {
+        return None;
+    }
+
+    // Build non-whitespace char -> byte offset map for prompt_trimmed
+    let p_map: Vec<(usize, char)> = prompt_trimmed
+        .char_indices()
+        .filter(|(_, c)| !c.is_whitespace())
+        .collect();
+    let p_compact: String = p_map.iter().map(|(_, c)| *c).collect();
+    let m_compact: String = msg_trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let m_chars: usize = m_compact.chars().count();
+
+    if m_chars == 0 || p_map.is_empty() {
+        return None;
+    }
+
+    // Locate message start/end in p_compact (char indices)
+    let matched_range: Option<(usize, usize)> = if let Some(byte_pos) = p_compact.find(&m_compact) {
+        let start_ci = p_compact[..byte_pos].chars().count();
+        Some((start_ci, (start_ci + m_chars).min(p_map.len())))
+    } else if m_chars >= 6 {
+        let head_len = m_chars.min(18);
+        let head_sig: String = m_compact.chars().take(head_len).collect();
+        p_compact.find(&head_sig).map(|byte_pos| {
+            let start_ci = p_compact[..byte_pos].chars().count();
+            // Head matched but full message may be wrapped/clipped at end; strip to end
+            (start_ci, p_map.len())
+        })
     } else {
-        Some(truncate_chars(&parts.join("\n"), 160))
+        None
+    };
+
+    let (start_ci, end_ci) = matched_range?;
+    let start_byte = p_map.get(start_ci).map(|(b, _)| *b).unwrap_or(prompt_trimmed.len());
+    let prefix = prompt_trimmed[..start_byte].trim();
+    let suffix = if end_ci < p_map.len() {
+        let end_byte = p_map[end_ci].0;
+        prompt_trimmed[end_byte..].trim()
+    } else {
+        ""
+    };
+
+    match (prefix.is_empty(), suffix.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(prefix.to_string()),
+        (true, false) => Some(suffix.to_string()),
+        (false, false) => Some(format!("{prefix}{suffix}")),
     }
 }
 
